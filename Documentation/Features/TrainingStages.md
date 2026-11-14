@@ -151,6 +151,15 @@ The following table lists the `learnerConfig` fields that stages change most oft
 | `ppo.normalizeAdvantages` | Normalizes advantages per batch. With this on, `entropyScale` and `policyGradClipNorm` need rescaling. |
 | `ppo.useTF32Matmul` | Runs fp32 matmuls on tensor cores with TF32 (Ampere and newer GPUs). Faster, with reduced matmul precision. |
 | `ppo.optimizer.adamEpsilon` | Epsilon of the Adam and AdamW updates (default `1e-8`). A larger value damps updates for parameters with tiny gradients. Other optimizer types ignore it. |
+| `ppo.optimizer.muon` | Settings of the `MUON` optimizer type: `momentum` (default `0.95`), `nesterov` (default on), `newtonSchulzSteps` (default `5`), and `weightDecay` (default `0`, applied to both of its halves). |
+
+### Optimizer type
+
+The agent's `otimType` picks the optimizer of every network: `ADAM` (the default), `ADAMW`, `ADAGRAD`, `RMSPROP`, `MAGSGD`, or `MUON`.
+`MUON` applies Muon only to the hidden-to-hidden weight matrices,
+and trains every other parameter (the input and output layers, biases, and layer norms) with AdamW.
+Its update is scaled to match AdamW's, so Adam-range learning rates carry over.
+Switching an existing build to or from `MUON` keeps the weights but resets the optimizer state, with a warning, on the first load.
 
 ### Scheduled hyperparameters
 

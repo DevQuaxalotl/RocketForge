@@ -114,6 +114,7 @@ namespace RocketForge
 			case GGL::ModelOptimType::ADAGRAD: return "ADAGRAD";
 			case GGL::ModelOptimType::RMSPROP: return "RMSPROP";
 			case GGL::ModelOptimType::MAGSGD: return "MAGSGD";
+			case GGL::ModelOptimType::MUON: return "MUON";
 			default: return std::to_string(static_cast<int>(type));
 			}
 		}

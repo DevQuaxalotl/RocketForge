@@ -4,6 +4,7 @@
 
 #include <GigaLearnCPP/PPO/ExperienceBuffer.h>
 #include <GigaLearnCPP/PPO/PPOLearner.h>
+#include <GigaLearnCPP/Util/Report.h>
 
 #include <ATen/Context.h>
 #include <torch/cuda.h>
@@ -34,7 +35,7 @@ namespace {
 		return config;
 	}
 
-	[[maybe_unused]] GGL::ExperienceBuffer MakeTinyExperience(torch::Device device) {
+	GGL::ExperienceBuffer MakeTinyExperience(torch::Device device) {
 		GGL::ExperienceBuffer experience(123, device);
 		experience.data.states = torch::randn({ BATCH_SIZE, OBS_SIZE }, device);
 		experience.data.actionMasks = torch::ones({ BATCH_SIZE, NUM_ACTIONS }, torch::TensorOptions().dtype(torch::kBool).device(device));
@@ -73,4 +74,24 @@ TEST(PPOLearner, LeavesTF32OffOnCpu) {
 
 	GGL::PPOLearner learner(OBS_SIZE, NUM_ACTIONS, config, torch::kCPU);
 	ASSERT_FALSE(at::globalContext().allowTF32CuBLAS());
+}
+
+TEST(PPOLearner, LearnsWithMuon) {
+	torch::manual_seed(0);
+	GGL::PPOLearnerConfig config = MakeTinyPPOConfig();
+	config.sharedHead.optimType = GGL::ModelOptimType::MUON;
+	config.policy.optimType = GGL::ModelOptimType::MUON;
+	config.critic.optimType = GGL::ModelOptimType::MUON;
+
+	GGL::PPOLearner learner(OBS_SIZE, NUM_ACTIONS, config, torch::kCPU);
+	GGL::ExperienceBuffer experience = MakeTinyExperience(torch::kCPU);
+	torch::Tensor policyBefore = learner.models["policy"]->CopyParams();
+
+	GGL::Report report = {};
+	const bool isFirstIteration = true;
+	learner.Learn(experience, report, isFirstIteration);
+
+	torch::Tensor policyAfter = learner.models["policy"]->CopyParams();
+	ASSERT_TRUE(torch::isfinite(policyAfter).all().item<bool>());
+	ASSERT_FALSE(torch::equal(policyBefore, policyAfter));
 }

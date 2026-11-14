@@ -301,6 +301,10 @@ namespace
 				"Use Half Precision",
 				"Use TF32 Matmul",
 				"Adam Epsilon",
+				"Muon Momentum",
+				"Muon Nesterov",
+				"Muon Newton-Schulz Steps",
+				"Muon Weight Decay",
 				"Overbatching",
 				"Max Episode Duration",
 			};

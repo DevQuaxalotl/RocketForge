@@ -391,6 +391,21 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 	if (ppo.optimizer.adamEpsilon != GGL::ModelOptimizerSettings{}.adamEpsilon)
 		AddParameter(snapshot, "Training", "Adam Epsilon", ppo.optimizer.adamEpsilon);
 
+	const GGL::MuonConfig& muon = ppo.optimizer.muon;
+	const GGL::MuonConfig defaultMuon = {};
+
+	if (muon.momentum != defaultMuon.momentum)
+		AddParameter(snapshot, "Training", "Muon Momentum", muon.momentum);
+
+	if (muon.nesterov != defaultMuon.nesterov)
+		AddParameter(snapshot, "Training", "Muon Nesterov", muon.nesterov);
+
+	if (muon.newtonSchulzSteps != defaultMuon.newtonSchulzSteps)
+		AddParameter(snapshot, "Training", "Muon Newton-Schulz Steps", muon.newtonSchulzSteps);
+
+	if (muon.weightDecay != defaultMuon.weightDecay)
+		AddParameter(snapshot, "Training", "Muon Weight Decay", muon.weightDecay);
+
 	if (ppo.policyGradClipNorm != GGL::PPOLearnerConfig{}.policyGradClipNorm)
 		AddParameter(snapshot, "Training", "Policy Grad Clip Norm", ppo.policyGradClipNorm);
 

@@ -150,6 +150,35 @@ TEST(TrainingStage, AppliesAdamEpsilonOverride) {
 	ASSERT_EQ(stage.learnerConfig.ppo.optimizer.adamEpsilon, 1e-5f);
 }
 
+TEST(TrainingStage, AppliesMuonOverrides) {
+	int regularCount = 0;
+	int kickoffCount = 0;
+	TestStateSetterStage stage(regularCount, kickoffCount, 1.f);
+
+	std::vector<RocketForgeTraining::StageParameterOverride> overrides;
+	const std::pair<const char*, const char*> values[] = {
+		{ "Muon Momentum", "0.9" },
+		{ "Muon Nesterov", "false" },
+		{ "Muon Newton-Schulz Steps", "3" },
+		{ "Muon Weight Decay", "0.01" },
+	};
+	for (const auto& [name, value] : values) {
+		RocketForgeTraining::StageParameterOverride muonOverride;
+		muonOverride.group = "Training";
+		muonOverride.name = name;
+		muonOverride.value = value;
+		overrides.push_back(muonOverride);
+	}
+
+	stage.SetParameterOverrides(overrides);
+
+	const GGL::MuonConfig& muon = stage.learnerConfig.ppo.optimizer.muon;
+	ASSERT_NEAR(muon.momentum, 0.9f, 1e-6f);
+	ASSERT_FALSE(muon.nesterov);
+	ASSERT_EQ(muon.newtonSchulzSteps, 3);
+	ASSERT_NEAR(muon.weightDecay, 0.01f, 1e-6f);
+}
+
 TEST(TrainingStage, AppliesCriticHeadLossWeightingOverride) {
 	int regularCount = 0;
 	int kickoffCount = 0;

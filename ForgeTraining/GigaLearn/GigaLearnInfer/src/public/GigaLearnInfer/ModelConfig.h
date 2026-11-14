@@ -4,11 +4,23 @@
 
 namespace GGL {
 	enum class ModelOptimType {
+		/** Adam: per-parameter steps scaled by running averages of the gradient and its square. */
 		ADAM,
+
+		/** Adam with decoupled weight decay, at libtorch's default of 1e-2. */
 		ADAMW,
+
+		/** Per-parameter steps that shrink as squared gradients accumulate over the whole run. */
 		ADAGRAD,
+
+		/** Per-parameter steps scaled by a running average of the squared gradient. */
 		RMSPROP,
-		MAGSGD
+
+		/** SGD on the gradient normalized across all of the model's parameters, so each step's length equals the learning rate. */
+		MAGSGD,
+
+		/** Muon on the hidden weight matrices, AdamW on every other parameter. */
+		MUON
 	};
 
 	enum class ModelActivationType {

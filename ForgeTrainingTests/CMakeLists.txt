@@ -35,6 +35,7 @@ add_executable(ForgeTrainingTests
     PPG_tests.cpp
     PPOLearner_tests.cpp
     ModelOptimizerSet_tests.cpp
+    Muon_tests.cpp
     TransferLearning_tests.cpp
     CriticHeadModel_tests.cpp
     CriticHeadRemap_tests.cpp

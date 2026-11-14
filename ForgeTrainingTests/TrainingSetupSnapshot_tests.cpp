@@ -188,6 +188,29 @@ TEST(TrainingSetupSnapshot, RecordsAdamEpsilonWhenChanged) {
 	ASSERT_EQ(FindTrainingParameter(snapshot, "Adam Epsilon").value_or(""), std::string("1e-05"));
 }
 
+TEST(TrainingSetupSnapshot, OmitsMuonConfigAtDefault) {
+	SnapshotTestStage stage;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	for (const char* name : { "Muon Momentum", "Muon Nesterov", "Muon Newton-Schulz Steps", "Muon Weight Decay" })
+		ASSERT_FALSE(FindTrainingParameter(snapshot, name).has_value()) << name;
+}
+
+TEST(TrainingSetupSnapshot, RecordsMuonConfigWhenChanged) {
+	SnapshotTestStage stage;
+	GGL::MuonConfig& muon = stage.learnerConfig.ppo.optimizer.muon;
+	muon.momentum = 0.9f;
+	muon.nesterov = false;
+	muon.newtonSchulzSteps = 3;
+	muon.weightDecay = 0.01f;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Muon Momentum").value_or(""), std::string("0.9"));
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Muon Nesterov").value_or(""), std::string("false"));
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Muon Newton-Schulz Steps").value_or(""), std::string("3"));
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Muon Weight Decay").value_or(""), std::string("0.01"));
+}
+
 TEST(TrainingStage, CopiesDecomposedCriticFromAgent) {
 	SnapshotTestStage defaultStage;
 	DecomposedCriticTestStage decomposedStage;

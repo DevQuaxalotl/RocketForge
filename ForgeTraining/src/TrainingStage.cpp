@@ -617,6 +617,14 @@ namespace RocketForge
 					learnerConfig.ppo.useTF32Matmul = ParseBoolOverride(override);
 				} else if (name == "Adam Epsilon") {
 					learnerConfig.ppo.optimizer.adamEpsilon = ParseFloatOverride(override);
+				} else if (name == "Muon Momentum") {
+					learnerConfig.ppo.optimizer.muon.momentum = ParseFloatOverride(override);
+				} else if (name == "Muon Nesterov") {
+					learnerConfig.ppo.optimizer.muon.nesterov = ParseBoolOverride(override);
+				} else if (name == "Muon Newton-Schulz Steps") {
+					learnerConfig.ppo.optimizer.muon.newtonSchulzSteps = static_cast<int>(ParseInt64Override(override));
+				} else if (name == "Muon Weight Decay") {
+					learnerConfig.ppo.optimizer.muon.weightDecay = ParseFloatOverride(override);
 				} else if (name == "Overbatching") {
 					learnerConfig.ppo.overbatching = ParseBoolOverride(override);
 				} else if (name == "Max Episode Duration") {
