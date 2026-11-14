@@ -124,6 +124,21 @@ TEST(TrainingSetupSnapshot, RecordsTF32MatmulWhenEnabled) {
 	ASSERT_EQ(FindTrainingParameter(snapshot, "Use TF32 Matmul").value_or(""), std::string("true"));
 }
 
+TEST(TrainingSetupSnapshot, OmitsAdamEpsilonAtDefault) {
+	SnapshotTestStage stage;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_FALSE(FindTrainingParameter(snapshot, "Adam Epsilon").has_value());
+}
+
+TEST(TrainingSetupSnapshot, RecordsAdamEpsilonWhenChanged) {
+	SnapshotTestStage stage;
+	stage.learnerConfig.ppo.optimizer.adamEpsilon = 1e-5f;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Adam Epsilon").value_or(""), std::string("1e-05"));
+}
+
 TEST(TrainingStage, CopiesDecomposedCriticFromAgent) {
 	SnapshotTestStage defaultStage;
 	DecomposedCriticTestStage decomposedStage;

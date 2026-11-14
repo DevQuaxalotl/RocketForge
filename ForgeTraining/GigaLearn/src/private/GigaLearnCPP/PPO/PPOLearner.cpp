@@ -126,7 +126,7 @@ GGL::PPOLearner::PPOLearner(
 		models,
 		numCriticOutputs
 	);
-	optimizers.Attach(models);
+	optimizers.Attach(models, config.optimizer);
 
 	SetLearningRates(config.policyLR, config.criticLR);
 

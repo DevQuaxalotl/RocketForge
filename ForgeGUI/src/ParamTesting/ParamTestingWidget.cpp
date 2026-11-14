@@ -300,6 +300,7 @@ namespace
 				"Deterministic",
 				"Use Half Precision",
 				"Use TF32 Matmul",
+				"Adam Epsilon",
 				"Overbatching",
 				"Max Episode Duration",
 			};

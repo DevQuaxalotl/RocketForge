@@ -84,7 +84,7 @@ void GGL::PPGLearner::MakePPGModels(int obsSize, int numActions) {
 	auxConfig.addOutputLayer = true;
 	models.Add(new Model("aux_critic", auxConfig, device));
 
-	optimizers.Attach(models);
+	optimizers.Attach(models, config.optimizer);
 }
 
 void GGL::PPGLearner::LoadGuidingPolicyIfEnabled(int obsSize, int numActions) {

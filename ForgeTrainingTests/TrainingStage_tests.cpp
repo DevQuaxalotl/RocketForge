@@ -136,6 +136,20 @@ TEST(TrainingStage, AppliesAdvantageNormalizationOverrides) {
 	ASSERT_EQ(stage.learnerConfig.ppo.policyGradClipNorm, 1.25f);
 }
 
+TEST(TrainingStage, AppliesAdamEpsilonOverride) {
+	int regularCount = 0;
+	int kickoffCount = 0;
+	TestStateSetterStage stage(regularCount, kickoffCount, 1.f);
+
+	RocketForgeTraining::StageParameterOverride epsilonOverride;
+	epsilonOverride.group = "Training";
+	epsilonOverride.name = "Adam Epsilon";
+	epsilonOverride.value = "1e-5";
+	stage.SetParameterOverrides({ epsilonOverride });
+
+	ASSERT_EQ(stage.learnerConfig.ppo.optimizer.adamEpsilon, 1e-5f);
+}
+
 TEST(TrainingStage, AppliesCriticHeadLossWeightingOverride) {
 	int regularCount = 0;
 	int kickoffCount = 0;

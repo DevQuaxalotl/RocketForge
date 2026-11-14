@@ -61,7 +61,7 @@ namespace {
 		learner.optimizers.Clear();
 		learner.models.map["policy"] = tracked;
 		delete original;
-		learner.optimizers.Attach(learner.models);
+		learner.optimizers.Attach(learner.models, GGL::ModelOptimizerSettings{});
 		return tracked;
 	}
 }

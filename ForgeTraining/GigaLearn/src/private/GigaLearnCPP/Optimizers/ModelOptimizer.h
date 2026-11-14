@@ -2,6 +2,8 @@
 
 #include <GigaLearnInfer/Models.h>
 
+#include "GigaLearnCPP/Optimizers/ModelOptimizerSettings.h"
+
 #include <memory>
 
 namespace GGL {
@@ -14,7 +16,7 @@ namespace GGL {
 		ModelOptimizerSet(const ModelOptimizerSet&) = delete;
 		ModelOptimizerSet& operator=(const ModelOptimizerSet&) = delete;
 
-		void Attach(ModelSet& models);
+		void Attach(ModelSet& models, const ModelOptimizerSettings& settings);
 		void Clear();
 		bool Has(const Model& model) const;
 		void SetLearningRate(Model& model, float learningRate);

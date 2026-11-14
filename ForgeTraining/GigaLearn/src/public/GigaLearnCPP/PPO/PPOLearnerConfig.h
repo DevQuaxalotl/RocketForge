@@ -1,6 +1,7 @@
 #pragma once
 #include <RLGymCPP/BasicTypes/Lists.h>
 
+#include "GigaLearnCPP/Optimizers/ModelOptimizerSettings.h"
 #include "GigaLearnCPP/ScheduledValue.h"
 #include "GigaLearnCPP/PPO/DecomposedCriticConfig.h"
 #include "GigaLearnInfer/JsonArchive.h"
@@ -105,6 +106,9 @@ namespace GGL {
 		 * Process-wide: applied when a learner is constructed, and ignored on CPU.
 		 */
 		bool useTF32Matmul = false;
+
+		/** Settings for the optimizer of every model. */
+		ModelOptimizerSettings optimizer = {};
 
 		/**************** Set by TrainingStage ****************/
 

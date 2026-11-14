@@ -150,6 +150,7 @@ The following table lists the `learnerConfig` fields that stages change most oft
 | `ppo.gaeGamma` | Credit horizon. 0.99 is about 100 steps; 0.995 is about 200 steps. |
 | `ppo.normalizeAdvantages` | Normalizes advantages per batch. With this on, `entropyScale` and `policyGradClipNorm` need rescaling. |
 | `ppo.useTF32Matmul` | Runs fp32 matmuls on tensor cores with TF32 (Ampere and newer GPUs). Faster, with reduced matmul precision. |
+| `ppo.optimizer.adamEpsilon` | Epsilon of the Adam and AdamW updates (default `1e-8`). A larger value damps updates for parameters with tiny gradients. Other optimizer types ignore it. |
 
 ### Scheduled hyperparameters
 

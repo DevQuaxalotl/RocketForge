@@ -14,13 +14,14 @@
 namespace {
 	std::unique_ptr<torch::optim::Optimizer> MakeTorchOptimizer(
 		GGL::ModelOptimType type,
-		const std::vector<torch::Tensor>& parameters)
+		const std::vector<torch::Tensor>& parameters,
+		const GGL::ModelOptimizerSettings& settings)
 	{
 		switch (type) {
 		case GGL::ModelOptimType::ADAM:
-			return std::make_unique<torch::optim::Adam>(parameters, 0);
+			return std::make_unique<torch::optim::Adam>(parameters, torch::optim::AdamOptions(0).eps(settings.adamEpsilon));
 		case GGL::ModelOptimType::ADAMW:
-			return std::make_unique<torch::optim::AdamW>(parameters, 0);
+			return std::make_unique<torch::optim::AdamW>(parameters, torch::optim::AdamWOptions(0).eps(settings.adamEpsilon));
 		case GGL::ModelOptimType::ADAGRAD:
 			return std::make_unique<torch::optim::Adagrad>(parameters, 0);
 		case GGL::ModelOptimType::RMSPROP:
@@ -35,8 +36,8 @@ namespace {
 
 	class TorchModelOptimizer {
 	public:
-		TorchModelOptimizer(GGL::ModelOptimType type, const std::vector<torch::Tensor>& parameters)
-			: type(type), optimizer(MakeTorchOptimizer(type, parameters)) {}
+		TorchModelOptimizer(GGL::ModelOptimType type, const std::vector<torch::Tensor>& parameters, const GGL::ModelOptimizerSettings& settings)
+			: type(type), settings(settings), optimizer(MakeTorchOptimizer(type, parameters, settings)) {}
 
 		void SetLearningRate(float learningRate) {
 			for (auto& group : optimizer->param_groups()) {
@@ -75,15 +76,25 @@ namespace {
 			torch::serialize::InputArchive archive;
 			archive.load_from(path.string(), device);
 			optimizer->load(archive);
+
+			// load() restores the saved per-group options, which would override the configured epsilon.
+			for (auto& group : optimizer->param_groups()) {
+				if (type == GGL::ModelOptimType::ADAM)
+					static_cast<torch::optim::AdamOptions&>(group.options()).eps(settings.adamEpsilon);
+				else if (type == GGL::ModelOptimType::ADAMW)
+					static_cast<torch::optim::AdamWOptions&>(group.options()).eps(settings.adamEpsilon);
+			}
 		}
 
 	private:
 		GGL::ModelOptimType type;
+		GGL::ModelOptimizerSettings settings;
 		std::unique_ptr<torch::optim::Optimizer> optimizer;
 	};
 }
 
 struct GGL::ModelOptimizerSet::Impl {
+	ModelOptimizerSettings settings;
 	std::unordered_map<Model*, std::unique_ptr<TorchModelOptimizer>> byModel;
 };
 
@@ -91,12 +102,13 @@ GGL::ModelOptimizerSet::ModelOptimizerSet() : impl(std::make_unique<Impl>()) {}
 
 GGL::ModelOptimizerSet::~ModelOptimizerSet() = default;
 
-void GGL::ModelOptimizerSet::Attach(ModelSet& models) {
+void GGL::ModelOptimizerSet::Attach(ModelSet& models, const ModelOptimizerSettings& settings) {
+	impl->settings = settings;
 	impl->byModel.clear();
 	for (Model* model : models) {
 		impl->byModel.emplace(
 			model,
-			std::make_unique<TorchModelOptimizer>(model->config.optimType, model->parameters()));
+			std::make_unique<TorchModelOptimizer>(model->config.optimType, model->parameters(), impl->settings));
 	}
 }
 
