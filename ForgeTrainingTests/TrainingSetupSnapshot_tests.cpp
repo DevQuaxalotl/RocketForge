@@ -80,13 +80,62 @@ namespace {
 		}
 	};
 
-	std::optional<std::string> FindTrainingParameter(const RocketForge::TrainingSetupSnapshot& snapshot, const std::string& name) {
+	std::optional<std::string> FindParameter(
+		const RocketForge::TrainingSetupSnapshot& snapshot,
+		const std::string& group,
+		const std::string& name) {
 		for (const RocketForge::TrainingSetupParameter& parameter : snapshot.hyperparameters)
-			if (parameter.group == "Training" && parameter.name == name)
+			if (parameter.group == group && parameter.name == name)
 				return parameter.value;
 
 		return std::nullopt;
 	}
+
+	std::optional<std::string> FindTrainingParameter(const RocketForge::TrainingSetupSnapshot& snapshot, const std::string& name) {
+		return FindParameter(snapshot, "Training", name);
+	}
+
+	bool HasScheduleParameterStartingWith(const RocketForge::TrainingSetupSnapshot& snapshot, const std::string& prefix) {
+		for (const RocketForge::TrainingSetupParameter& parameter : snapshot.hyperparameters)
+			if (parameter.group == "Schedules" && parameter.name.rfind(prefix, 0) == 0)
+				return true;
+
+		return false;
+	}
+}
+
+TEST(TrainingSetupSnapshot, UnscheduledLearningRatesKeepTheirParameters) {
+	SnapshotTestStage stage;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Learning Rate").value_or(""), std::string("0.00015"));
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Policy LR").value_or(""), std::string("0.00015"));
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Critic LR").value_or(""), std::string("0.00015"));
+	ASSERT_FALSE(HasScheduleParameterStartingWith(snapshot, "PPO/Policy LR"));
+	ASSERT_FALSE(HasScheduleParameterStartingWith(snapshot, "PPO/Critic LR"));
+}
+
+TEST(TrainingSetupSnapshot, RecordsLearningRateRamps) {
+	SnapshotTestStage stage;
+	stage.learnerConfig.ppo.policyLR = GGL::ScheduledFloat::Ramp(GGL::ScheduleShape::EXPONENTIAL, 2e-4f, 5e-5f, 1000, 2000);
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_EQ(FindParameter(snapshot, "Schedules", "PPO/Policy LR Shape").value_or(""), std::string("exponential"));
+
+	const char* const recordedSuffixes[] = { " Target", " Amplitude", " Min", " Max", " Period Timesteps", " Start Timestep" };
+	for (const char* suffix : recordedSuffixes) {
+		SCOPED_TRACE(suffix);
+		ASSERT_TRUE(FindParameter(snapshot, "Schedules", std::string("PPO/Policy LR") + suffix).has_value());
+	}
+}
+
+TEST(TrainingSetupSnapshot, SineSchedulesRecordNoShape) {
+	SnapshotTestStage stage;
+	stage.learnerConfig.ppo.entropyScale = GGL::ScheduledFloat(0.02f, 0.01f, 100);
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_TRUE(FindParameter(snapshot, "Schedules", "PPO/Entropy Scale Target").has_value());
+	ASSERT_FALSE(FindParameter(snapshot, "Schedules", "PPO/Entropy Scale Shape").has_value());
 }
 
 TEST(TrainingSetupSnapshot, OmitsAdvantageNormalizationParametersAtDefaults) {

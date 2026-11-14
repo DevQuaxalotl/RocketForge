@@ -598,8 +598,6 @@ void GGL::PPOLearner::SetLearningRates(float policyLR, float criticLR) {
 
 	if (models["shared_head"])
 		optimizers.SetLearningRate(*models["shared_head"], RS_MIN(policyLR, criticLR));
-
-	RG_LOG("PPOLearner: " << RS_STR(std::scientific << "Set learning rate to [" << policyLR << ", " << criticLR << "]"));
 }
 
 GGL::ModelSet GGL::PPOLearner::GetPolicyModels() {

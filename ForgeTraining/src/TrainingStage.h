@@ -124,7 +124,7 @@ namespace RocketForge
 		std::string GetStageName() const { return stageName; }
 		std::string GetRunName() const { return runName; }
 		int GetTimestepsPerIteration() const { return timestepsPerIteration; }
-		float GetLearningRate() const { return learningRate; }
+		const GGL::ScheduledFloat& GetLearningRate() const { return learningRate; }
 		const std::vector<WeightedTeamSize>& GetWeightedTeamSizes() const { return weightedTeamSizes; }
 
 		/** Applies an already allocated segment label and refreshes derived config paths. */
@@ -155,8 +155,8 @@ namespace RocketForge
 		/** Sets learnerConfig.ppo.tsPerItr and batchSize. */
 		int timestepsPerIteration = 50'000;
 
-		/** Sets learnerConfig.ppo.policyLR and criticLR. */
-		float learningRate = 1.5e-4;
+		/** Sets learnerConfig.ppo.policyLR and criticLR. A constant, or a schedule such as GGL::ScheduledFloat::Ramp. */
+		GGL::ScheduledFloat learningRate = 1.5e-4f;
 
 		/** When true, kickoff state setters are removed from uneven team-size matchups. */
 		bool disableKickoffsForUnfairMatchups = false;

@@ -308,10 +308,24 @@ namespace
 		}
 
 		if (group == "Schedules") {
-			return name == "PPO/Entropy Scale Target" ||
-				name == "PPO/Entropy Scale Amplitude" ||
-				name == "PPO/Entropy Scale Period Timesteps" ||
-				name == "PPO/Entropy Scale Start Timestep";
+			static const std::set<QString> supported = {
+				"PPO/Entropy Scale Shape",
+				"PPO/Entropy Scale Target",
+				"PPO/Entropy Scale Amplitude",
+				"PPO/Entropy Scale Period Timesteps",
+				"PPO/Entropy Scale Start Timestep",
+				"PPO/Policy LR Shape",
+				"PPO/Policy LR Target",
+				"PPO/Policy LR Amplitude",
+				"PPO/Policy LR Period Timesteps",
+				"PPO/Policy LR Start Timestep",
+				"PPO/Critic LR Shape",
+				"PPO/Critic LR Target",
+				"PPO/Critic LR Amplitude",
+				"PPO/Critic LR Period Timesteps",
+				"PPO/Critic LR Start Timestep",
+			};
+			return supported.contains(name);
 		}
 
 		if (group == "PPG") {

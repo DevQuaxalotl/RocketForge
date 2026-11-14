@@ -91,6 +91,10 @@ namespace
 		if (!scheduled.IsScheduled())
 			return;
 
+		// Omitted for the default sine shape so existing sine schedules keep their setup hash.
+		if (scheduled.shape != GGL::ScheduleShape::SINE)
+			AddParameter(snapshot, "Schedules", name + " Shape", std::string(GGL::SCHEDULE_SHAPE_NAMES.NameOf(scheduled.shape)));
+
 		AddParameter(snapshot, "Schedules", name + " Target", scheduled.target);
 		AddParameter(snapshot, "Schedules", name + " Amplitude", scheduled.amplitude);
 		AddParameter(snapshot, "Schedules", name + " Min", scheduled.MinValue());
@@ -371,6 +375,8 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 	AddParameter(snapshot, "Training", "Overbatching", ppo.overbatching);
 	AddParameter(snapshot, "Training", "Max Episode Duration", ppo.maxEpisodeDuration);
 	AddScheduledFloatParameters(snapshot, "PPO/Entropy Scale", ppo.entropyScale);
+	AddScheduledFloatParameters(snapshot, "PPO/Policy LR", ppo.policyLR);
+	AddScheduledFloatParameters(snapshot, "PPO/Critic LR", ppo.criticLR);
 
 	// Recorded only when non-default so agents on defaults keep their existing setup hash.
 	if (ppo.normalizeAdvantages)

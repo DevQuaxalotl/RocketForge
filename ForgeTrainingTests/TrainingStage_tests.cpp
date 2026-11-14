@@ -200,6 +200,23 @@ namespace {
 			timestepsPerIteration = 456'000;
 		}
 	};
+
+	class LearningRateRampStage : public RocketForge::TrainingStage {
+	public:
+		explicit LearningRateRampStage(std::unique_ptr<Agent> agent) : TrainingStage(std::move(agent)) {
+			learningRate = GGL::ScheduledFloat::Ramp(GGL::ScheduleShape::EXPONENTIAL, 2e-4f, 5e-5f, 1000, 2000);
+		}
+	};
+}
+
+TEST(TrainingStage, LearningRateRampSchedulesBothLearnerRates) {
+	std::unique_ptr<LearningRateRampStage> stage = RocketForge::TrainingStage::Create<LearningRateRampStage>(std::make_unique<Agent>());
+	const GGL::PPOLearnerConfig& ppo = stage->learnerConfig.ppo;
+
+	ASSERT_TRUE(ppo.policyLR.IsScheduled());
+	ASSERT_TRUE(ppo.criticLR.IsScheduled());
+	ASSERT_NEAR(ppo.policyLR.ValueAt(1500), 1e-4f, 1e-9f);
+	ASSERT_NEAR(ppo.criticLR.ValueAt(1500), 1e-4f, 1e-9f);
 }
 
 TEST(TrainingStage, CreateAppliesStagePropertiesWithoutExplicitUpdateConfigs) {

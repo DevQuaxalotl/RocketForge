@@ -123,8 +123,6 @@ void GGL::PPGLearner::SetLearningRates(float policyLR, float criticLR) {
 	optimizers.SetLearningRate(*models["policy"], policyLR);
 	optimizers.SetLearningRate(*models["critic"], criticLR);
 	optimizers.SetLearningRate(*models["aux_critic"], policyLR);
-
-	RG_LOG("PPGLearner: " << RS_STR(std::scientific << "Set learning rate to [" << policyLR << ", " << criticLR << "]"));
 }
 
 GGL::ModelSet GGL::PPGLearner::GetPolicyModels() {

@@ -147,6 +147,44 @@ namespace RocketForge
 			return weighting;
 		}
 
+		GGL::ScheduleShape ParseScheduleShapeOverride(const RocketForgeTraining::StageParameterOverride& override)
+		{
+			GGL::ScheduleShape shape = GGL::ScheduleShape::SINE;
+			if (GGL::SCHEDULE_SHAPE_NAMES.ValueOf(Trim(override.value), shape))
+				return shape;
+
+			RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" must be sine, linear, cosine or exponential, got \""
+				<< override.value << "\"");
+			return shape;
+		}
+
+		// Applies a "Schedules" override named "<scheduleName> <field>"; returns false when the name is not one of its fields.
+		bool ApplyScheduleOverride(
+			GGL::ScheduledFloat& scheduled,
+			const std::string& scheduleName,
+			const RocketForgeTraining::StageParameterOverride& override)
+		{
+			const std::string namePrefix = scheduleName + " ";
+			if (override.name.rfind(namePrefix, 0) != 0)
+				return false;
+
+			const std::string field = override.name.substr(namePrefix.size());
+			if (field == "Shape")
+				scheduled.shape = ParseScheduleShapeOverride(override);
+			else if (field == "Target")
+				scheduled.target = ParseFloatOverride(override);
+			else if (field == "Amplitude")
+				scheduled.amplitude = ParseFloatOverride(override);
+			else if (field == "Period Timesteps")
+				scheduled.period = ParseUint64Override(override);
+			else if (field == "Start Timestep")
+				scheduled.startTimestep = ParseUint64Override(override);
+			else
+				return false;
+
+			return true;
+		}
+
 		std::string MakePlayerMetricPrefix(const GameState& state)
 		{
 			int playersOnTeams[2] = { 0, 0 };
@@ -587,17 +625,12 @@ namespace RocketForge
 					RG_ERR_CLOSE("Unsupported Param Testing training override: " << name);
 				}
 			} else if (group == "Schedules") {
-				if (name == "PPO/Entropy Scale Target") {
-					learnerConfig.ppo.entropyScale.target = ParseFloatOverride(override);
-				} else if (name == "PPO/Entropy Scale Amplitude") {
-					learnerConfig.ppo.entropyScale.amplitude = ParseFloatOverride(override);
-				} else if (name == "PPO/Entropy Scale Period Timesteps") {
-					learnerConfig.ppo.entropyScale.period = ParseUint64Override(override);
-				} else if (name == "PPO/Entropy Scale Start Timestep") {
-					learnerConfig.ppo.entropyScale.startTimestep = ParseUint64Override(override);
-				} else {
+				const bool applied = ApplyScheduleOverride(learnerConfig.ppo.entropyScale, "PPO/Entropy Scale", override)
+					|| ApplyScheduleOverride(learnerConfig.ppo.policyLR, "PPO/Policy LR", override)
+					|| ApplyScheduleOverride(learnerConfig.ppo.criticLR, "PPO/Critic LR", override);
+
+				if (!applied)
 					RG_ERR_CLOSE("Unsupported Param Testing schedule override: " << name);
-				}
 			} else if (group == "PPG") {
 				if (name == "Policy Epochs") {
 					learnerConfig.ppg.policyEpochs = static_cast<int>(ParseInt64Override(override));

@@ -118,13 +118,29 @@ namespace GGL {
 		/** Optimizer batch size for each PPO update. Set from TrainingStage::timestepsPerIteration. */
 		int64_t batchSize = 50'000;
 
-		/** Set from TrainingStage::learningRate. */
-		float policyLR = 3e-4f;
+		/**
+		 * Set from TrainingStage::learningRate.
+		 * Only Learner::config carries a schedule; the running PPOLearner's copy holds the applied value as a plain number.
+		 */
+		ScheduledFloat policyLR = 3e-4f;
 
-		/** Set from TrainingStage::learningRate. */
-		float criticLR = 3e-4f;
+		/** Set from TrainingStage::learningRate. Scheduled like policyLR. */
+		ScheduledFloat criticLR = 3e-4f;
 
 		/** Set from the Agent's network settings. */
 		PartialModelConfig policy, critic, sharedHead;
 	};
+
+	struct EffectiveLearningRates {
+		float policy = 0.f;
+		float critic = 0.f;
+	};
+
+	/** Advances both LR schedules to totalTimesteps; the warm-start multiplier applies to the policy only. */
+	inline EffectiveLearningRates UpdateLearningRates(PPOLearnerConfig& config, uint64_t totalTimesteps, float policyWarmStartMultiplier) {
+		EffectiveLearningRates rates = {};
+		rates.policy = config.policyLR.Update(totalTimesteps) * policyWarmStartMultiplier;
+		rates.critic = config.criticLR.Update(totalTimesteps);
+		return rates;
+	}
 }

@@ -156,21 +156,43 @@ The following table lists the `learnerConfig` fields that stages change most oft
 
 This feature is experimental.
 
-A `GGL::ScheduledFloat` field can follow a sine wave instead of staying constant.
-`ppo.entropyScale` is the only field that supports a schedule.
+A `GGL::ScheduledFloat` field can follow a schedule instead of staying constant.
+Three fields accept one: `ppo.entropyScale`, and the learning rates through the stage's `learningRate`
+(or `ppo.policyLR` and `ppo.criticLR` separately).
 The value is fixed during an iteration, updates between iterations,
-and is logged as `Scheduled/PPO/Entropy Scale`.
+and is logged as `Scheduled/PPO/Entropy Scale`, `Scheduled/PPO/Policy LR`, or `Scheduled/PPO/Critic LR`.
+Warm start multiplies the scheduled policy learning rate.
+
+A schedule has a `GGL::ScheduleShape`:
+
+| Shape | Behavior |
+|---|---|
+| `SINE` | Oscillates around a target. Built with `GGL::ScheduledFloat(target, amplitude, period)`. |
+| `LINEAR` | Ramps one way at a constant rate. |
+| `COSINE` | Ramps one way along a half cosine: slow at both ends, fastest in the middle. |
+| `EXPONENTIAL` | Ramps one way by a constant ratio, which suits learning rates. Both endpoints must be non-zero and share a sign. |
+
+`GGL::ScheduledFloat::Ramp(shape, startValue, endValue, startTimestep, endTimestep)` builds a one-way ramp.
+It holds `startValue` before `startTimestep` and `endValue` after `endTimestep`.
+Timesteps are the build's total timesteps, not the stage's.
+Any `ScheduledFloat`, entropy scale included, accepts a ramp.
 
 ```cpp
 // target 0.02, +/- 0.01, one full cycle per 10M timesteps
 learnerConfig.ppo.entropyScale = GGL::ScheduledFloat(0.02f, 0.01f, 10'000'000);
+
+// Decay the learning rate from 1.5e-4 to 4e-5 between 3B and 5B build timesteps
+learningRate = GGL::ScheduledFloat::Ramp(GGL::ScheduleShape::EXPONENTIAL, 1.5e-4f, 4e-5f, 3'000'000'000, 5'000'000'000);
 ```
 
 Assigning a plain `float` makes the value constant again.
+The training setup records a schedule's parameters in its `Schedules` group, so adding or changing one starts a new segment.
+Param Testing overrides in that group take `<name> Shape` (`sine`, `linear`, `cosine`, or `exponential`), `Target`, `Amplitude`,
+`Period Timesteps`, and `Start Timestep`, where `<name>` is `PPO/Entropy Scale`, `PPO/Policy LR`, or `PPO/Critic LR`.
 
 No evidence shows that a cycling entropy trains better than a constant one,
 so we recommend a constant unless you're experimenting.
-Before you use a schedule, consider the following behavior:
+Before you use a sine schedule, consider the following behavior:
 
 - **Each peak re-randomizes the policy.**
   Raising entropy pushes the policy back toward random actions,
@@ -183,6 +205,5 @@ Before you use a schedule, consider the following behavior:
 - **The cycle runs on the build's total timesteps.**
   The phase is measured from `startTimestep` (default `0`) against the whole build's trained timesteps, not the stage's,
   so a stage that starts partway through a build also starts partway through the cycle.
-- **The schedule only oscillates.**
-  It has no one-way anneal that starts high and decays to a floor,
-  so a schedule always swings back up.
+- **A sine schedule always swings back up.**
+  For a one-way anneal that starts high and decays to a floor, use a ramp instead.

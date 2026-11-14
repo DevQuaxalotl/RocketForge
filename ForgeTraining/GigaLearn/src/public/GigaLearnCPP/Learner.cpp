@@ -162,25 +162,37 @@ namespace {
 		dest.insert(dest.end(), startItr, startItr + rowSize);
 	}
 
-	void ApplyScheduledFloat(
+	// Validates and advances a configured schedule, reporting its value under "Scheduled/<name>" when it is scheduled.
+	float UpdateScheduledFloat(
 		GGL::ScheduledFloat& configured,
-		GGL::ScheduledFloat& live,
 		uint64_t totalTimesteps,
-		const char* name,
-		const char* metricKey,
+		const std::string& name,
 		GGL::Report& report) {
 		if (!configured.HasFiniteInputs())
 			RG_ERR_CLOSE("ScheduledFloat \"" << name << "\" has non-finite schedule inputs");
 		if (configured.amplitude != 0.f && configured.period == 0)
 			RG_ERR_CLOSE("ScheduledFloat \"" << name << "\" needs a positive period when amplitude is non-zero");
+		if (!configured.HasValidShapeInputs())
+			RG_ERR_CLOSE("ScheduledFloat \"" << name << "\" is an exponential ramp, so its endpoints must be non-zero and share a sign");
 
 		const float value = configured.Update(totalTimesteps);
 		if (!std::isfinite(value))
 			RG_ERR_CLOSE("ScheduledFloat \"" << name << "\" produced a non-finite value");
 
-		live = configured;
 		if (configured.IsScheduled())
-			report[metricKey] = value;
+			report["Scheduled/" + name] = value;
+
+		return value;
+	}
+
+	void ApplyScheduledFloat(
+		GGL::ScheduledFloat& configured,
+		GGL::ScheduledFloat& live,
+		uint64_t totalTimesteps,
+		const std::string& name,
+		GGL::Report& report) {
+		UpdateScheduledFloat(configured, totalTimesteps, name, report);
+		live = configured;
 	}
 
 	void ApplyScheduledConfigValues(GGL::Learner& learner, GGL::Report& report) {
@@ -189,8 +201,11 @@ namespace {
 			learner.ppo->config.entropyScale,
 			learner.totalTimesteps,
 			"PPO/Entropy Scale",
-			"Scheduled/PPO/Entropy Scale",
 			report);
+
+		// The learning rates reach the PPO learner once per iteration through UpdateLearningRates, which also applies warm start.
+		UpdateScheduledFloat(learner.config.ppo.policyLR, learner.totalTimesteps, "PPO/Policy LR", report);
+		UpdateScheduledFloat(learner.config.ppo.criticLR, learner.totalTimesteps, "PPO/Critic LR", report);
 	}
 	
 	std::string TeamSizeLabel(int playerCount) {
@@ -502,17 +517,28 @@ void GGL::Learner::SaveStats(std::filesystem::path path) {
 
 	// NOTE: scheduled_values is diagnostic-only (never read back by LoadStats), so it stays a
 	// raw JSON write like the wandb/metrics payloads rather than a JsonArchive round-trip.
-	if (config.ppo.entropyScale.IsScheduled()) {
-		j["scheduled_values"] = json::array();
-		const GGL::ScheduledFloat& scheduled = config.ppo.entropyScale;
+	const std::pair<const char*, const GGL::ScheduledFloat*> scheduledValues[] = {
+		{ "PPO/Entropy Scale", &config.ppo.entropyScale },
+		{ "PPO/Policy LR", &config.ppo.policyLR },
+		{ "PPO/Critic LR", &config.ppo.criticLR },
+	};
+
+	for (const auto& [name, scheduled] : scheduledValues) {
+		if (!scheduled->IsScheduled())
+			continue;
+
+		if (!j.contains("scheduled_values"))
+			j["scheduled_values"] = json::array();
+
 		j["scheduled_values"].push_back({
-			{ "name", "PPO/Entropy Scale" },
-			{ "target", scheduled.target },
-			{ "amplitude", scheduled.amplitude },
-			{ "period_timesteps", scheduled.period },
-			{ "start_timestep", scheduled.startTimestep },
-			{ "phase_offset_radians", scheduled.phaseOffsetRadians },
-			{ "last_value", scheduled.Get() },
+			{ "name", name },
+			{ "shape", GGL::SCHEDULE_SHAPE_NAMES.NameOf(scheduled->shape) },
+			{ "target", scheduled->target },
+			{ "amplitude", scheduled->amplitude },
+			{ "period_timesteps", scheduled->period },
+			{ "start_timestep", scheduled->startTimestep },
+			{ "phase_offset_radians", scheduled->phaseOffsetRadians },
+			{ "last_value", scheduled->Get() },
 			{ "last_timestep", totalTimesteps }
 		});
 	}
@@ -2345,17 +2371,20 @@ void GGL::Learner::Start() {
 				// Warm start temporarily lowers policy LR after checkpoint resume to avoid unstable first updates.
 				if (warmStartIterationsLeft > 0 && !warmStartActive) {
 					RG_LOG("[WarmStartPolicy] Applying reduced policy LR");
-					ppo->SetLearningRates(
-						config.ppo.policyLR * config.warmStartPolicyLRMult,
-						config.ppo.criticLR);
 					warmStartActive = true;
 				}
 
 				if (warmStartIterationsLeft == 0 && warmStartActive) {
 					RG_LOG("[WarmStartPolicy] Restoring base learning rates");
-					ppo->SetLearningRates(config.ppo.policyLR, config.ppo.criticLR);
 					warmStartActive = false;
 				}
+
+				const float policyWarmStartMultiplier = warmStartActive ? config.warmStartPolicyLRMult : 1.f;
+				const EffectiveLearningRates learningRates = UpdateLearningRates(config.ppo, totalTimesteps, policyWarmStartMultiplier);
+
+				// Compared against the learner's live rates, since PPOLearner::LoadFrom re-applies its own values.
+				if (learningRates.policy != ppo->config.policyLR.Get() || learningRates.critic != ppo->config.criticLR.Get())
+					ppo->SetLearningRates(learningRates.policy, learningRates.critic);
 
 				// Learn
 				Timer learnTimer = {};
