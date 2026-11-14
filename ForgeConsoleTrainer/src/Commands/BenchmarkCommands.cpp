@@ -53,6 +53,7 @@ namespace {
 		"  --checkpoint-path <path>    Segment `checkpoints` folder to start from instead of a fresh policy\n"
 		"  --graphs                    Enable CUDA graphs (off by default so runs compare like for like)\n"
 		"  --tf32                      Allow TF32 tensor-core matmuls (CUDA only; changes numerics; use it in both arms unless it is the change being measured)\n"
+		"  --half-train                Run training forward passes under bf16 autocast (CUDA only; changes numerics; use it in both arms unless it is the change being measured)\n"
 		"  --recent-opponents          Train against the build's recent policy versions (needs --checkpoint-path)\n"
 		"  --warmup-iterations <n>     Iterations excluded from the steady-state figures (default: 3)\n"
 		"  --iterations <n>            Measured iterations (default: 4)\n"
@@ -253,6 +254,7 @@ int RocketForge::Cli::RunTrainingBenchmarkCommand(const CliArgs& args)
 
 	const bool useGraphs = args.Has("--graphs");
 	const bool useTF32Matmul = args.Has("--tf32");
+	const bool useHalfPrecisionTraining = args.Has("--half-train");
 	const bool useRecentOpponents = args.Has("--recent-opponents");
 	const uint64_t iterations = GetPositive(args, "--iterations").value_or(4);
 	const uint64_t warmupIterations = args.GetUint64("--warmup-iterations").value_or(3);
@@ -351,11 +353,13 @@ int RocketForge::Cli::RunTrainingBenchmarkCommand(const CliArgs& args)
 	config.ppo.microBatchSize = microBatch;
 	config.ppo.useCudaGraphs = useGraphs;
 	config.ppo.useTF32Matmul = useTF32Matmul;
+	config.ppo.useHalfPrecisionTraining = useHalfPrecisionTraining;
 
 	cout << "Training benchmark: agent=" << agentName
 		<< " stage=" << stageName
 		<< " graphs=" << (useGraphs ? "on" : "off")
 		<< " tf32=" << (useTF32Matmul ? "on" : "off")
+		<< " halfTrain=" << (useHalfPrecisionTraining ? "on" : "off")
 		<< " recentOpponents=" << (useRecentOpponents ? "on" : "off")
 		<< " warmupIterations=" << warmupIterations
 		<< " iterations=" << iterations
@@ -460,7 +464,7 @@ vector<CliCommand> RocketForge::Cli::BenchmarkCommands()
 	trainingBenchmark.options.valueOptions = {
 		"--agent", "--stage", "--checkpoint-path", "--warmup-iterations", "--iterations", "--timesteps", "--arenas", "--microbatch", "--seed",
 	};
-	trainingBenchmark.options.switches = { "--graphs", "--tf32", "--recent-opponents", "--performance-cores" };
+	trainingBenchmark.options.switches = { "--graphs", "--tf32", "--half-train", "--recent-opponents", "--performance-cores" };
 	trainingBenchmark.run = RunTrainingBenchmarkCommand;
 
 	CliCommand modelBenchmark;

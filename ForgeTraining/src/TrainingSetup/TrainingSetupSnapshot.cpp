@@ -388,6 +388,9 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 	if (ppo.useTF32Matmul)
 		AddParameter(snapshot, "Training", "Use TF32 Matmul", ppo.useTF32Matmul);
 
+	if (ppo.useHalfPrecisionTraining)
+		AddParameter(snapshot, "Training", "Use Half Precision Training", ppo.useHalfPrecisionTraining);
+
 	if (ppo.optimizer.adamEpsilon != GGL::ModelOptimizerSettings{}.adamEpsilon)
 		AddParameter(snapshot, "Training", "Adam Epsilon", ppo.optimizer.adamEpsilon);
 

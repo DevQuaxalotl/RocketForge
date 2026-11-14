@@ -10,17 +10,38 @@
 #define RG_NO_GRAD torch::NoGradGuard _noGradGuard
 
 #define RG_AUTOCAST_ON() { \
-at::autocast::set_enabled(true); \
-at::autocast::set_autocast_gpu_dtype(torch::kBFloat16); \
-at::autocast::set_autocast_cpu_dtype(torch::kFloat); \
+at::autocast::set_autocast_dtype(at::kCUDA, torch::kBFloat16); \
+at::autocast::set_autocast_enabled(at::kCUDA, true); \
 }
 
 #define RG_AUTOCAST_OFF() { \
 at::autocast::clear_cache(); \
-at::autocast::set_enabled(false); \
+at::autocast::set_autocast_enabled(at::kCUDA, false); \
 }
 
 #define RG_HALFPERC_TYPE torch::ScalarType::BFloat16
+
+namespace GGL {
+	/** Enables bf16 autocast for its lifetime when constructed with true; does nothing otherwise. */
+	class AutocastGuard {
+	public:
+		explicit AutocastGuard(bool enable) : _enabled(enable) {
+			if (_enabled)
+				RG_AUTOCAST_ON();
+		}
+
+		~AutocastGuard() {
+			if (_enabled)
+				RG_AUTOCAST_OFF();
+		}
+
+		AutocastGuard(const AutocastGuard&) = delete;
+		AutocastGuard& operator=(const AutocastGuard&) = delete;
+
+	private:
+		bool _enabled;
+	};
+}
 
 namespace GGL {
 	template <typename T>

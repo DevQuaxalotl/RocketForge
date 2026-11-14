@@ -179,6 +179,50 @@ TEST(TrainingStage, AppliesMuonOverrides) {
 	ASSERT_NEAR(muon.weightDecay, 0.01f, 1e-6f);
 }
 
+TEST(TrainingStage, AppliesScheduleAndPrecisionOverrides) {
+	struct Case {
+		const char* group;
+		const char* name;
+		const char* value;
+	};
+
+	const Case cases[] = {
+		{ "Schedules", "PPO/Policy LR Shape", "exponential" },
+		{ "Schedules", "PPO/Policy LR Target", "0.0003" },
+		{ "Schedules", "PPO/Policy LR Amplitude", "-0.00029" },
+		{ "Schedules", "PPO/Policy LR Period Timesteps", "5000000" },
+		{ "Schedules", "PPO/Policy LR Start Timestep", "1000" },
+		{ "Schedules", "PPO/Entropy Scale Period Timesteps", "777" },
+		{ "Training", "Use TF32 Matmul", "true" },
+		{ "Training", "Use Half Precision Training", "true" },
+	};
+
+	int regularCount = 0;
+	int kickoffCount = 0;
+	TestStateSetterStage stage(regularCount, kickoffCount, 1.f);
+
+	std::vector<RocketForgeTraining::StageParameterOverride> overrides;
+	for (const Case& testCase : cases) {
+		RocketForgeTraining::StageParameterOverride parameterOverride;
+		parameterOverride.group = testCase.group;
+		parameterOverride.name = testCase.name;
+		parameterOverride.value = testCase.value;
+		overrides.push_back(parameterOverride);
+	}
+
+	stage.SetParameterOverrides(overrides);
+
+	const GGL::PPOLearnerConfig& ppo = stage.learnerConfig.ppo;
+	ASSERT_EQ(ppo.policyLR.shape, GGL::ScheduleShape::EXPONENTIAL);
+	ASSERT_NEAR(ppo.policyLR.target, 0.0003f, 1e-9f);
+	ASSERT_NEAR(ppo.policyLR.amplitude, -0.00029f, 1e-9f);
+	ASSERT_EQ(ppo.policyLR.period, 5000000u);
+	ASSERT_EQ(ppo.policyLR.startTimestep, 1000u);
+	ASSERT_EQ(ppo.entropyScale.period, 777u);
+	ASSERT_TRUE(ppo.useTF32Matmul);
+	ASSERT_TRUE(ppo.useHalfPrecisionTraining);
+}
+
 TEST(TrainingStage, AppliesCriticHeadLossWeightingOverride) {
 	int regularCount = 0;
 	int kickoffCount = 0;

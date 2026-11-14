@@ -107,6 +107,14 @@ namespace GGL {
 		 */
 		bool useTF32Matmul = false;
 
+		/**
+		 * Runs the PPO training forward passes under bf16 autocast on CUDA; ignored on CPU.
+		 * Needs a GPU with bf16 support (RTX 30-series or newer).
+		 * Separate from useHalfPrecision, which covers inference.
+		 * PPG's learner ignores it.
+		 */
+		bool useHalfPrecisionTraining = false;
+
 		/** Settings for the optimizer of every model. */
 		ModelOptimizerSettings optimizer = {};
 

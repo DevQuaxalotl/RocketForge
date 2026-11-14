@@ -493,6 +493,7 @@ Options:
   --checkpoint-path <path>    Segment `checkpoints` folder to start from instead of a fresh policy
   --graphs                    Enable CUDA graphs (off by default so runs compare like for like)
   --tf32                      Allow TF32 tensor-core matmuls (CUDA only; changes numerics; use it in both arms unless it is the change being measured)
+  --half-train                Run training forward passes under bf16 autocast (CUDA only; changes numerics; use it in both arms unless it is the change being measured)
   --recent-opponents          Train against the build's recent policy versions (needs --checkpoint-path)
   --warmup-iterations <n>     Iterations excluded from the steady-state figures (default: 3)
   --iterations <n>            Measured iterations (default: 4)

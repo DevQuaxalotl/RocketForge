@@ -226,14 +226,21 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 				auto oldProbs = batchOldProbs.slice(0, start, stop);
 				auto targetValues = batchTargetValues.slice(0, start, stop);
 
+				const bool useAutocast = config.useHalfPrecisionTraining && device.is_cuda();
+
 				torch::Tensor probs, logProbs, entropy, ratio, clipped, policyLoss, ppoLoss;
 				if (trainPolicy) {
 
 					// Get policy log probs and entropy
 					{
 						const bool useHalfPrecision = false;
-						probs = ModelManager::InferPolicyProbsFromModels(
-							models, obs, actionMasks, config.policyTemperature, useHalfPrecision, config.minActionProbability);
+						{
+							AutocastGuard autocastGuard(useAutocast);
+							probs = ModelManager::InferPolicyProbsFromModels(
+								models, obs, actionMasks, config.policyTemperature, useHalfPrecision, config.minActionProbability);
+						}
+						probs = probs.to(torch::kFloat);
+
 						logProbs = (probs + ACTION_ZERO_PROB).log().gather(-1, acts.unsqueeze(-1));
 						entropy = ComputeEntropy(probs, actionMasks, config.maskEntropy);
 						avgEntropy.Add(entropy);
@@ -280,13 +287,22 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 				torch::Tensor criticLoss;
 				if (trainCritic) {
 					if (config.decomposedCritic.enabled) {
-						torch::Tensor headValues = ModelManager::InferCriticHeads(obs, models, config.useHalfPrecision);
+						torch::Tensor headValues;
+						{
+							AutocastGuard autocastGuard(useAutocast);
+							headValues = ModelManager::InferCriticHeads(obs, models, config.useHalfPrecision).to(torch::kFloat);
+						}
+
 						torch::Tensor lossWeights = batchCriticLossWeights.slice(0, start, stop);
 						RG_ASSERT(headValues.sizes() == targetValues.sizes() && lossWeights.sizes() == targetValues.sizes());
 
 						criticLoss = (lossWeights * (headValues - targetValues).square()).mean();
 					} else {
-						auto vals = ModelManager::InferCritic(obs, models, config.useHalfPrecision);
+						torch::Tensor vals;
+						{
+							AutocastGuard autocastGuard(useAutocast);
+							vals = ModelManager::InferCritic(obs, models, config.useHalfPrecision).to(torch::kFloat);
+						}
 
 						// Compute value loss
 						vals = vals.view_as(targetValues);

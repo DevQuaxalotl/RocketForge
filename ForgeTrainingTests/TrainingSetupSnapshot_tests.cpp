@@ -173,6 +173,21 @@ TEST(TrainingSetupSnapshot, RecordsTF32MatmulWhenEnabled) {
 	ASSERT_EQ(FindTrainingParameter(snapshot, "Use TF32 Matmul").value_or(""), std::string("true"));
 }
 
+TEST(TrainingSetupSnapshot, OmitsHalfPrecisionTrainingAtDefault) {
+	SnapshotTestStage stage;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_FALSE(FindTrainingParameter(snapshot, "Use Half Precision Training").has_value());
+}
+
+TEST(TrainingSetupSnapshot, RecordsHalfPrecisionTrainingWhenEnabled) {
+	SnapshotTestStage stage;
+	stage.learnerConfig.ppo.useHalfPrecisionTraining = true;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Use Half Precision Training").value_or(""), std::string("true"));
+}
+
 TEST(TrainingSetupSnapshot, OmitsAdamEpsilonAtDefault) {
 	SnapshotTestStage stage;
 	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);

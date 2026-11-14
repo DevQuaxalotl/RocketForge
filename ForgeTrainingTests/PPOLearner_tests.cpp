@@ -6,6 +6,8 @@
 #include <GigaLearnCPP/PPO/PPOLearner.h>
 #include <GigaLearnCPP/Util/Report.h>
 
+#include <GigaLearnInfer/FrameworkTorch.h>
+
 #include <ATen/Context.h>
 #include <torch/cuda.h>
 
@@ -50,6 +52,37 @@ namespace {
 	struct TF32Restorer {
 		~TF32Restorer() { at::globalContext().setAllowTF32CuBLAS(false); }
 	};
+
+	// Autocast is thread-local state, so a failed assertion must not leave it on for later tests.
+	struct AutocastRestorer {
+		~AutocastRestorer() { RG_AUTOCAST_OFF(); }
+	};
+
+	struct LearnResult {
+		torch::Tensor policyBefore, policyAfter, criticBefore, criticAfter;
+		GGL::Report report;
+	};
+
+	LearnResult LearnOnce(bool useHalfPrecisionTraining, torch::Device device, bool isFirstIteration) {
+		torch::manual_seed(0);
+		GGL::PPOLearnerConfig config = MakeTinyPPOConfig();
+		config.useHalfPrecisionTraining = useHalfPrecisionTraining;
+
+		GGL::PPOLearner learner(OBS_SIZE, NUM_ACTIONS, config, device);
+		GGL::ExperienceBuffer experience = MakeTinyExperience(device);
+
+		LearnResult result = {};
+		result.policyBefore = learner.models["policy"]->CopyParams().clone();
+		result.criticBefore = learner.models["critic"]->CopyParams().clone();
+		learner.Learn(experience, result.report, isFirstIteration);
+		result.policyAfter = learner.models["policy"]->CopyParams().clone();
+		result.criticAfter = learner.models["critic"]->CopyParams().clone();
+		return result;
+	}
+
+	float RelativeDifference(float actual, float expected) {
+		return std::abs(actual - expected) / std::max(std::abs(expected), 1e-8f);
+	}
 }
 
 TEST(PPOLearner, AppliesTF32MatmulSettingOnCuda) {
@@ -94,4 +127,51 @@ TEST(PPOLearner, LearnsWithMuon) {
 	torch::Tensor policyAfter = learner.models["policy"]->CopyParams();
 	ASSERT_TRUE(torch::isfinite(policyAfter).all().item<bool>());
 	ASSERT_FALSE(torch::equal(policyBefore, policyAfter));
+}
+
+TEST(PPOLearner, HalfPrecisionTrainingIsIgnoredOnCpu) {
+	const bool isFirstIteration = true;
+	const bool fullPrecisionTraining = false;
+	const bool halfPrecisionTraining = true;
+
+	LearnResult fullPrecision = LearnOnce(fullPrecisionTraining, torch::kCPU, isFirstIteration);
+	LearnResult halfPrecision = LearnOnce(halfPrecisionTraining, torch::kCPU, isFirstIteration);
+
+	ASSERT_TRUE(torch::equal(fullPrecision.policyAfter, halfPrecision.policyAfter));
+	ASSERT_TRUE(torch::equal(fullPrecision.criticAfter, halfPrecision.criticAfter));
+}
+
+TEST(PPOLearner, HalfPrecisionTrainingUpdatesModelsAndRestoresAutocast) {
+	ROCKETFORGE_REQUIRE_CUDA();
+	AutocastRestorer restorer;
+
+	const bool useHalfPrecisionTraining = true;
+	const bool isFirstIteration = true;
+
+	LearnResult result = LearnOnce(useHalfPrecisionTraining, torch::kCUDA, isFirstIteration);
+
+	ASSERT_TRUE(torch::isfinite(result.policyAfter).all().item<bool>());
+	ASSERT_TRUE(torch::isfinite(result.criticAfter).all().item<bool>());
+	ASSERT_FALSE(torch::equal(result.policyBefore, result.policyAfter));
+	ASSERT_FALSE(torch::equal(result.criticBefore, result.criticAfter));
+	ASSERT_FALSE(at::autocast::is_autocast_enabled(at::kCUDA));
+}
+
+TEST(PPOLearner, HalfPrecisionLossesStayCloseToFullPrecision) {
+	ROCKETFORGE_REQUIRE_CUDA();
+	AutocastRestorer restorer;
+	const bool isFirstIteration = false;
+	const bool fullPrecisionTraining = false;
+	const bool halfPrecisionTraining = true;
+
+	LearnResult fullPrecision = LearnOnce(fullPrecisionTraining, torch::kCUDA, isFirstIteration);
+	LearnResult halfPrecision = LearnOnce(halfPrecisionTraining, torch::kCUDA, isFirstIteration);
+
+	const char* const metrics[] = { "LossAndEntropy/Critic Loss", "LossAndEntropy/Policy Entropy" };
+	for (const char* metric : metrics) {
+		SCOPED_TRACE(metric);
+		const float expected = fullPrecision.report[metric];
+		const float actual = halfPrecision.report[metric];
+		ASSERT_LT(RelativeDifference(actual, expected), 0.05f) << "full=" << expected << " half=" << actual;
+	}
 }

@@ -300,6 +300,7 @@ namespace
 				"Deterministic",
 				"Use Half Precision",
 				"Use TF32 Matmul",
+				"Use Half Precision Training",
 				"Adam Epsilon",
 				"Muon Momentum",
 				"Muon Nesterov",
