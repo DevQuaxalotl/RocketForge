@@ -109,6 +109,21 @@ TEST(TrainingSetupSnapshot, RecordsAdvantageNormalizationWhenEnabled) {
 	ASSERT_EQ(FindTrainingParameter(snapshot, "Policy Grad Clip Norm").value_or(""), std::string("1.7"));
 }
 
+TEST(TrainingSetupSnapshot, OmitsTF32MatmulAtDefault) {
+	SnapshotTestStage stage;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_FALSE(FindTrainingParameter(snapshot, "Use TF32 Matmul").has_value());
+}
+
+TEST(TrainingSetupSnapshot, RecordsTF32MatmulWhenEnabled) {
+	SnapshotTestStage stage;
+	stage.learnerConfig.ppo.useTF32Matmul = true;
+	RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(&stage);
+
+	ASSERT_EQ(FindTrainingParameter(snapshot, "Use TF32 Matmul").value_or(""), std::string("true"));
+}
+
 TEST(TrainingStage, CopiesDecomposedCriticFromAgent) {
 	SnapshotTestStage defaultStage;
 	DecomposedCriticTestStage decomposedStage;

@@ -100,6 +100,12 @@ namespace GGL {
 		/** Uses CUDA graph replay for graph-safe GPU inference paths. */
 		bool useCudaGraphs = true;
 
+		/**
+		 * Lets fp32 matmuls run on tensor cores with TF32 (10-bit mantissa), trading precision for speed on Ampere and newer GPUs.
+		 * Process-wide: applied when a learner is constructed, and ignored on CPU.
+		 */
+		bool useTF32Matmul = false;
+
 		/**************** Set by TrainingStage ****************/
 
 		/** Set from TrainingStage::timestepsPerIteration. */

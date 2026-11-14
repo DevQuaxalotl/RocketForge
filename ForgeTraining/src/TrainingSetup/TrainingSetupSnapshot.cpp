@@ -379,6 +379,9 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 		AddParameter(snapshot, "Training", "Advantage Norm Epsilon", ppo.advantageNormEpsilon);
 	}
 
+	if (ppo.useTF32Matmul)
+		AddParameter(snapshot, "Training", "Use TF32 Matmul", ppo.useTF32Matmul);
+
 	if (ppo.policyGradClipNorm != GGL::PPOLearnerConfig{}.policyGradClipNorm)
 		AddParameter(snapshot, "Training", "Policy Grad Clip Norm", ppo.policyGradClipNorm);
 

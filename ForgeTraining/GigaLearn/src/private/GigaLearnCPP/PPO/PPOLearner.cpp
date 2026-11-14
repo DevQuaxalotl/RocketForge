@@ -3,6 +3,7 @@
 #include "DecomposedCritic.h"
 #include "TransferLearning.h"
 
+#include <ATen/Context.h>
 #include <string_view>
 #include <torch/nn/utils/convert_parameters.h>
 #include <torch/csrc/api/include/torch/serialize.h>
@@ -106,6 +107,9 @@ GGL::PPOLearner::PPOLearner(
 		RG_ERR_CLOSE(
 			"PPOLearner: config.batchSize (" << config.batchSize
 			<< ") must be a multiple of config.microBatchSize (" << config.microBatchSize << ")");
+
+	// Set before the initializeModels early-out so PPG learners, which build their base without models, get it too.
+	at::globalContext().setAllowTF32CuBLAS(config.useTF32Matmul && device.is_cuda());
 
 	if (!initializeModels)
 		return;

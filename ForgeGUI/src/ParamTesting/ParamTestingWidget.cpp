@@ -299,6 +299,7 @@ namespace
 				"Mask Entropy",
 				"Deterministic",
 				"Use Half Precision",
+				"Use TF32 Matmul",
 				"Overbatching",
 				"Max Episode Duration",
 			};

@@ -575,6 +575,8 @@ namespace RocketForge
 					learnerConfig.ppo.deterministic = ParseBoolOverride(override);
 				} else if (name == "Use Half Precision") {
 					learnerConfig.ppo.useHalfPrecision = ParseBoolOverride(override);
+				} else if (name == "Use TF32 Matmul") {
+					learnerConfig.ppo.useTF32Matmul = ParseBoolOverride(override);
 				} else if (name == "Overbatching") {
 					learnerConfig.ppo.overbatching = ParseBoolOverride(override);
 				} else if (name == "Max Episode Duration") {
