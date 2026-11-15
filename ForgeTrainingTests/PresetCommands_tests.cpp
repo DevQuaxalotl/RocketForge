@@ -157,7 +157,7 @@ TEST(ResetProgress, ClearsAQueueAndSaysWhatEachEntryGoesBackTo)
 	EXPECT_NE(run.out.find("3. example-ball-chase  v1.02"), std::string::npos) << run.out;
 	EXPECT_NE(run.out.find("Every entry goes back to the start, branch and target it had before the queue ran."), std::string::npos) << run.out;
 	EXPECT_NE(
-		run.out.find("Entries recorded by an older version go back to branch main instead, and the first entry to starting from scratch."),
+		run.out.find("Entries recorded by an older version go back to branch main instead, and each chain start to starting from scratch."),
 		std::string::npos) << run.out;
 	EXPECT_NE(run.out.find(std::string("Trained segments stay in build ") + PRESET_BUILD + "."), std::string::npos) << run.out;
 	EXPECT_NE(run.out.find("Reset 2 entries."), std::string::npos) << run.out;

@@ -5,6 +5,7 @@
 #include "VersionManagementDialog.h"
 #include "ParamTesting/ParamTestingWidget.h"
 #include "TrainingSetup/TrainingQueueWidget.h"
+#include "TrainingSetup/TrainingStageRowWidget.h"
 #include "Widgets/AgentComboBox.h"
 #include <GigaLearnInfer/AgentRegistry.h>
 #include <QComboBox>
@@ -16,12 +17,18 @@
 #include "Widgets/TrainingMonitorWindow.h"
 #include <Settings/ForgePresets.h>
 #include <Storage/BuildStorage.h>
+#include <Storage/TrainingBuildLock.h>
+#include <GigaLearnCPP/SegmentVersioning.h>
+#include "MainWindow/TrainingStartPreflight.h"
 #include <GigaLearnCPP/Util/Report.h>
 #include <QApplication>
+#include <QCheckBox>
 #include <QDir>
 #include <QFile>
 #include <QGroupBox>
 #include <QLabel>
+#include <QPushButton>
+#include <QRadioButton>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -67,6 +74,11 @@ namespace {
             Save(agentA, MAIN_PRESET_NAME, MakeQueue(agentA, {1}));
             Save(agentA, "p", MakeQueue(agentA, {3, 7}));
             Save(agentB, MAIN_PRESET_NAME, MakeQueue(agentB, {5}));
+        }
+
+        /** Creates an empty build for agentName, so the window and queue have a build to plan and lock against. */
+        void AddBuild(const std::string& agentName, const std::string& buildName) const {
+            BuildStorage(fs::path(directory.path().toStdString()) / agentName / "Models", buildName).EnsureBuildExists();
         }
 
         static ForgeSettings MakeQueue(const std::string& agentName, const std::vector<uint64_t>& targetsInMillions) {
@@ -207,6 +219,139 @@ public:
         std::cout << "Preset switch pending-save checks passed.\n";
     }
 
+    static void QueueStartFreshRoundTripsThroughStages() {
+        std::vector<StageSettings> stages = PresetFixture::MakeQueue("", {1, 2, 3}).stages;
+        stages[2].startsNewChain = true;
+
+        TrainingQueueWidget queue;
+        queue.SetStages(stages);
+        TrainingStageRowWidget* second = queue.m_rows[1];
+        ASSERT_TRUE(queue.m_rows[2]->m_startsNewChainCheck->isChecked());
+        ASSERT_FALSE(second->m_startsNewChainCheck->isChecked());
+        ASSERT_TRUE(second->m_bootstrapGroup->isHidden());
+
+        second->m_startsNewChainCheck->setChecked(true);
+        ASSERT_TRUE(queue.Stages()[1].startsNewChain);
+        ASSERT_FALSE(second->m_bootstrapGroup->isHidden());
+        ASSERT_TRUE(second->m_bootstrapLatestRadio->isHidden());
+
+        second->m_bootstrapLoadRadio->setChecked(true);
+        ASSERT_TRUE(queue.Stages()[1].bootstrap.mode == BootstrapConfig::Mode::LoadFromOtherStage);
+
+        second->m_startsNewChainCheck->setChecked(false);
+        ASSERT_FALSE(queue.Stages()[1].startsNewChain);
+        ASSERT_TRUE(queue.Stages()[1].bootstrap.mode == BootstrapConfig::Mode::New);
+        ASSERT_TRUE(queue.Stages()[2].startsNewChain);
+        ASSERT_TRUE(second->m_bootstrapGroup->isHidden());
+
+        std::cout << "Start-fresh toggle checks passed.\n";
+    }
+
+    static void QueueFirstRowHasNoStartFresh() {
+        std::vector<StageSettings> stages = PresetFixture::MakeQueue("", {1, 2}).stages;
+        stages[0].startsNewChain = true;
+
+        TrainingQueueWidget queue;
+        queue.SetStages(stages);
+        ASSERT_FALSE(queue.Stages()[0].startsNewChain);
+        ASSERT_TRUE(queue.m_rows[0]->m_startsNewChainCheck->isHidden());
+        ASSERT_FALSE(queue.m_rows[0]->m_bootstrapLatestRadio->isHidden());
+        ASSERT_FALSE(queue.m_rows[1]->m_startsNewChainCheck->isHidden());
+
+        std::cout << "First-row start-fresh checks passed.\n";
+    }
+
+    static void QueueResetClearsRecordedProgress() {
+        PresetFixture fixture("Reset");
+        ForgeSettings recorded = PresetFixture::MakeQueue(fixture.agentA, {1, 2});
+        recorded.stages[0].createdSegmentId = "v1.00";
+        recorded.stages[1].createdSegmentId = "v1.01";
+
+        RequestedStageSetup requested;
+        requested.targetTotalTimesteps = recorded.stages[1].targetTotalTimesteps + 1'000'000;
+        requested.versionIncrement = recorded.stages[1].versionIncrement;
+        recorded.stages[1].requestedSetup = requested;
+        PresetFixture::Save(fixture.agentA, MAIN_PRESET_NAME, recorded);
+
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        QPushButton* resetButton = window->m_queueWidget->m_resetProgressButton;
+        ASSERT_TRUE(resetButton->isEnabled());
+
+        window->SetTrainingActive(true);
+        ASSERT_FALSE(resetButton->isEnabled());
+        window->SetTrainingActive(false);
+        ASSERT_TRUE(resetButton->isEnabled());
+
+        QString error;
+        ASSERT_TRUE(window->ResetQueueProgressNow(&error));
+        for (const StageSettings& stage : window->m_queueWidget->Stages())
+            ASSERT_TRUE(stage.createdSegmentId.empty());
+        ASSERT_EQ(window->m_queueWidget->Stages()[1].targetTotalTimesteps, requested.targetTotalTimesteps);
+
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, MAIN_PRESET_NAME));
+        ASSERT_TRUE(saved.ok);
+        ASSERT_EQ(saved.value.stages.size(), size_t(2));
+        for (const StageSettings& stage : saved.value.stages) {
+            ASSERT_TRUE(stage.createdSegmentId.empty());
+            ASSERT_FALSE(stage.requestedSetup.has_value());
+        }
+        ASSERT_EQ(saved.value.stages[1].targetTotalTimesteps, requested.targetTotalTimesteps);
+
+        ASSERT_FALSE(resetButton->isEnabled());
+
+        std::cout << "Reset-progress checks passed.\n";
+    }
+
+    static void QueueResetKeepsTheQueueWhenTheSaveIsRefused() {
+        PresetFixture fixture("ResetLocked");
+        fixture.AddBuild(fixture.agentA, "Learning");
+        ForgeSettings recorded = PresetFixture::MakeQueue(fixture.agentA, {1, 2});
+        recorded.buildName = "Learning";
+        recorded.stages[0].createdSegmentId = "v1.00";
+        recorded.stages[1].createdSegmentId = "v1.01";
+        PresetFixture::Save(fixture.agentA, MAIN_PRESET_NAME, recorded);
+        const fs::path presetPath = GetPresetSettingsPath(fixture.agentA, MAIN_PRESET_NAME);
+        const std::string presetBytes = ReadBytes(presetPath);
+
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        ASSERT_EQ(window->CurrentBuildName(), QString("Learning"));
+
+        {
+            const TrainingBuildLock otherTrainer(ForgeGUI::TrainingBuildRoot(window->BuildForgeSettingsFromUI()));
+            QString error;
+            ASSERT_FALSE(window->ResetQueueProgressNow(&error));
+            ASSERT_FALSE(error.isEmpty());
+        }
+
+        const std::vector<StageSettings> stages = window->m_queueWidget->Stages();
+        ASSERT_EQ(stages[0].createdSegmentId, std::string("v1.00"));
+        ASSERT_EQ(stages[1].createdSegmentId, std::string("v1.01"));
+        ASSERT_TRUE(ReadBytes(presetPath) == presetBytes);
+        ASSERT_TRUE(window->m_queueWidget->m_resetProgressButton->isEnabled());
+
+        std::cout << "Refused reset checks passed.\n";
+    }
+
+    static void QueueLabelsShowEachPlannedSegment() {
+        PresetFixture fixture("Plan");
+        fixture.AddBuild(fixture.agentA, "Learning");
+        std::vector<StageSettings> stages = PresetFixture::MakeQueue(fixture.agentA, {1, 2, 3}).stages;
+        stages[2].startsNewChain = true;
+
+        TrainingQueueWidget queue;
+        queue.SetAgentName(QString::fromStdString(fixture.agentA));
+        queue.SetBuildName("Learning");
+        queue.SetStages(stages);
+
+        // The chain start at row 3 gets an id of its own after the ids planned for the first chain.
+        for (int row = 0; row < 3; ++row) {
+            const QString expected = QString("Will create: %1").arg(QString::fromStdString(GGL::MakeSegmentVersionId(1, row)));
+            ASSERT_EQ(queue.m_rows[row]->m_versionLabel->text(), expected);
+        }
+
+        std::cout << "Planned label checks passed.\n";
+    }
+
     static void CatalogReuse() {
         QTemporaryDir directory;
         ASSERT_TRUE(directory.isValid());
@@ -318,13 +463,15 @@ public:
     }
 
     static void Run(const QString& output) {
+        // The benchmark tab persists its setup once the event loop runs, which this test's layout checks do.
+        // Declared before the window so the window's destructor still has the directory to save into.
+        QTemporaryDir persistence;
+        ASSERT_TRUE(persistence.isValid());
+
         const bool loadSettings = false;
         MainWindow window(nullptr, loadSettings);
         window.m_saveDebounceTimer->stop();
 
-        // The benchmark tab persists its setup once the event loop runs, which this test's layout checks do.
-        QTemporaryDir persistence;
-        ASSERT_TRUE(persistence.isValid());
         const fs::path persistenceRoot(persistence.path().toStdString());
         window.m_appStatePath = persistenceRoot / "forge_app_state.json";
         window.m_modelBenchmarkWidget->m_appStatePath = persistenceRoot / "forge_app_state.json";
@@ -508,6 +655,11 @@ int main(int argc, char** argv) {
         TrainingDashboardTests::PresetSelectionSurvivesAgentSwitch();
         TrainingDashboardTests::PresetSaveWritesOnlyThatPreset();
         TrainingDashboardTests::PresetSwitchSavesThePendingEdit();
+        TrainingDashboardTests::QueueStartFreshRoundTripsThroughStages();
+        TrainingDashboardTests::QueueFirstRowHasNoStartFresh();
+        TrainingDashboardTests::QueueResetClearsRecordedProgress();
+        TrainingDashboardTests::QueueResetKeepsTheQueueWhenTheSaveIsRefused();
+        TrainingDashboardTests::QueueLabelsShowEachPlannedSegment();
         TrainingDashboardTests::Run(output);
         std::cout.rdbuf(original);
         std::cout.clear();

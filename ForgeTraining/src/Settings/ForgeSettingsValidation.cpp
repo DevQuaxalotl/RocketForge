@@ -22,10 +22,10 @@ namespace RocketForgeTraining {
 	std::vector<std::string> ValidateForgeSettings(const ForgeSettings& settings) {
 		std::vector<std::string> errors;
 
-		if (settings.schemaVersion != kForgeSettingsSchemaVersion) {
+		if (settings.schemaVersion < kForgeSettingsMinSchemaVersion || settings.schemaVersion > kForgeSettingsSchemaVersion) {
 			std::ostringstream oss;
-			oss << "schemaVersion " << settings.schemaVersion
-				<< " is not supported (expected " << kForgeSettingsSchemaVersion << ")";
+			oss << "schemaVersion " << settings.schemaVersion << " is not supported (expected " << kForgeSettingsMinSchemaVersion
+				<< " to " << kForgeSettingsSchemaVersion << ")";
 			errors.push_back(oss.str());
 		}
 
@@ -53,6 +53,7 @@ namespace RocketForgeTraining {
 		uint64_t prevTarget = 0;
 		for (size_t i = 0; i < settings.stages.size(); ++i) {
 			const auto& s = settings.stages[i];
+			const bool chainStart = IsChainStart(settings, i);
 			std::ostringstream prefix;
 			prefix << "Stage " << (i + 1) << " (" << (s.stageName.empty() ? "<unnamed>" : s.stageName) << "): ";
 
@@ -64,7 +65,7 @@ namespace RocketForgeTraining {
 
 			if (s.targetTotalTimesteps == 0) {
 				errors.push_back(prefix.str() + "targetTotalTimesteps must be > 0.");
-			} else if (i > 0 && s.targetTotalTimesteps <= prevTarget) {
+			} else if (!chainStart && s.targetTotalTimesteps <= prevTarget) {
 				std::ostringstream oss;
 				oss << prefix.str() << "targetTotalTimesteps (" << s.targetTotalTimesteps
 					<< ") must be greater than previous stage's target (" << prevTarget << ").";
@@ -75,11 +76,13 @@ namespace RocketForgeTraining {
 			if (s.warmStartIterations < 0)
 				errors.push_back(prefix.str() + "warmStartIterations must be >= 0.");
 
-			if (i == 0) {
+			if (chainStart) {
 				switch (s.bootstrap.mode) {
 					case BootstrapConfig::Mode::New:
 						break;
 					case BootstrapConfig::Mode::ContinueLatest:
+						if (i > 0)
+							errors.push_back(prefix.str() + "bootstrap.mode=continueLatest: only the first entry can continue the latest segment.");
 						break;
 					case BootstrapConfig::Mode::ContinueExisting:
 						if (s.bootstrap.selectedExistingVersionId.empty())

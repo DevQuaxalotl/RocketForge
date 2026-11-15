@@ -577,3 +577,28 @@ TEST(RewardAnalysis, JsonRoundTripViaSerialize) {
 	ASSERT_EQ(loaded.teamSizes[0].rewards[0].name, "TouchBall");
 	ASSERT_TRUE(loaded.teamSizes[0].rewards[0].category == RLGC::RewardCategory::EVENT);
 }
+
+TEST(JsonArchive, SchemaRangeAcceptsEveryVersionInsideIt) {
+	namespace fs = std::filesystem;
+	const fs::path tempPath = RocketForgeTests::TestTempDir() / "schema_range.json";
+
+	for (int version = 0; version <= 3; version++) {
+		SCOPED_TRACE(version);
+		{
+			std::ofstream fOut(tempPath);
+			fOut << R"({ "schemaVersion": )" << version << R"(, "newKey": "loaded" })";
+		}
+
+		GGL::JsonFileLoadResult<EnumHolder> result = GGL::JsonLoadFromFileWithSchema<EnumHolder>(tempPath, "schemaVersion", 1, 2);
+		if (version == 1 || version == 2) {
+			ASSERT_TRUE(result.ok);
+			ASSERT_EQ(result.value.renamed, "loaded");
+		} else {
+			ASSERT_FALSE(result.ok);
+			ASSERT_EQ(result.errors.size(), size_t(1));
+			ASSERT_TRUE(result.errors[0].find("1 to 2") != std::string::npos);
+		}
+	}
+
+	fs::remove(tempPath);
+}

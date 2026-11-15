@@ -2,16 +2,18 @@
 #include "TrainingStageRowWidget.h"
 #include "ThemeUtils.h"
 
-#include <Storage/BuildStorage.h>
+#include <StageQueue/StageQueueRunner.h>
 #include <TrainingSetup/VersionManagement.h>
 
-#include <QHash>
+#include <QDebug>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QStringList>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <exception>
 #include <optional>
 
 using namespace RocketForgeTraining;
@@ -19,168 +21,6 @@ using namespace RocketForgeTraining;
 namespace
 {
 	constexpr const char* InvalidRowStyle = "QWidget { border: 1px solid #ff7d7d; }";
-
-	bool RowWillCreateSegmentForPreview(const StageSettings& settings, int index, bool freshQueueMode)
-	{
-		if (index == 0) {
-			if (settings.bootstrap.mode == BootstrapConfig::Mode::New)
-				return true;
-
-			if (settings.bootstrap.mode == BootstrapConfig::Mode::ContinueExisting ||
-				settings.bootstrap.mode == BootstrapConfig::Mode::ContinueLatest) {
-				return settings.bootstrap.selectedExistingVersionId.empty() ||
-					settings.bootstrap.branchMode == BootstrapConfig::BranchMode::ContinueSelected ||
-					settings.bootstrap.branchMode == BootstrapConfig::BranchMode::CreateNew ||
-					settings.versionOverride.has_value() ||
-					settings.versionIncrement != VersionIncrement::None;
-			}
-
-			if (settings.bootstrap.mode == BootstrapConfig::Mode::LoadFromOtherStage) {
-				return settings.bootstrap.sourceVersionId.empty() ||
-					settings.bootstrap.branchMode == BootstrapConfig::BranchMode::ContinueSelected ||
-					settings.bootstrap.branchMode == BootstrapConfig::BranchMode::CreateNew ||
-					settings.versionOverride.has_value() ||
-					settings.versionIncrement != VersionIncrement::None;
-			}
-
-			return false;
-		}
-
-		return settings.createdSegmentId.empty() ||
-			freshQueueMode ||
-			settings.bootstrap.branchMode == BootstrapConfig::BranchMode::ContinueSelected ||
-			settings.bootstrap.branchMode == BootstrapConfig::BranchMode::CreateNew ||
-			settings.versionOverride.has_value() ||
-			settings.versionIncrement != VersionIncrement::None;
-	}
-
-	bool IsVersionAfterOrEqual(const GGL::SegmentVersionNumber& a, const GGL::SegmentVersionNumber& b)
-	{
-		return a.major > b.major || (a.major == b.major && a.minor >= b.minor);
-	}
-
-	struct SegmentRevisionPreviewState
-	{
-		std::optional<GGL::SegmentVersionNumber> latest;
-		QHash<int, GGL::SegmentVersionNumber> latestByMajor;
-	};
-
-	void RecordSegmentRevision(
-		SegmentRevisionPreviewState& state,
-		const GGL::SegmentVersionNumber& revision)
-	{
-		if (!state.latest.has_value() || IsVersionAfterOrEqual(revision, state.latest.value()))
-			state.latest = revision;
-
-		if (!state.latestByMajor.contains(revision.major) ||
-			IsVersionAfterOrEqual(revision, state.latestByMajor.value(revision.major))) {
-			state.latestByMajor.insert(revision.major, revision);
-		}
-	}
-
-	SegmentRevisionPreviewState LoadSegmentRevisionPreviewState(
-		const QString& agentName,
-		const QString& buildName)
-	{
-		if (agentName.trimmed().isEmpty() || buildName.trimmed().isEmpty())
-			return {};
-
-		SegmentRevisionPreviewState state;
-		auto segments = RocketForgeTraining::ListBuildVersions(
-			agentName.toStdString(),
-			buildName.toStdString(),
-			{},
-			true);
-
-		for (const GGL::SegmentVersionSummary& segment : segments) {
-			std::optional<GGL::SegmentVersionNumber> parsed = BuildStorage::TryParseSegmentRevision(segment.id);
-			if (!parsed.has_value())
-				continue;
-
-			RecordSegmentRevision(state, parsed.value());
-		}
-
-		return state;
-	}
-
-	QHash<QString, quint64> LatestTimestepsBySegmentForBuild(
-		const QString& agentName,
-		const QString& buildName)
-	{
-		QHash<QString, quint64> result;
-		if (agentName.trimmed().isEmpty() || buildName.trimmed().isEmpty())
-			return result;
-
-		auto segments = RocketForgeTraining::ListBuildVersions(
-			agentName.toStdString(),
-			buildName.toStdString(),
-			{},
-			true);
-
-		for (const GGL::SegmentVersionSummary& segment : segments)
-			result.insert(QString::fromStdString(segment.id), static_cast<quint64>(segment.latestTimesteps));
-
-		return result;
-	}
-
-	std::optional<GGL::SegmentVersionNumber> MinorBaseRevision(
-		const SegmentRevisionPreviewState& state,
-		const QString& parentSegmentId)
-	{
-		std::optional<GGL::SegmentVersionNumber> parent =
-			BuildStorage::TryParseSegmentRevision(parentSegmentId.toStdString());
-		if (!parent.has_value())
-			return state.latest;
-
-		if (!state.latestByMajor.contains(parent->major))
-			return parent.value();
-
-		const GGL::SegmentVersionNumber latestInParentMajor = state.latestByMajor.value(parent->major);
-		return IsVersionAfterOrEqual(latestInParentMajor, parent.value()) ? latestInParentMajor : parent.value();
-	}
-
-	QString ParentSegmentIdForPreview(
-		const StageSettings& settings,
-		int index,
-		const QString& previousResolvedSegmentId)
-	{
-		if (index > 0)
-			return previousResolvedSegmentId;
-
-		if (settings.bootstrap.mode == BootstrapConfig::Mode::ContinueExisting ||
-			settings.bootstrap.mode == BootstrapConfig::Mode::ContinueLatest) {
-			return QString::fromStdString(settings.bootstrap.selectedExistingVersionId);
-		}
-
-		if (settings.bootstrap.mode == BootstrapConfig::Mode::LoadFromOtherStage)
-			return QString::fromStdString(settings.bootstrap.sourceVersionId);
-
-		return {};
-	}
-
-	GGL::SegmentVersionNumber ResolvePreviewSegmentRevision(
-		const StageSettings& settings,
-		const SegmentRevisionPreviewState& state,
-		const QString& parentSegmentId)
-	{
-		if (settings.versionOverride.has_value())
-			return settings.versionOverride.value();
-
-		if (settings.versionIncrement == VersionIncrement::Major) {
-			GGL::SegmentVersionNumber next = state.latest.value_or(GGL::SegmentVersionNumber{ 1, -1 });
-			next.major += 1;
-			next.minor = 0;
-			return next;
-		}
-
-		GGL::SegmentVersionNumber next =
-			MinorBaseRevision(state, parentSegmentId).value_or(GGL::SegmentVersionNumber{ 1, -1 });
-		next.minor += 1;
-		if (next.minor < 0)
-			next.minor = 0;
-
-		return next;
-	}
 
 	QString NormalizeBranchName(const QString& branchName)
 	{
@@ -195,22 +35,23 @@ namespace
 			branchNames.append(normalized);
 	}
 
-	QString FirstStageResumeSegmentId(const StageSettings& settings)
+	/** Empty when there is no agent or build to plan against, or when planning fails. */
+	std::vector<QueuePlanEntry> PlanStages(const QString& agentName, const QString& buildName, const std::vector<StageSettings>& stages)
 	{
-		if (settings.bootstrap.mode == BootstrapConfig::Mode::ContinueExisting ||
-			settings.bootstrap.mode == BootstrapConfig::Mode::ContinueLatest) {
-			return QString::fromStdString(settings.bootstrap.selectedExistingVersionId);
+		if (agentName.trimmed().isEmpty() || buildName.trimmed().isEmpty())
+			return {};
+
+		ForgeSettings settings;
+		settings.agentName = agentName.toStdString();
+		settings.buildName = buildName.toStdString();
+		settings.stages = stages;
+
+		try {
+			return PlanQueue(settings);
+		} catch (const std::exception& error) {
+			qWarning() << "Could not plan the training queue:" << error.what();
+			return {};
 		}
-
-		if (settings.bootstrap.mode == BootstrapConfig::Mode::LoadFromOtherStage)
-			return QString::fromStdString(settings.bootstrap.sourceVersionId);
-
-		return {};
-	}
-
-	QString SegmentRevisionId(const GGL::SegmentVersionNumber& revision)
-	{
-		return QString::fromStdString(GGL::MakeSegmentVersionId(revision.major, revision.minor));
 	}
 }
 
@@ -241,12 +82,23 @@ TrainingQueueWidget::TrainingQueueWidget(QWidget* parent)
 	rootLayout->addLayout(m_rowsLayout);
 
 	m_addButton = new QPushButton("+ Add Training Segment", this);
+	m_resetProgressButton = new QPushButton("Reset Progress", this);
+	m_resetProgressButton->setObjectName("resetProgressButton");
+	m_resetProgressButton->setToolTip("Forget the segments this queue recorded so the next run starts it over. Trained segments stay in the build.");
+
+	auto* buttonRow = new QHBoxLayout();
+	buttonRow->addWidget(m_addButton);
+	buttonRow->addWidget(m_resetProgressButton);
+	buttonRow->addStretch();
+	rootLayout->addLayout(buttonRow);
+
 	connect(m_addButton, &QPushButton::clicked, this, &TrainingQueueWidget::OnAddStageClicked);
-	rootLayout->addWidget(m_addButton, 0, Qt::AlignLeft);
+	connect(m_resetProgressButton, &QPushButton::clicked, this, &TrainingQueueWidget::resetProgressRequested);
 
 	rootLayout->addStretch();
 
 	RebuildEmptyState();
+	UpdateResetProgressButton();
 }
 
 // ─────────────────────────────────────────────
@@ -297,6 +149,7 @@ void TrainingQueueWidget::SetStages(const std::vector<StageSettings>& stages)
 	RenumberRows();
 	RebuildEmptyState();
 	RefreshValidationStyles();
+	UpdateResetProgressButton();
 	// No changed() emit — this is a load, not a user action
 }
 
@@ -315,6 +168,7 @@ void TrainingQueueWidget::SetReadOnly(bool readOnly)
 	for (auto* row : m_rows)
 		row->SetReadOnly(readOnly);
 	m_addButton->setEnabled(!readOnly);
+	UpdateResetProgressButton();
 }
 
 bool TrainingQueueWidget::IsReadOnly() const
@@ -336,6 +190,7 @@ void TrainingQueueWidget::ClearCreatedIds()
 	for (auto* row : m_rows)
 		row->ClearCreatedIds();
 	RefreshAllVersionLabels();
+	UpdateResetProgressButton();
 }
 
 void TrainingQueueWidget::UpdateLiveTotalTimesteps(int stageIndex, quint64 totalTimesteps)
@@ -391,8 +246,8 @@ QStringList TrainingQueueWidget::ValidationErrors() const
 			errors.append(QString("Segment %1: branch name is required.").arg(segmentN));
 		}
 
-		// Non-increasing target
-		if (i > 0 && s.targetTotalTimesteps <= prevTarget)
+		// A chain start begins its own count, so its target need not exceed the previous entry's.
+		if (i > 0 && !s.startsNewChain && s.targetTotalTimesteps <= prevTarget)
 			errors.append(QString("Segment %1: target must be greater than previous segment.").arg(segmentN));
 
 		prevTarget = s.targetTotalTimesteps;
@@ -440,6 +295,7 @@ void TrainingQueueWidget::OnRowChanged()
 {
 	RefreshValidationStyles();
 	RefreshAllVersionLabels();
+	UpdateResetProgressButton();
 	emit changed();
 }
 
@@ -460,6 +316,7 @@ void TrainingQueueWidget::OnRowDelete()
 	RenumberRows();
 	RebuildEmptyState();
 	RefreshValidationStyles();
+	UpdateResetProgressButton();
 	emit changed();
 }
 
@@ -528,12 +385,6 @@ void TrainingQueueWidget::RefreshAllVersionLabels()
 	if (m_rows.isEmpty())
 		return;
 
-	// Mirror queue-lineage preparation: after the first row that will train or switch
-	// outputs, every later row must show a fresh bootstrap instead of its persisted ID.
-	SegmentRevisionPreviewState revisionState =
-		LoadSegmentRevisionPreviewState(m_agentName, m_buildName);
-	const QHash<QString, quint64> latestTimestepsBySegment =
-		LatestTimestepsBySegmentForBuild(m_agentName, m_buildName);
 	QStringList knownBranches;
 	AddUniqueBranchName(knownBranches, "main");
 	if (!m_agentName.trimmed().isEmpty() && !m_buildName.trimmed().isEmpty()) {
@@ -545,78 +396,33 @@ void TrainingQueueWidget::RefreshAllVersionLabels()
 		}
 	}
 
+	// Each row's branch name depends on its default, so the defaults are settled before the queue is planned.
 	QString previousBranchName = "main";
-	QString previousResolvedSegmentId;
-	quint64 previousResolvedTimesteps = 0;
-	bool invalidateFollowing = false;
 	for (int i = 0; i < m_rows.size(); ++i) {
-		m_rows[i]->SetDefaultBranchName(i == 0 ? QString("main") : previousBranchName);
+		const bool chainStart = i == 0 || m_rows[i]->ToStageSettings().startsNewChain;
+		m_rows[i]->SetDefaultBranchName(chainStart ? QString("main") : previousBranchName);
 		m_rows[i]->SetAvailableBranchNames(knownBranches);
-		const StageSettings settings = m_rows[i]->ToStageSettings();
-		const bool rowFreshQueueMode = i > 0 && invalidateFollowing;
-		const bool rowWillCreate = RowWillCreateSegmentForPreview(settings, i, rowFreshQueueMode);
-		const QString parentSegmentId = rowWillCreate
-			? ParentSegmentIdForPreview(settings, i, previousResolvedSegmentId)
-			: QString();
-		QString completedSegmentId;
-		QString resolvedSegmentId;
-		quint64 resolvedTimesteps = 0;
 
-		if (i == 0 && !rowWillCreate) {
-			const QString selectedSegmentId = FirstStageResumeSegmentId(settings);
-			resolvedSegmentId = selectedSegmentId.isEmpty()
-				? QString::fromStdString(settings.createdSegmentId)
-				: selectedSegmentId;
-			resolvedTimesteps = latestTimestepsBySegment.value(resolvedSegmentId, 0);
-			if (!resolvedSegmentId.isEmpty() && resolvedTimesteps >= settings.targetTotalTimesteps)
-				completedSegmentId = resolvedSegmentId;
-		} else if (i > 0 && !rowWillCreate) {
-			resolvedSegmentId = QString::fromStdString(settings.createdSegmentId);
-			resolvedTimesteps = latestTimestepsBySegment.value(resolvedSegmentId, 0);
-			if (!resolvedSegmentId.isEmpty() && resolvedTimesteps >= settings.targetTotalTimesteps)
-				completedSegmentId = resolvedSegmentId;
-		} else if (i > 0 &&
-				   !previousResolvedSegmentId.isEmpty() &&
-				   previousResolvedTimesteps >= settings.targetTotalTimesteps) {
-			completedSegmentId = previousResolvedSegmentId;
-			resolvedSegmentId = previousResolvedSegmentId;
-			resolvedTimesteps = previousResolvedTimesteps;
-		}
-
-		m_rows[i]->SetLatestSegmentRevision(revisionState.latest);
-		m_rows[i]->SetMinorSegmentRevisionBase(MinorBaseRevision(revisionState, parentSegmentId));
-		m_rows[i]->SetFreshQueueMode(rowFreshQueueMode);
-		m_rows[i]->SetCompletionPreviewText(completedSegmentId.isEmpty()
-			? QString()
-			: QString("%1 Completed").arg(completedSegmentId));
-		m_rows[i]->UpdateVersionLabel();
-
-		const bool rowCreatesSegment = rowWillCreate && completedSegmentId.isEmpty();
-		if (rowCreatesSegment) {
-			const GGL::SegmentVersionNumber createdRevision =
-				ResolvePreviewSegmentRevision(settings, revisionState, parentSegmentId);
-			if (resolvedSegmentId.isEmpty())
-				resolvedSegmentId = SegmentRevisionId(createdRevision);
-			RecordSegmentRevision(revisionState, createdRevision);
-		}
-
-		if (!resolvedSegmentId.isEmpty()) {
-			previousResolvedSegmentId = resolvedSegmentId;
-			previousResolvedTimesteps = resolvedTimesteps;
-		}
-
-		if (!invalidateFollowing) {
-			const QString persistedSegmentId = QString::fromStdString(settings.createdSegmentId);
-			const bool outputIdentityChanged = resolvedSegmentId != persistedSegmentId;
-			const bool rowWillTrain = completedSegmentId.isEmpty();
-			if (rowWillCreate || outputIdentityChanged || rowWillTrain)
-				invalidateFollowing = true;
-		}
-
-		const QString rowBranchName = NormalizeBranchName(QString::fromStdString(settings.branchName));
+		const QString rowBranchName = NormalizeBranchName(QString::fromStdString(m_rows[i]->ToStageSettings().branchName));
 		AddUniqueBranchName(knownBranches, rowBranchName);
 		previousBranchName = rowBranchName;
 	}
+
+	const std::vector<QueuePlanEntry> plan = PlanStages(m_agentName, m_buildName, Stages());
+	for (int i = 0; i < m_rows.size(); ++i) {
+		const size_t planIndex = static_cast<size_t>(i);
+		m_rows[i]->SetPlannedAction(planIndex < plan.size() ? std::optional<QueuePlanEntry>(plan[planIndex]) : std::nullopt);
+	}
+}
+
+void TrainingQueueWidget::UpdateResetProgressButton()
+{
+	const std::vector<StageSettings> stages = Stages();
+	const bool anyRecorded = std::any_of(stages.begin(), stages.end(), [](const StageSettings& stage) {
+		return !stage.createdSegmentId.empty();
+	});
+
+	m_resetProgressButton->setEnabled(!m_readOnly && anyRecorded);
 }
 
 void TrainingQueueWidget::RefreshValidationStyles()
@@ -640,8 +446,8 @@ void TrainingQueueWidget::RefreshValidationStyles()
 		if (name.trimmed().isEmpty())
 			isInvalid = true;
 
-		// Non-increasing target (only for segments after the first)
-		if (!isInvalid && i > 0 && s.targetTotalTimesteps <= prevTarget)
+		// A chain start begins its own count, so its target need not exceed the previous entry's.
+		if (!isInvalid && i > 0 && !s.startsNewChain && s.targetTotalTimesteps <= prevTarget)
 			isInvalid = true;
 
 		if (isInvalid)

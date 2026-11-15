@@ -68,8 +68,11 @@ namespace RocketForgeTraining {
 		Major,
 	};
 
-	/** The schema version this binary writes/expects. */
-	constexpr int kForgeSettingsSchemaVersion = 1;
+	/** The newest schema version this binary reads. */
+	constexpr int kForgeSettingsSchemaVersion = 2;
+
+	/** The oldest schema version this binary still reads. */
+	constexpr int kForgeSettingsMinSchemaVersion = 1;
 
 	/** The fields of a queue entry that the runner rewrites while it records progress, as the user set them. */
 	struct RequestedStageSetup {
@@ -110,6 +113,12 @@ namespace RocketForgeTraining {
 
 		/** Runner bookkeeping: the entry's own setup, saved before a run first rewrote it, so a progress reset can put it back. */
 		std::optional<RequestedStageSetup> requestedSetup;
+
+		/**
+		 * Starts a new chain: this entry bootstraps on its own instead of continuing the previous segment.
+		 * A chain is a run of queue entries that each continue the segment the entry before them trained.
+		 */
+		bool startsNewChain = false;
 
 		/** Transient only: restored per-segment Agent setup selected by the GUI preflight. **/
 		std::optional<RocketForge::AgentSetupSnapshot> agentSetupOverride;
@@ -214,11 +223,20 @@ namespace RocketForgeTraining {
 	/** Result of loading the shared Model Benchmarking setup file: ok with 'value' populated, or 'errors'. */
 	using ModelBenchmarkSettingsLoadResult = GGL::JsonFileLoadResult<ModelBenchmarkSettings>;
 
+	/**
+	 * True for the first entry and for every entry marked startsNewChain.
+	 * A chain start honors its own bootstrap and never inherits a segment or simulator setup from the entry before it.
+	 */
+	bool IsChainStart(const ForgeSettings& settings, size_t stageIndex);
+
 	/** The build a run uses: the settings' buildName, or the default build when it is empty. */
 	inline std::string BuildNameOrDefault(const ForgeSettings& settings)
 	{
 		return settings.buildName.empty() ? std::string(GGL::DEFAULT_BUILD_NAME) : settings.buildName;
 	}
+
+	/** Returns 2 when the settings use a schema 2 feature (a stage that starts a new chain), otherwise 1. */
+	int RequiredSchemaVersion(const ForgeSettings& settings);
 
 	/** Loads ForgeSettings from a JSON file. Missing file returns ok=false with a single descriptive error. */
 	ForgeSettingsLoadResult LoadForgeSettings(const std::filesystem::path& path);

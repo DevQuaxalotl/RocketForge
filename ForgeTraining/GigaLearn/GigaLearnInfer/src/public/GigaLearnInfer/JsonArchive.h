@@ -525,9 +525,10 @@ namespace GGL {
 	 * fails the load ('ok' == false) — unlike JsonLoadFromFile, which returns true on
 	 * field-level errors and lets the caller decide whether they are fatal. Schema-gated
 	 * files are expected to fully validate, so here a field error is always fatal.
+	 * Every schema version in [minVersion, maxVersion] loads.
 	 */
 	template <typename T>
-	JsonFileLoadResult<T> JsonLoadFromFileWithSchema(const std::filesystem::path& path, const char* schemaKey, int expectedVersion) {
+	JsonFileLoadResult<T> JsonLoadFromFileWithSchema(const std::filesystem::path& path, const char* schemaKey, int minVersion, int maxVersion) {
 		JsonFileLoadResult<T> result;
 
 		if (!std::filesystem::exists(path)) {
@@ -555,15 +556,23 @@ namespace GGL {
 		}
 
 		const int schema = j.value(schemaKey, 0);
-		if (schema != expectedVersion) {
+		if (schema < minVersion || schema > maxVersion) {
+			const std::string supported = minVersion == maxVersion
+				? std::to_string(maxVersion)
+				: std::to_string(minVersion) + " to " + std::to_string(maxVersion);
 			result.errors.push_back(
-				"Unsupported " + std::string(schemaKey) + " " + std::to_string(schema) +
-				" (this binary supports " + std::to_string(expectedVersion) + ")");
+				"Unsupported " + std::string(schemaKey) + " " + std::to_string(schema) + " (this binary supports " + supported + ")");
 			return result;
 		}
 
 		result.errors = JsonLoad(j, result.value);
 		result.ok = result.errors.empty();
 		return result;
+	}
+
+	/** Single-version form: accepts only 'expectedVersion'. */
+	template <typename T>
+	JsonFileLoadResult<T> JsonLoadFromFileWithSchema(const std::filesystem::path& path, const char* schemaKey, int expectedVersion) {
+		return JsonLoadFromFileWithSchema<T>(path, schemaKey, expectedVersion, expectedVersion);
 	}
 }

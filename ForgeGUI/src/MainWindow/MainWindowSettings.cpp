@@ -21,6 +21,7 @@
 #include <TrainingStage.h>
 #include <StaticOpponents/SkillReferenceSelection.h>
 #include <StaticOpponents/StaticOpponentSelection.h>
+#include <StageQueue/StageQueueRunner.h>
 #include <Storage/BuildStorage.h>
 #include <Storage/TrainingBuildLock.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
@@ -155,33 +156,84 @@ void MainWindow::OnQueueChanged()
     m_saveDebounceTimer->start();
 }
 
-void MainWindow::SaveSettingsNow()
+void MainWindow::OnResetProgressRequested()
 {
-    if (m_autoSaveSuspended || m_trainingActive)
+    const ForgeSettings settings = BuildForgeSettingsFromUI();
+    const QueueProgressDescription progress = DescribeQueueProgress(settings);
+
+    if (progress.recordedCount == 0)
         return;
+
+    const QString buildName = QString::fromStdString(BuildNameOrDefault(settings));
+    const QString message = "Forget this queue's recorded progress so the next run starts it over?\n\n" +
+        QString::fromStdString(progress.text) + QString("Trained segments stay in build %1.").arg(buildName);
+
+    const QMessageBox::StandardButton answer =
+        QMessageBox::question(this, "Reset Progress", message, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+
+    QString error;
+    if (answer == QMessageBox::Yes && !ResetQueueProgressNow(&error))
+        QMessageBox::warning(this, "Reset Progress", "The progress was not reset, and nothing was changed.\n\n" + error);
+}
+
+bool MainWindow::ResetQueueProgressNow(QString* error)
+{
+    if (m_trainingActive) {
+        *error = "The queue is locked while it trains.";
+        return false;
+    }
 
     ForgeSettings settings = BuildForgeSettingsFromUI();
+    ResetQueueProgress(settings);
 
-    if (settings.agentName.empty())
-        return;
+    // The file is written first so a refused save, such as another trainer holding the build, leaves the queue as it was.
+    if (!WriteSettingsToPreset(settings, error))
+        return false;
 
+    m_queueWidget->SetStages(settings.stages);
+    m_saveDebounceTimer->stop();
+    statusBar()->showMessage("Progress reset.", StatusMessageMilliseconds);
+
+    return true;
+}
+
+bool MainWindow::WriteSettingsToPreset(const ForgeSettings& settings, QString* error)
+{
     std::unique_ptr<TrainingBuildLock> settingsLock;
 
     if (!settings.buildName.empty()) {
         try {
             settingsLock = std::make_unique<TrainingBuildLock>(TrainingBuildRoot(settings));
-        } catch (const std::exception& error) {
-            AppendLog("Settings were not saved: " + QString::fromUtf8(error.what()), "#cc6666");
-            return;
+        } catch (const std::exception& lockError) {
+            *error = QString::fromUtf8(lockError.what());
+            return false;
         }
     }
 
-    const std::filesystem::path path = CurrentSettingsPath();
-    std::string error;
-    if (!GGL::JsonSaveToFile(settings, path, &error))
-        AppendLog(QString("Auto-save failed: %1").arg(QString::fromStdString(error)), "#cc6666");
-    else
+    std::string saveError;
+    if (!GGL::JsonSaveToFile(settings, CurrentSettingsPath(), &saveError)) {
+        *error = QString::fromStdString(saveError);
+        return false;
+    }
+
+    return true;
+}
+
+void MainWindow::SaveSettingsNow()
+{
+    if (m_autoSaveSuspended || m_trainingActive)
+        return;
+
+    const ForgeSettings settings = BuildForgeSettingsFromUI();
+
+    if (settings.agentName.empty())
+        return;
+
+    QString error;
+    if (WriteSettingsToPreset(settings, &error))
         statusBar()->showMessage("Settings saved.", StatusMessageMilliseconds);
+    else
+        AppendLog("Settings were not saved: " + error, "#cc6666");
 }
 
 void MainWindow::FlushPendingSettingsSave()

@@ -67,11 +67,6 @@ namespace
 		return label;
 	}
 
-	QString MakeSegmentRevisionLabel(const GGL::SegmentVersionNumber& version)
-	{
-		return QString::fromStdString(GGL::MakeSegmentVersionId(version.major, version.minor));
-	}
-
 	QString NormalizeBranchName(const QString& branchName)
 	{
 		const QString trimmed = branchName.trimmed();
@@ -181,6 +176,20 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 	        this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_keepRunIdCheck,        &QCheckBox::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_staticOpponentsCheck,  &QCheckBox::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
+
+	connect(m_startsNewChainCheck, &QCheckBox::toggled, this, [this](bool checked) {
+		// A row that rejoins its chain grows from the previous segment, so a start it picked earlier must not stay pinned.
+		if (!checked && !m_isFirstStage)
+			m_bootstrapNewRadio->setChecked(true);
+
+		UpdateBootstrapVisibility();
+		if (IsChainStart() && m_bootstrapLoadRadio->isChecked())
+			RefreshVersionsForStage(m_sourceVersionCombo, m_sourceStageCombo->currentText());
+		UpdateBranchControls();
+		UpdateVersionGroupVisibility();
+		UpdateVersionLabel();
+	});
+	connect(m_startsNewChainCheck, &QCheckBox::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
 
 	// Bootstrap radio buttons also control sub-widget visibility, and refresh the version
 	// dropdowns when their owning mode is selected (so the list stays in sync with disk).
@@ -385,7 +394,12 @@ void TrainingStageRowWidget::BuildBody()
 	m_bodyBox->setObjectName("stageOptionsGroup");
 	auto* bodyLayout = new QVBoxLayout(m_bodyBox);
 
-	// ── Bootstrap group (first stage only) ──
+	m_startsNewChainCheck = new QCheckBox("Start fresh here", m_bodyBox);
+	m_startsNewChainCheck->setObjectName("startsNewChainCheck");
+	m_startsNewChainCheck->setToolTip("Start a new chain at this segment instead of training on from the previous segment");
+	bodyLayout->addWidget(m_startsNewChainCheck);
+
+	// ── Bootstrap group (chain starts only) ──
 	m_bootstrapGroup = new QGroupBox("Bootstrap Segment From...", m_bodyBox);
 	m_bootstrapGroup->setObjectName("stageBootstrapGroup");
 	auto* bootstrapLayout = new QVBoxLayout(m_bootstrapGroup);
@@ -563,7 +577,7 @@ void TrainingStageRowWidget::SetAgentName(const QString& agentName)
 	RefreshAvailableStages();
 	RefreshLatestSegment();
 	// Refresh version combos now that we know which agent's registry to query.
-	if (m_isFirstStage) {
+	if (IsChainStart()) {
 		if (m_bootstrapLoadRadio->isChecked())
 			RefreshVersionsForStage(m_sourceVersionCombo, m_sourceStageCombo->currentText());
 	}
@@ -574,31 +588,18 @@ void TrainingStageRowWidget::SetBuildName(const QString& buildName)
 {
 	m_buildName = buildName.trimmed();
 	RefreshLatestSegment();
-	if (m_isFirstStage) {
+	if (IsChainStart()) {
 		if (m_bootstrapLoadRadio && m_bootstrapLoadRadio->isChecked())
 			RefreshVersionsForStage(m_sourceVersionCombo, m_sourceStageCombo->currentText());
 	}
 	UpdateVersionLabel();
 }
 
-void TrainingStageRowWidget::SetLatestSegmentRevision(std::optional<GGL::SegmentVersionNumber> latestRevision)
+void TrainingStageRowWidget::SetPlannedAction(const std::optional<QueuePlanEntry>& plannedAction)
 {
-	m_latestSegmentRevision = latestRevision;
-	UpdateVersionLabel();
-}
-
-void TrainingStageRowWidget::SetMinorSegmentRevisionBase(std::optional<GGL::SegmentVersionNumber> baseRevision)
-{
-	m_minorSegmentRevisionBase = baseRevision;
-	UpdateVersionLabel();
-}
-
-void TrainingStageRowWidget::SetCompletionPreviewText(const QString& text)
-{
-	if (m_completionPreviewText == text)
-		return;
-
-	m_completionPreviewText = text;
+	m_plannedAction = plannedAction;
+	m_completionPreviewText.clear();
+	UpdateVersionGroupVisibility();
 	UpdateVersionLabel();
 }
 
@@ -646,16 +647,24 @@ void TrainingStageRowWidget::SetAvailableBranchNames(const QStringList& branchNa
 void TrainingStageRowWidget::SetIsFirstStage(bool first)
 {
 	m_isFirstStage = first;
+
+	// The first entry is always a chain start and its toggle is hidden, so a stale checked flag would be saved invisibly.
+	if (first) {
+		QSignalBlocker blocker(m_startsNewChainCheck);
+		m_startsNewChainCheck->setChecked(false);
+	}
+
 	UpdateBootstrapVisibility();
 
 	// Re-apply version group / keepRunId visibility now that m_isFirstStage is correct.
 	// (FromStageSettings runs before SetIsFirstStage, so its visibility call was stale.)
 	UpdateVersionGroupVisibility();
 
-	if (first) {
+	if (IsChainStart()) {
 		if (m_bootstrapLoadRadio->isChecked())
 			RefreshVersionsForStage(m_sourceVersionCombo, m_sourceStageCombo->currentText());
 	}
+	UpdateBranchControls();
 	UpdateVersionLabel();
 }
 
@@ -675,6 +684,7 @@ void TrainingStageRowWidget::SetReadOnly(bool readOnly)
 	m_stageNameCombo->setEnabled(!readOnly);
 	m_targetSpin->setEnabled(!readOnly);
 
+	m_startsNewChainCheck->setEnabled(!readOnly);
 	m_bootstrapNewRadio->setEnabled(!readOnly);
 	m_bootstrapLatestRadio->setEnabled(!readOnly);
 	m_bootstrapContinueRadio->setEnabled(!readOnly);
@@ -729,12 +739,6 @@ void TrainingStageRowWidget::RefreshColorMode()
 	const QString activeStyle =
 		"TrainingStageRowWidget { background-color: #1d2223; border: 1px solid #62c6cc; border-radius: 4px; }";
 	setStyleSheet(ForgeGUI::ApplyColorPreference(activeStyle, ForgeGUI::ApplicationColorsEnabled()));
-}
-
-void TrainingStageRowWidget::SetFreshQueueMode(bool fresh)
-{
-	m_freshQueueMode = fresh;
-	UpdateVersionGroupVisibility();
 }
 
 void TrainingStageRowWidget::ClearCreatedIds()
@@ -838,6 +842,7 @@ StageSettings TrainingStageRowWidget::ToStageSettings() const
 
 	s.createdSegmentId = m_createdSegmentId.toStdString();
 	s.requestedSetup   = m_requestedSetup;
+	s.startsNewChain   = m_startsNewChainCheck->isChecked();
 
 	return s;
 }
@@ -980,6 +985,7 @@ void TrainingStageRowWidget::FromStageSettings(const StageSettings& s)
 
 	m_createdSegmentId = QString::fromStdString(s.createdSegmentId);
 	m_requestedSetup   = s.requestedSetup;
+	m_startsNewChainCheck->setChecked(s.startsNewChain);
 
 	m_emittingChange = false;
 
@@ -1005,23 +1011,13 @@ void TrainingStageRowWidget::FromStageSettings(const StageSettings& s)
 
 void TrainingStageRowWidget::UpdateVersionGroupVisibility()
 {
-	// Hide version settings and Keep Run ID only when this row is locked to a previously
-	// created queue segment. First-stage ContinueExisting keeps the controls visible so
-	// Override can create a new segment revision from the selected source segment.
-	//
-	// "Will continue" is true when:
-	//   - Non-first segment with a recorded created segment that won't be cleared
-	//     by an earlier row's pending output change.
-	bool willContinue = false;
-	if (!m_isFirstStage) {
-		const bool requestsNewRevision =
-			(m_branchCreateRadio && m_branchCreateRadio->isChecked()) ||
-			(m_branchSelectedRadio && m_branchSelectedRadio->isChecked()) ||
-			(m_overrideVersionCheck && m_overrideVersionCheck->isChecked()) ||
-			(m_versionMinorRadio && m_versionMinorRadio->isChecked()) ||
-			(m_versionMajorRadio && m_versionMajorRadio->isChecked());
-		willContinue = !m_createdSegmentId.isEmpty() && !m_freshQueueMode && !requestsNewRevision;
-	}
+	// Hide version settings and Keep Run ID only when this row is locked to the segment it created earlier.
+	// A chain start keeps the controls visible so Override can create a new revision from its selected segment.
+	const bool willContinue = !IsChainStart() &&
+		!m_createdSegmentId.isEmpty() &&
+		m_plannedAction.has_value() &&
+		m_plannedAction->kind != ActionKind::StartNew &&
+		m_plannedAction->segmentId == m_createdSegmentId.toStdString();
 
 	if (m_versionGroup)   m_versionGroup->setVisible(!willContinue);
 	if (m_keepRunIdCheck) m_keepRunIdCheck->setVisible(!willContinue);
@@ -1109,12 +1105,25 @@ void TrainingStageRowWidget::RefreshLatestSegment()
 	UpdateBranchControls();
 }
 
+bool TrainingStageRowWidget::IsChainStart() const
+{
+	return m_isFirstStage || (m_startsNewChainCheck && m_startsNewChainCheck->isChecked());
+}
+
 void TrainingStageRowWidget::UpdateBootstrapVisibility()
 {
-	if (m_bootstrapGroup && m_subsequentInfoLabel) {
-		m_bootstrapGroup->setVisible(m_isFirstStage);
-		m_subsequentInfoLabel->setVisible(!m_isFirstStage);
-	}
+	if (!m_bootstrapGroup || !m_subsequentInfoLabel || !m_startsNewChainCheck)
+		return;
+
+	const bool chainStart = IsChainStart();
+	m_startsNewChainCheck->setVisible(!m_isFirstStage);
+	m_bootstrapGroup->setVisible(chainStart);
+	m_subsequentInfoLabel->setVisible(!chainStart);
+
+	// Validation lets only the first entry continue the latest segment.
+	m_bootstrapLatestRadio->setVisible(m_isFirstStage);
+	if (chainStart && !m_isFirstStage && m_bootstrapLatestRadio->isChecked())
+		m_bootstrapNewRadio->setChecked(true);
 }
 
 void TrainingStageRowWidget::UpdateBranchControls()
@@ -1195,7 +1204,7 @@ QString TrainingStageRowWidget::CurrentComboBranch(const QComboBox* combo) const
 
 QString TrainingStageRowWidget::CurrentContinueBranchName() const
 {
-	if (m_isFirstStage) {
+	if (IsChainStart()) {
 		if (m_bootstrapLatestRadio && m_bootstrapLatestRadio->isChecked()) {
 			const QString branch = m_latestSegmentBranchName.trimmed();
 			return branch.isEmpty() ? QString("main") : branch;
@@ -1235,112 +1244,33 @@ void TrainingStageRowWidget::UpdateVersionLabel()
 		return;
 	}
 
-	if (m_isFirstStage && m_bootstrapLatestRadio && m_bootstrapLatestRadio->isChecked()) {
-		const bool createsRevision =
-			(m_branchCreateRadio && m_branchCreateRadio->isChecked()) ||
-			(m_branchSelectedRadio && m_branchSelectedRadio->isChecked()) ||
-			(m_overrideVersionCheck && m_overrideVersionCheck->isChecked()) ||
-			(m_versionMinorRadio && m_versionMinorRadio->isChecked()) ||
-			(m_versionMajorRadio && m_versionMajorRadio->isChecked());
-		if (m_latestSegmentId.isEmpty())
-			SetVersionPreviewText(createsRevision ? QString("From latest: ? -> %1").arg(ComputeNextSegmentString()) : "Will continue latest: none");
-		else if (createsRevision)
-			SetVersionPreviewText(QString("From latest: %1 -> %2").arg(m_latestSegmentId, ComputeNextSegmentString()));
+	if (!m_plannedAction.has_value()) {
+		SetVersionPreviewText(QString());
+		return;
+	}
+
+	const QString segmentId = QString::fromStdString(m_plannedAction->segmentId);
+	const QString sourceSegmentId = QString::fromStdString(m_plannedAction->sourceSegmentId);
+
+	switch (m_plannedAction->kind) {
+	case ActionKind::Skip:
+		SetVersionPreviewText(segmentId.isEmpty() ? QString("Completed") : QString("%1 Completed").arg(segmentId));
+		break;
+	case ActionKind::Continue:
+		SetVersionPreviewText(QString("Will continue: %1").arg(segmentId));
+		break;
+	case ActionKind::StartNew:
+		// A later entry always grows from the entry before it, so only a chain start's source says something new.
+		if (IsChainStart() && !sourceSegmentId.isEmpty())
+			SetVersionPreviewText(QString("From: %1 -> %2").arg(sourceSegmentId, segmentId));
 		else
-			SetVersionPreviewText(QString("Will continue latest: %1").arg(m_latestSegmentId));
-		return;
+			SetVersionPreviewText(QString("Will create: %1").arg(segmentId));
+		break;
 	}
-
-	// LoadFromExistingSegment: No Increment resumes the selected segment; increment
-	// or override creates a new segment revision from that selected checkpoint.
-	if (m_isFirstStage && m_bootstrapLoadRadio && m_bootstrapLoadRadio->isChecked()) {
-		QString srcVer = CurrentComboId(m_sourceVersionCombo);
-		const bool createsRevision =
-			(m_branchCreateRadio && m_branchCreateRadio->isChecked()) ||
-			(m_branchSelectedRadio && m_branchSelectedRadio->isChecked()) ||
-			(m_overrideVersionCheck && m_overrideVersionCheck->isChecked()) ||
-			(m_versionMinorRadio && m_versionMinorRadio->isChecked()) ||
-			(m_versionMajorRadio && m_versionMajorRadio->isChecked());
-		if (srcVer.isEmpty())
-			SetVersionPreviewText(createsRevision ? QString("From: ? -> %1").arg(ComputeNextSegmentString()) : "Will continue: (none selected)");
-		else if (createsRevision)
-			SetVersionPreviewText(QString("From: %1 -> %2").arg(srcVer, ComputeNextSegmentString()));
-		else
-			SetVersionPreviewText(QString("Will continue: %1").arg(srcVer));
-		return;
-	}
-
-	// A non-first segment with a previously-created revision is resumed unless an earlier
-	// queue entry changes output, in which case lineage prep clears the created ID first.
-	const bool requestsNewRevision =
-		(m_branchCreateRadio && m_branchCreateRadio->isChecked()) ||
-		(m_branchSelectedRadio && m_branchSelectedRadio->isChecked()) ||
-		(m_overrideVersionCheck && m_overrideVersionCheck->isChecked()) ||
-		(m_versionMinorRadio && m_versionMinorRadio->isChecked()) ||
-		(m_versionMajorRadio && m_versionMajorRadio->isChecked());
-	if (!m_isFirstStage && !m_createdSegmentId.isEmpty() && !m_freshQueueMode && !requestsNewRevision) {
-		SetVersionPreviewText(QString("Will continue: %1").arg(m_createdSegmentId));
-		return;
-	}
-
-	// New (or non-first segment without a prior segment): show revision that will be created.
-	QString newVer = ComputeNextSegmentString();
-	SetVersionPreviewText(QString("Will create: %1").arg(newVer));
 }
 
 void TrainingStageRowWidget::SetVersionPreviewText(const QString& text)
 {
 	m_versionLabel->setText(text);
 	m_versionLabel->setToolTip(text);
-}
-
-QString TrainingStageRowWidget::ComputeNextSegmentString() const
-{
-	const bool firstStageContinueCreatingRevision =
-		m_isFirstStage &&
-		((m_bootstrapContinueRadio && m_bootstrapContinueRadio->isChecked()) ||
-		 (m_bootstrapLatestRadio && m_bootstrapLatestRadio->isChecked()) ||
-		 (m_bootstrapLoadRadio && m_bootstrapLoadRadio->isChecked())) &&
-		((m_branchCreateRadio && m_branchCreateRadio->isChecked()) ||
-		 (m_branchSelectedRadio && m_branchSelectedRadio->isChecked()) ||
-		 (m_overrideVersionCheck && m_overrideVersionCheck->isChecked()) ||
-		 (m_versionMinorRadio && m_versionMinorRadio->isChecked()) ||
-		 (m_versionMajorRadio && m_versionMajorRadio->isChecked()));
-	const bool firstStageExplicitNew =
-		m_isFirstStage &&
-		m_bootstrapNewRadio &&
-		m_bootstrapNewRadio->isChecked();
-	const bool branchStartsNewPath =
-		(m_branchCreateRadio && m_branchCreateRadio->isChecked()) ||
-		(m_branchSelectedRadio && m_branchSelectedRadio->isChecked());
-
-	if (!firstStageExplicitNew &&
-		!firstStageContinueCreatingRevision &&
-		!branchStartsNewPath &&
-		!m_createdSegmentId.isEmpty() &&
-		!m_freshQueueMode) {
-		return m_createdSegmentId;
-	}
-
-	if (m_overrideVersionCheck && m_overrideVersionCheck->isChecked()) {
-		GGL::SegmentVersionNumber overrideVersion = {};
-		overrideVersion.major = m_overrideMajorSpin->value();
-		overrideVersion.minor = m_overrideMinorSpin->value();
-		return MakeSegmentRevisionLabel(overrideVersion);
-	}
-
-	if (m_versionMajorRadio && m_versionMajorRadio->isChecked()) {
-		GGL::SegmentVersionNumber next = m_latestSegmentRevision.value_or(GGL::SegmentVersionNumber{ 1, -1 });
-		next.major += 1;
-		next.minor = 0;
-		return MakeSegmentRevisionLabel(next);
-	}
-
-	GGL::SegmentVersionNumber next =
-		m_minorSegmentRevisionBase.value_or(m_latestSegmentRevision.value_or(GGL::SegmentVersionNumber{ 1, -1 }));
-	next.minor += 1;
-	if (next.minor < 0)
-		next.minor = 0;
-
-	return MakeSegmentRevisionLabel(next);
 }

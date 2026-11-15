@@ -10,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -343,6 +344,55 @@ TEST(ForgeSettings, ValidationAllowsDuplicateStageNames) {
 	ASSERT_TRUE(errors.empty());
 }
 
+namespace {
+	ForgeSettings MakeChainValidationSettings(std::vector<uint64_t> targets) {
+		ForgeSettings settings;
+		settings.schemaVersion = kForgeSettingsSchemaVersion;
+		settings.agentName = "example-agent";
+
+		for (uint64_t target : targets) {
+			StageSettings stage;
+			stage.stageName = "example-ball-chase";
+			stage.targetTotalTimesteps = target;
+			settings.stages.push_back(stage);
+		}
+		return settings;
+	}
+
+	bool AnyErrorContains(const std::vector<std::string>& errors, const std::string& text) {
+		return std::any_of(errors.begin(), errors.end(), [&](const std::string& error) { return error.find(text) != std::string::npos; });
+	}
+}
+
+TEST(ForgeSettingsValidation, ChainStartRestartsTheAscendingTargetRule) {
+	ForgeSettings settings = MakeChainValidationSettings({ 100, 200, 100 });
+	ASSERT_TRUE(AnyErrorContains(ValidateForgeSettings(settings), "must be greater than previous stage's target"));
+
+	settings.stages[2].startsNewChain = true;
+	ASSERT_FALSE(AnyErrorContains(ValidateForgeSettings(settings), "must be greater than previous stage's target"));
+}
+
+TEST(ForgeSettingsValidation, LaterChainStartCannotContinueLatest) {
+	const std::string continueLatestError = "only the first entry can continue the latest segment";
+
+	ForgeSettings settings = MakeChainValidationSettings({ 100, 200 });
+	settings.stages[0].bootstrap.mode = BootstrapConfig::Mode::ContinueLatest;
+	ASSERT_FALSE(AnyErrorContains(ValidateForgeSettings(settings), continueLatestError));
+
+	settings.stages[1].startsNewChain = true;
+	settings.stages[1].bootstrap.mode = BootstrapConfig::Mode::ContinueLatest;
+	ASSERT_TRUE(AnyErrorContains(ValidateForgeSettings(settings), continueLatestError));
+}
+
+TEST(ForgeSettingsValidation, LaterChainStartBootstrapIsChecked) {
+	ForgeSettings settings = MakeChainValidationSettings({ 100, 200 });
+	settings.stages[1].bootstrap.mode = BootstrapConfig::Mode::LoadFromOtherStage;
+	ASSERT_FALSE(AnyErrorContains(ValidateForgeSettings(settings), "requires sourceStage and sourceVersionId"));
+
+	settings.stages[1].startsNewChain = true;
+	ASSERT_TRUE(AnyErrorContains(ValidateForgeSettings(settings), "requires sourceStage and sourceVersionId"));
+}
+
 TEST(ForgeSettings, SerializeRoundTripPreservesAllFields) {
 	using namespace RocketForgeTraining;
 
@@ -435,4 +485,88 @@ TEST(ModelBenchmarkSettings, KickoffSamplingRoundTripsAndDefaultsForLegacyFiles)
 	ASSERT_TRUE(legacy.ok);
 	EXPECT_FALSE(legacy.value.stochasticKickoff);
 	EXPECT_FLOAT_EQ(legacy.value.kickoffTemperature, 0.70f);
+}
+
+namespace {
+
+	nlohmann::json SaveToJson(const ForgeSettings& settings) {
+		nlohmann::json saved;
+		GGL::JsonSave(settings, saved);
+
+		return saved;
+	}
+
+	ForgeSettingsLoadResult LoadFromText(const std::string& label, const std::string& text) {
+		const fs::path path = TempPath(label + ".json");
+		{
+			std::ofstream out(path);
+			out << text;
+		}
+
+		ForgeSettingsLoadResult result = LoadForgeSettings(path);
+		fs::remove(path);
+
+		return result;
+	}
+}
+
+TEST(ForgeSettings, StartsNewChainIsWrittenOnlyWhenTrueAndSurvivesARoundTrip) {
+	ForgeSettings settings = MakeSampleSettings();
+	settings.stages[1].startsNewChain = true;
+
+	const nlohmann::json saved = SaveToJson(settings);
+	ASSERT_FALSE(saved["stages"][0].contains("startsNewChain"));
+	ASSERT_TRUE(saved["stages"][1]["startsNewChain"].get<bool>());
+
+	ForgeSettings loaded;
+	ASSERT_TRUE(GGL::JsonLoad(saved, loaded).empty());
+	ASSERT_FALSE(loaded.stages[0].startsNewChain);
+	ASSERT_TRUE(loaded.stages[1].startsNewChain);
+}
+
+TEST(ForgeSettings, SchemaVersionFollowsTheFeaturesInUse) {
+	ForgeSettings queue = MakeSampleSettings();
+	ASSERT_EQ(RequiredSchemaVersion(queue), 1);
+	ASSERT_EQ(SaveToJson(queue)["schemaVersion"].get<int>(), 1);
+
+	queue.stages[1].startsNewChain = true;
+	ASSERT_EQ(RequiredSchemaVersion(queue), 2);
+	ASSERT_EQ(SaveToJson(queue)["schemaVersion"].get<int>(), 2);
+}
+
+TEST(ForgeSettings, LoadsSchemaOneAndTwoFiles) {
+	for (int version : { 1, 2 }) {
+		SCOPED_TRACE(version);
+		const std::string text = R"({ "schemaVersion": )" + std::to_string(version) + R"(, "agentName": "x", "globals": {}, "stages": [] })";
+		ForgeSettingsLoadResult result = LoadFromText("schema_range_" + std::to_string(version), text);
+		ASSERT_TRUE(result.ok);
+		ASSERT_EQ(result.value.schemaVersion, version);
+	}
+}
+
+TEST(ForgeSettings, RejectsANewerSchema) {
+	ForgeSettingsLoadResult result = LoadFromText("schema_three", R"({ "schemaVersion": 3, "agentName": "x", "globals": {}, "stages": [] })");
+	ASSERT_FALSE(result.ok);
+}
+
+TEST(ForgeSettings, ValidationAcceptsEverySupportedSchemaVersion) {
+	for (int version = kForgeSettingsMinSchemaVersion; version <= kForgeSettingsSchemaVersion; version++) {
+		SCOPED_TRACE(version);
+		ForgeSettings settings;
+		settings.schemaVersion = version;
+		settings.agentName = "example-agent";
+
+		for (const std::string& error : ValidateForgeSettings(settings))
+			ASSERT_TRUE(error.find("schemaVersion") == std::string::npos) << error;
+	}
+
+	ForgeSettings tooNew;
+	tooNew.schemaVersion = kForgeSettingsSchemaVersion + 1;
+	tooNew.agentName = "example-agent";
+
+	bool reportedSchema = false;
+	for (const std::string& error : ValidateForgeSettings(tooNew))
+		reportedSchema = reportedSchema || error.find("schemaVersion") != std::string::npos;
+
+	ASSERT_TRUE(reportedSchema);
 }

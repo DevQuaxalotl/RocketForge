@@ -4,6 +4,7 @@
 #include <QStringList>
 
 #include "Settings/ForgeSettings.h"
+#include "StageQueue/StageQueueRunner.h"
 
 #include <optional>
 
@@ -28,7 +29,7 @@ namespace RocketForge { class TrainingStage; }
 
 /**
  * One row in the training queue. Contains a collapsible body with one segment's settings.
- * The bootstrap section is shown only when m_isFirstStage == true.
+ * The bootstrap section is shown only on a chain start: the first row, or a later row marked "Start fresh here".
  *
  * NOTE: Target total timesteps uses TimestepSpinBox, which stores values in millions internally
  * and auto-scales the display/input to K/M/B/T (e.g. "1.5B", "500M").
@@ -57,18 +58,11 @@ public:
 	void RefreshColorMode();
 	void UpdateVersionLabel();
 	void ClearCreatedIds();
-	void SetLatestSegmentRevision(std::optional<GGL::SegmentVersionNumber> latestRevision);
-	void SetMinorSegmentRevisionBase(std::optional<GGL::SegmentVersionNumber> baseRevision);
-	void SetCompletionPreviewText(const QString& text);
 	void SetDefaultBranchName(const QString& branchName);
 	void SetAvailableBranchNames(const QStringList& branchNames);
 
-	/**
-	 * Called when an earlier queue entry will train or switch output segments.
-	 * Queue-lineage preparation will clear this row's created ID at training
-	 * start, so its label should preview a fresh bootstrap instead of a resume.
-	 */
-	void SetFreshQueueMode(bool fresh);
+	/** What a queue run will do with this row, from PlanQueue; nullopt when the queue could not be planned. */
+	void SetPlannedAction(const std::optional<RocketForgeTraining::QueuePlanEntry>& plannedAction);
 
 signals:
 	void changed();
@@ -81,6 +75,9 @@ private slots:
 	void OnAnyChanged();
 
 private:
+	friend class TrainingDashboardTests;
+
+	bool IsChainStart() const;
 	void BuildHeader(QHBoxLayout* layout);
 	void BuildBody();
 	void RefreshAvailableStages();
@@ -95,14 +92,12 @@ private:
 	QString CurrentComboBranch(const QComboBox* combo) const;
 	QString CurrentContinueBranchName() const;
 	QString CurrentSelectedBranchName() const;
-	QString ComputeNextSegmentString() const;
 
 	QString       m_agentName;
 	QString       m_buildName;
 	bool          m_isFirstStage = true;
 	int           m_segmentNumber = 1;
-	std::optional<GGL::SegmentVersionNumber> m_latestSegmentRevision;
-	std::optional<GGL::SegmentVersionNumber> m_minorSegmentRevisionBase;
+	std::optional<RocketForgeTraining::QueuePlanEntry> m_plannedAction;
 
 	// Header widgets:
 	QLabel*          m_stagePrefixLabel = nullptr;
@@ -118,6 +113,7 @@ private:
 
 	// Body widgets:
 	QGroupBox*    m_bodyBox = nullptr;
+	QCheckBox*    m_startsNewChainCheck = nullptr;
 	QGroupBox*    m_bootstrapGroup = nullptr;
 	QRadioButton* m_bootstrapNewRadio = nullptr;
 	QRadioButton* m_bootstrapLatestRadio = nullptr;
@@ -154,11 +150,12 @@ private:
 	QTimer*       m_notesDebounceTimer = nullptr;
 	QString       m_createdSegmentId;
 	std::optional<RocketForgeTraining::RequestedStageSetup> m_requestedSetup;
+
+	/** Set when a live run finishes this row; replaced by the planned label on the next plan. */
 	QString       m_completionPreviewText;
 	QString       m_latestSegmentId;
 	QString       m_latestSegmentBranchName = "main";
 	QString       m_continueBranchName = "main";
 	bool          m_emittingChange = false;
-	bool          m_freshQueueMode = false;  // an earlier row invalidates this row's saved segment
 	bool          m_active = false;
 };

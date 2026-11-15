@@ -254,25 +254,26 @@ namespace RocketForgeTraining {
 	StageAction DecideAction(const ForgeSettings& settings, size_t i, const SegmentInspector& inspect)
 	{
 		const StageSettings& entry = settings.stages[i];
+		const bool chainStart = IsChainStart(settings, i);
 		StageAction action;
 
 		if (!entry.createdSegmentId.empty()) {
 			CheckpointInfo info = inspect(settings.agentName, entry.stageName, entry.createdSegmentId);
-			const bool userExplicitlyChoseNew = (i == 0) && entry.bootstrap.mode == BootstrapConfig::Mode::New;
+			const bool userExplicitlyChoseNew = chainStart && entry.bootstrap.mode == BootstrapConfig::Mode::New;
 			const std::string selectedBootstrapSegmentId = SelectedBootstrapSegmentId(entry);
-			const bool userPickedDifferentExistingSegment = (i == 0) &&
+			const bool userPickedDifferentExistingSegment = chainStart &&
 				!selectedBootstrapSegmentId.empty() &&
 				selectedBootstrapSegmentId != entry.createdSegmentId;
 			std::string overrideVersionId;
 			if (entry.versionOverride.has_value())
 				overrideVersionId = GGL::MakeSegmentVersionId(entry.versionOverride->major, entry.versionOverride->minor);
-			const bool userRequestedNewRevisionFromSegment = (i == 0) &&
+			const bool userRequestedNewRevisionFromSegment = chainStart &&
 				!selectedBootstrapSegmentId.empty() &&
 				((!overrideVersionId.empty() && overrideVersionId != entry.createdSegmentId) ||
 				 BranchModeStartsNewPath(entry.bootstrap.branchMode) ||
 				 entry.versionIncrement != VersionIncrement::None);
 			const bool userRequestedNewRevisionFromLaterSegment =
-				(i > 0) &&
+				!chainStart &&
 				(BranchModeStartsNewPath(entry.bootstrap.branchMode) ||
 				 (!overrideVersionId.empty() && overrideVersionId != entry.createdSegmentId) ||
 				 entry.versionIncrement != VersionIncrement::None);
@@ -291,7 +292,7 @@ namespace RocketForgeTraining {
 
 			if (SegmentNeverCheckpointed(info) && !bypassCreatedSegment) {
 				action = RetrainSegmentInPlace(entry.createdSegmentId, info);
-				if (i > 0)
+				if (!chainStart)
 					action.startNewSourceSegmentId = settings.stages[i-1].createdSegmentId;
 				return action;
 			}
@@ -303,8 +304,8 @@ namespace RocketForgeTraining {
 			}
 		}
 
-		// 1) First-stage bootstrap.
-		if (i == 0) {
+		// 1) Chain-start bootstrap.
+		if (chainStart) {
 			switch (entry.bootstrap.mode) {
 				case BootstrapConfig::Mode::New:
 					action.kind = ActionKind::StartNew;
@@ -384,7 +385,7 @@ namespace RocketForgeTraining {
 			}
 		}
 
-		// 2) Subsequent stage with no created segment yet -> StartNew from previous stage.
+		// 2) Later entry in a chain with no created segment yet -> StartNew from previous stage.
 		const StageSettings& prev = settings.stages[i - 1];
 		if (!prev.createdSegmentId.empty()) {
 			CheckpointInfo prevInfo = inspect(settings.agentName, prev.stageName, prev.createdSegmentId);
@@ -413,6 +414,14 @@ namespace RocketForgeTraining {
 
 		for (size_t i = 0; i < settings.stages.size(); ++i) {
 			StageSettings& entry = settings.stages[i];
+			const bool chainStart = IsChainStart(settings, i);
+
+			// A chain start does not descend from the entry before it, so earlier chains never invalidate it.
+			if (chainStart) {
+				invalidateFollowing = false;
+				previousOutputSegmentId.clear();
+			}
+
 			if (invalidateFollowing) {
 				if (!entry.createdSegmentId.empty()) {
 					entry.createdSegmentId.clear();
@@ -424,7 +433,7 @@ namespace RocketForgeTraining {
 			// A completed queue entry either aliases its predecessor (because its target
 			// was already reached) or owns a child segment of that predecessor. Anything
 			// else is stale after a stage edit, reorder, or external settings change.
-			if (i > 0 && !entry.createdSegmentId.empty() &&
+			if (!chainStart && !entry.createdSegmentId.empty() &&
 				entry.createdSegmentId != previousOutputSegmentId) {
 				const CheckpointInfo info = inspect(settings.agentName, entry.stageName, entry.createdSegmentId);
 				const bool stageChanged = info.segmentExists &&
@@ -481,32 +490,43 @@ namespace RocketForgeTraining {
 			return a.major > b.major || (a.major == b.major && a.minor >= b.minor);
 		}
 
-		std::optional<GGL::SegmentVersionNumber> FindLatestSegmentRevision(const BuildStorage& storage)
+		/** Revisions of every segment in the build plus the ids already predicted earlier in the same plan. */
+		std::vector<GGL::SegmentVersionNumber> CollectKnownRevisions(
+			const BuildStorage& storage,
+			const std::vector<std::string>& plannedSegmentIds)
+		{
+			std::vector<GGL::SegmentVersionNumber> revisions;
+			for (const TrainingSegmentMetadata& segment : storage.ListSegments()) {
+				if (std::optional<GGL::SegmentVersionNumber> parsed = BuildStorage::TryParseSegmentRevision(segment.segmentId))
+					revisions.push_back(parsed.value());
+			}
+
+			for (const std::string& plannedId : plannedSegmentIds) {
+				if (std::optional<GGL::SegmentVersionNumber> parsed = BuildStorage::TryParseSegmentRevision(plannedId))
+					revisions.push_back(parsed.value());
+			}
+
+			return revisions;
+		}
+
+		std::optional<GGL::SegmentVersionNumber> FindLatestRevision(const std::vector<GGL::SegmentVersionNumber>& revisions)
 		{
 			std::optional<GGL::SegmentVersionNumber> latest = {};
-			for (const TrainingSegmentMetadata& segment : storage.ListSegments()) {
-				std::optional<GGL::SegmentVersionNumber> parsed = BuildStorage::TryParseSegmentRevision(segment.segmentId);
-				if (!parsed.has_value())
-					continue;
-
-				if (!latest.has_value() || IsRevisionAfterOrEqual(parsed.value(), latest.value()))
-					latest = parsed.value();
+			for (const GGL::SegmentVersionNumber& revision : revisions) {
+				if (!latest.has_value() || IsRevisionAfterOrEqual(revision, latest.value()))
+					latest = revision;
 			}
 			return latest;
 		}
 
-		std::optional<GGL::SegmentVersionNumber> FindLatestSegmentRevisionInMajor(const BuildStorage& storage, int major)
+		std::optional<GGL::SegmentVersionNumber> FindLatestRevisionInMajor(const std::vector<GGL::SegmentVersionNumber>& revisions, int major)
 		{
-			std::optional<GGL::SegmentVersionNumber> latest = {};
-			for (const TrainingSegmentMetadata& segment : storage.ListSegments()) {
-				std::optional<GGL::SegmentVersionNumber> parsed = BuildStorage::TryParseSegmentRevision(segment.segmentId);
-				if (!parsed.has_value() || parsed->major != major)
-					continue;
-
-				if (!latest.has_value() || IsRevisionAfterOrEqual(parsed.value(), latest.value()))
-					latest = parsed.value();
+			std::vector<GGL::SegmentVersionNumber> inMajor;
+			for (const GGL::SegmentVersionNumber& revision : revisions) {
+				if (revision.major == major)
+					inMajor.push_back(revision);
 			}
-			return latest;
+			return FindLatestRevision(inMajor);
 		}
 
 		std::string MakeSegmentRevisionId(const GGL::SegmentVersionNumber& version)
@@ -515,19 +535,16 @@ namespace RocketForgeTraining {
 		}
 
 		std::optional<GGL::SegmentVersionNumber> FindMinorIncrementBaseRevision(
-			const BuildStorage& storage,
+			const std::vector<GGL::SegmentVersionNumber>& revisions,
 			const std::string& parentSegmentId)
 		{
 			std::optional<GGL::SegmentVersionNumber> parent = BuildStorage::TryParseSegmentRevision(parentSegmentId);
 			if (!parent.has_value())
-				return FindLatestSegmentRevision(storage);
+				return FindLatestRevision(revisions);
 
-			std::optional<GGL::SegmentVersionNumber> latestInParentMajor =
-				FindLatestSegmentRevisionInMajor(storage, parent->major);
-			if (latestInParentMajor.has_value() &&
-				IsRevisionAfterOrEqual(latestInParentMajor.value(), parent.value())) {
+			std::optional<GGL::SegmentVersionNumber> latestInParentMajor = FindLatestRevisionInMajor(revisions, parent->major);
+			if (latestInParentMajor.has_value() && IsRevisionAfterOrEqual(latestInParentMajor.value(), parent.value()))
 				return latestInParentMajor;
-			}
 
 			return parent;
 		}
@@ -537,7 +554,8 @@ namespace RocketForgeTraining {
 		const BuildStorage& storage,
 		const StageSettings& entry,
 		const std::string& reuseSegmentId,
-		const std::string& parentSegmentId)
+		const std::string& parentSegmentId,
+		const std::vector<std::string>& plannedSegmentIds)
 	{
 		if (!reuseSegmentId.empty())
 			return reuseSegmentId;
@@ -545,8 +563,10 @@ namespace RocketForgeTraining {
 		if (entry.versionOverride.has_value())
 			return MakeSegmentRevisionId(entry.versionOverride.value());
 
+		const std::vector<GGL::SegmentVersionNumber> revisions = CollectKnownRevisions(storage, plannedSegmentIds);
+
 		if (entry.versionIncrement == VersionIncrement::Major) {
-			std::optional<GGL::SegmentVersionNumber> latest = FindLatestSegmentRevision(storage);
+			std::optional<GGL::SegmentVersionNumber> latest = FindLatestRevision(revisions);
 			if (!latest.has_value())
 				return BuildStorage::MakeSegmentId(1, 0);
 
@@ -556,7 +576,7 @@ namespace RocketForgeTraining {
 			return MakeSegmentRevisionId(next);
 		}
 
-		std::optional<GGL::SegmentVersionNumber> base = FindMinorIncrementBaseRevision(storage, parentSegmentId);
+		std::optional<GGL::SegmentVersionNumber> base = FindMinorIncrementBaseRevision(revisions, parentSegmentId);
 		if (!base.has_value())
 			return BuildStorage::MakeSegmentId(1, 0);
 
@@ -568,6 +588,7 @@ namespace RocketForgeTraining {
 	std::vector<QueuePlanEntry> PlanQueue(const ForgeSettings& settingsIn, const BuildStorage& storage, const SegmentInspector& inspect)
 	{
 		std::vector<QueuePlanEntry> plan;
+		std::vector<std::string> plannedSegmentIds;
 
 		// Operate on a copy: planning must never mutate the caller's settings.
 		ForgeSettings settings = settingsIn;
@@ -595,7 +616,8 @@ namespace RocketForgeTraining {
 				case ActionKind::StartNew:
 					planEntry.sourceStage = action.startNewSourceStage;
 					planEntry.sourceSegmentId = action.startNewSourceSegmentId;
-					planEntry.segmentId = ResolveNewSegmentId(storage, entry, action.startNewReuseSegmentId, action.startNewSourceSegmentId);
+					planEntry.segmentId = ResolveNewSegmentId(
+						storage, entry, action.startNewReuseSegmentId, action.startNewSourceSegmentId, plannedSegmentIds);
 					break;
 			}
 
@@ -603,8 +625,10 @@ namespace RocketForgeTraining {
 				planEntry.currentTimesteps = inspect(settings.agentName, entry.stageName, planEntry.segmentId).latestTimesteps;
 
 			// Later entries bootstrap from this entry's output, as a real run records once the stage finishes.
-			if (!planEntry.segmentId.empty())
+			if (!planEntry.segmentId.empty()) {
 				FlipBootstrapToContinueExisting(entry, planEntry.segmentId);
+				plannedSegmentIds.push_back(planEntry.segmentId);
+			}
 
 			plan.push_back(std::move(planEntry));
 		}
@@ -850,7 +874,7 @@ namespace RocketForgeTraining {
 			RocketForge::AgentSetupSnapshot setup = entry.agentSetupOverride.value_or(defaults);
 
 			// A new descendant inherits its parent's physics even before the parent exists on disk.
-			if (i > 0)
+			if (!IsChainStart(prepared, i))
 				RocketForge::CopyAgentSimulation(setup, inherited);
 
 			if (!source.empty()) {
@@ -938,7 +962,7 @@ namespace RocketForgeTraining {
 
 			// A file recorded before entries saved their requestedSetup can only start over from scratch.
 			if (!RestoreRequestedSetup(entry) && !entry.createdSegmentId.empty()) {
-				if (i == 0) {
+				if (IsChainStart(settings, i)) {
 					entry.bootstrap.mode = BootstrapConfig::Mode::New;
 					entry.bootstrap.branchMode = BootstrapConfig::BranchMode::ContinueExisting;
 					entry.bootstrap.selectedExistingVersionId.clear();
@@ -971,7 +995,7 @@ namespace RocketForgeTraining {
 			text << "Every entry goes back to the start, branch and target it had before the queue ran.\n";
 
 		if (anyWithoutRequestedSetup)
-			text << "Entries recorded by an older version go back to branch main instead, and the first entry to starting from scratch.\n";
+			text << "Entries recorded by an older version go back to branch main instead, and each chain start to starting from scratch.\n";
 
 		description.text = text.str();
 		return description;
@@ -1031,7 +1055,7 @@ namespace RocketForgeTraining {
 			if (StageQueueSignalState::ConsumeSkip()) {
 				// An uncreated skipped entry aliases the previous queue output. Recording that
 				// alias keeps the following entry from accidentally bootstrapping from scratch.
-				if (entry.createdSegmentId.empty() && i > 0 &&
+				if (entry.createdSegmentId.empty() && !IsChainStart(settings, i) &&
 					!settings.stages[i - 1].createdSegmentId.empty()) {
 					const std::string inheritedSegmentId = settings.stages[i - 1].createdSegmentId;
 					if (std::optional<TrainingSegmentMetadata> segment = buildStorage.LoadSegmentById(inheritedSegmentId))

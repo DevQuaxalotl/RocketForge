@@ -250,7 +250,7 @@ Options:
 
 It lists each entry with a recorded segment (`<n>. <stage>  <segment id>`), clears every `createdSegmentId`,
 and puts back each entry's `requestedSetup` ([Settings files](SettingsFiles.md#stages)).
-An entry recorded before entries kept a `requestedSetup` goes back to branch `main`, and the first entry to starting from scratch.
+An entry recorded before entries kept a `requestedSetup` goes back to branch `main`, and each chain start to starting from scratch.
 When nothing is recorded it prints `Nothing to reset.` and exits 0 without asking.
 Without a terminal on stdin and without `--yes`, it refuses and exits with code 2; declining exits 1.
 It also refuses while a trainer holds the build.

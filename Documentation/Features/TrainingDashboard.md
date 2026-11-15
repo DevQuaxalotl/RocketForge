@@ -18,7 +18,12 @@ The left side of the tab sets up a run:
   The picker is disabled while training or a Remote Sync runs.
 - **Global Settings:** switches for the whole queue, such as **Metrics** (send metrics to Weights & Biases)
   and **Performance Cores Only**. Each one matches a `globals` field in [`forge_settings.json`](../CLI/SettingsFiles.md#globals).
-- **Training Queue:** the stages to train, in order, each with its timestep target.
+- **Training Queue:** the stages to train, in order, each with its timestep target and the segment version it will create.
+  A stage after the first has **Start fresh here**, which starts a new [chain](../CLI/SettingsFiles.md#stages) at that stage
+  instead of continuing the previous segment; it offers only the start modes that a later chain start allows.
+  **Reset Progress** lists the recorded segments it will forget, asks you to confirm, and clears them so the next run starts the queue over.
+  Each stage goes back to the start, branch and target you gave it, and trained segments stay in the build.
+  It is refused, with nothing changed, while another trainer holds the build.
 - **Reward Table…**, **Static Opponents…**, and **Skill References…:** a comparison of the stage's rewards and their weights,
   the frozen opponents to train against, and the models that the skill rating is measured against.
 - **Start Training**, **Stop and Save**, and **Save & Skip Segment:** start the queue, save and stop it,

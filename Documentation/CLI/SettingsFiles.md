@@ -82,7 +82,7 @@ A minimal two-stage queue (the file takes no comments, so the notes follow the b
 
 | Field | Meaning | Allowed values | Default | Values from |
 |---|---|---|---|---|
-| `schemaVersion` | File format version. | `1` | `1` | |
+| `schemaVersion` | File format version. `1` is a plain queue; `2` is required once the file has a stage with `startsNewChain`, and the trainer saves a file as the lowest version that fits it. | `1`, `2` | `2` | |
 | `agentName` | Agent the queue trains. | A registered agent | none (required) | `list agents` |
 | `buildName` | Build the queue trains. | Any build name; empty is not allowed | `V1` | `list builds` |
 | `globals` | Switches for the whole queue. | Object, below | see below | |
@@ -102,6 +102,9 @@ A minimal two-stage queue (the file takes no comments, so the notes follow the b
 
 ### `stages[]`
 
+Each entry continues the segment that the entry before it trained, so a run of entries forms one *chain*.
+The first entry starts the queue's first chain from its own `bootstrap`, and an entry with `startsNewChain` starts another.
+
 | Field | Meaning | Allowed values | Default | Values from |
 |---|---|---|---|---|
 | `stageName` | Stage to train. | A registered stage | none (required) | `list stages` |
@@ -119,6 +122,7 @@ A minimal two-stage queue (the file takes no comments, so the notes follow the b
 | `parameterOverrides` | Reward weights or hyperparameters replaced after the stage builds its defaults. | Array of `{ kind, group, name, value }`; `kind` is `rewardWeight` or `hyperparameter` | none | |
 | `createdSegmentId` | The segment this entry created or continues. The runner fills it in; edit it only to point the entry at another segment. | Segment id, or empty | empty | `list segments` |
 | `requestedSetup` | Runner bookkeeping: the entry's `targetTotalTimesteps`, `branchName`, `versionIncrement`, `versionOverride` and `bootstrap` as you set them, saved before a run rewrites them to record its progress. Resetting the progress, or finishing the queue, puts them back and removes it. | Object | none | |
+| `startsNewChain` | Starts a separate chain inside the queue: this entry bootstraps on its own (see `bootstrap`) instead of continuing the entry before it. Needs schema 2. The first entry always starts a chain. | `true`, `false` | `false` | |
 
 ### `stages[].bootstrap`
 
@@ -132,6 +136,7 @@ A minimal two-stage queue (the file takes no comments, so the notes follow the b
 
 `continueExisting` and `loadFromOtherStage` check that their ids are present before anything runs.
 A `branchMode` of `continueSelected` or `createNew` needs a non-empty `branchName`.
+On an entry with `startsNewChain`, `bootstrap` is honored exactly as on the first entry.
 
 ## `forge_debug_settings.json`
 

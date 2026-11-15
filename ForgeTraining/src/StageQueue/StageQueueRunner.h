@@ -41,8 +41,8 @@ namespace RocketForgeTraining {
 	StageAction DecideAction(const ForgeSettings& settings, size_t stageIndex, const SegmentInspector& inspect);
 
 	/**
-	 * Clears queued segment IDs after the first entry whose output will change, and
-	 * rejects completed-prefix entries whose saved stage or parent no longer matches.
+	 * Clears queued segment IDs after the first entry whose output will change, within that entry's chain
+	 * (clearing restarts at each chain start), and rejects completed-prefix entries whose saved stage or parent no longer matches.
 	 * Returns true if any stage was mutated. Pure logic; callers persist.
 	 **/
 	bool PrepareQueueLineage(ForgeSettings& settings, const SegmentInspector& inspect);
@@ -56,12 +56,14 @@ namespace RocketForgeTraining {
 	/**
 	 * Resolves the segment ID assigned when a queue entry creates a new segment.
 	 * Minor increments stay inside parentSegmentId's major revision when possible.
+	 * plannedSegmentIds are ids already predicted for earlier entries of the same plan; they count as existing segments.
 	 **/
 	std::string ResolveNewSegmentId(
 		const BuildStorage& storage,
 		const StageSettings& entry,
 		const std::string& reuseSegmentId,
-		const std::string& parentSegmentId);
+		const std::string& parentSegmentId,
+		const std::vector<std::string>& plannedSegmentIds = {});
 
 	/** What one queue entry will do when the queue runs, computed without side effects. */
 	struct QueuePlanEntry {
@@ -81,8 +83,8 @@ namespace RocketForgeTraining {
 	/**
 	 * Plans every queue entry by mirroring RunStageQueue's pre-loop prep + DecideAction walk,
 	 * but never mutating settings or touching the trainer. The injectable overload is for tests.
-	 * Ids for segments that do not exist yet are predictions from the current disk state,
-	 * so consecutive major-version bumps in one queue may share a predicted id.
+	 * Ids for segments that do not exist yet are predictions from the current disk state
+	 * and from the ids already predicted earlier in the plan, so they are all distinct.
 	 **/
 	std::vector<QueuePlanEntry> PlanQueue(const ForgeSettings& settings, const BuildStorage& storage, const SegmentInspector& inspect);
 	std::vector<QueuePlanEntry> PlanQueue(const ForgeSettings& settings);
@@ -134,7 +136,7 @@ namespace RocketForgeTraining {
 
 	/**
 	 * Puts a queue back to "never run": every createdSegmentId cleared and every entry back to its requestedSetup.
-	 * A recorded entry with no requestedSetup goes back to branch "main", and the first entry to starting from scratch.
+	 * A recorded entry with no requestedSetup goes back to branch "main", and each chain start to starting from scratch.
 	 */
 	void ResetQueueProgress(ForgeSettings& settings);
 
@@ -148,8 +150,7 @@ namespace RocketForgeTraining {
 
 	/**
 	 * Runs a queue of stages defined by ForgeSettings. Settings are mutated in place
-	 * (created segment IDs written, skip-rewritten targets) and saved through persistence
-	 * after each mutation.
+	 * (created segment IDs written, skip-rewritten targets) and saved through persistence after each mutation.
 	 */
 	RunResult RunStageQueue(ForgeSettings& settings, const RunPersistence& persistence, const StageEvents& events);
 }

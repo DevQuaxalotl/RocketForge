@@ -1018,6 +1018,165 @@ TEST(PlanQueue, DescribesEveryEntry)
 }
 
 namespace {
+	struct SegmentFixture {
+		std::string segmentId;
+		std::string stageName;
+		std::string parentSegmentId;
+		uint64_t latestTimesteps = 0;
+	};
+
+	SegmentInspector InspectorForSegments(std::vector<SegmentFixture> segments)
+	{
+		return [segments = std::move(segments)](const std::string&, const std::string&, const std::string& id) {
+			CheckpointInfo info;
+			for (const SegmentFixture& segment : segments) {
+				if (segment.segmentId != id)
+					continue;
+
+				info.segmentExists = true;
+				info.hasCheckpoints = true;
+				info.latestTimesteps = segment.latestTimesteps;
+				info.stageName = segment.stageName;
+				info.parentSegmentId = segment.parentSegmentId;
+			}
+			return info;
+		};
+	}
+
+	StageSettings RecordedEntry(const std::string& stageName, const std::string& segmentId, uint64_t target)
+	{
+		StageSettings entry;
+		entry.stageName = stageName;
+		entry.targetTotalTimesteps = target;
+		FlipBootstrapToContinueExisting(entry, segmentId);
+		return entry;
+	}
+
+	StageSettings FreshChainStart(const std::string& stageName, uint64_t target)
+	{
+		StageSettings entry;
+		entry.stageName = stageName;
+		entry.targetTotalTimesteps = target;
+		entry.startsNewChain = true;
+		entry.bootstrap.mode = BootstrapConfig::Mode::New;
+		return entry;
+	}
+
+	/** Two finished chains: entries 0-1 end at v1.01, entries 2-3 (2 starts the chain) end at v2.01. */
+	ForgeSettings TwoFinishedChains()
+	{
+		ForgeSettings settings;
+		StageSettings secondChainStart = RecordedEntry("arm-a", "v2.00", 1000);
+		secondChainStart.startsNewChain = true;
+		settings.stages = {
+			RecordedEntry("warmup", "v1.00", 1000),
+			RecordedEntry("main", "v1.01", 2000),
+			secondChainStart,
+			RecordedEntry("arm-b", "v2.01", 2000),
+		};
+		return settings;
+	}
+}
+
+TEST(ChainStart, OnlyTheFirstEntryAndMarkedEntriesStartAChain)
+{
+	ForgeSettings settings = TwoFinishedChains();
+
+	ASSERT_TRUE(IsChainStart(settings, 0));
+	ASSERT_FALSE(IsChainStart(settings, 1));
+	ASSERT_TRUE(IsChainStart(settings, 2));
+	ASSERT_FALSE(IsChainStart(settings, 3));
+}
+
+TEST(ChainStart, LaterEntryMarkedAsChainStartHonorsItsOwnBootstrap)
+{
+	ForgeSettings settings;
+	settings.stages = { RecordedEntry("warmup", "v1.00", 1000), FreshChainStart("arm-a", 2000) };
+
+	StageAction action = DecideAction(settings, 1, InspectorFor("v1.00", 1000));
+	ASSERT_TRUE(action.kind == ActionKind::StartNew);
+	ASSERT_TRUE(action.startNewSourceStage.empty());
+	ASSERT_TRUE(action.startNewSourceSegmentId.empty());
+}
+
+TEST(ChainStart, LoadFromOtherStageOnALaterChainStartBranchesFromItsSource)
+{
+	StageSettings chainStart;
+	chainStart.stageName = "arm-a";
+	chainStart.targetTotalTimesteps = 9000;
+	chainStart.startsNewChain = true;
+	chainStart.branchName = "arm-a";
+	chainStart.versionIncrement = VersionIncrement::Minor;
+	chainStart.bootstrap.mode = BootstrapConfig::Mode::LoadFromOtherStage;
+	chainStart.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
+	chainStart.bootstrap.sourceStage = "main";
+	chainStart.bootstrap.sourceVersionId = "v5.12";
+
+	ForgeSettings settings;
+	settings.stages = { RecordedEntry("warmup", "v1.00", 1000), chainStart };
+
+	SegmentInspector inspect = InspectorForSegments({ { "v1.00", "warmup", "", 1000 }, { "v5.12", "main", "", 5000 } });
+	StageAction action = DecideAction(settings, 1, inspect);
+	ASSERT_TRUE(action.kind == ActionKind::StartNew);
+	ASSERT_EQ(action.startNewSourceStage, std::string("main"));
+	ASSERT_EQ(action.startNewSourceSegmentId, std::string("v5.12"));
+}
+
+TEST(ChainStart, EarlierChainContinuingNeverClearsALaterChainsIds)
+{
+	ForgeSettings settings = TwoFinishedChains();
+	SegmentInspector inspect = InspectorForSegments({
+		{ "v1.00", "warmup", "", 500 },
+		{ "v1.01", "main", "v1.00", 2000 },
+		{ "v2.00", "arm-a", "", 1000 },
+		{ "v2.01", "arm-b", "v2.00", 2000 },
+	});
+
+	ASSERT_TRUE(PrepareQueueLineage(settings, inspect));
+	ASSERT_EQ(settings.stages[0].createdSegmentId, std::string("v1.00"));
+	ASSERT_TRUE(settings.stages[1].createdSegmentId.empty());
+	ASSERT_EQ(settings.stages[2].createdSegmentId, std::string("v2.00"));
+	ASSERT_EQ(settings.stages[3].createdSegmentId, std::string("v2.01"));
+}
+
+TEST(ChainStart, ChainStartNeverAdoptsThePreviousChainsOutput)
+{
+	ForgeSettings settings;
+	settings.stages = {
+		RecordedEntry("warmup", "v1.00", 1000),
+		RecordedEntry("main", "v1.01", 2000),
+		FreshChainStart("arm-a", 1000),
+	};
+	SegmentInspector inspect = InspectorForSegments({ { "v1.00", "warmup", "", 1000 }, { "v1.01", "main", "v1.00", 2000 } });
+
+	const fs::path root = TempStageQueueStorageRoot("chain_start_plan");
+	BuildStorage storage(root, "V1");
+
+	const std::vector<QueuePlanEntry> plan = PlanQueue(settings, storage, inspect);
+	ASSERT_EQ(plan.size(), 3u);
+	ASSERT_TRUE(plan[2].kind == ActionKind::StartNew);
+	ASSERT_TRUE(plan[2].sourceStage.empty());
+	ASSERT_TRUE(plan[2].sourceSegmentId.empty());
+}
+
+TEST(ChainStart, StaleCheckStillAppliesInsideALaterChain)
+{
+	ForgeSettings settings = TwoFinishedChains();
+	SegmentInspector inspect = InspectorForSegments({
+		{ "v1.00", "warmup", "", 1000 },
+		{ "v1.01", "main", "v1.00", 2000 },
+		{ "v2.00", "arm-a", "", 1000 },
+		{ "v2.01", "arm-b", "v1.01", 2000 },
+	});
+
+	ASSERT_TRUE(PrepareQueueLineage(settings, inspect));
+	ASSERT_EQ(settings.stages[0].createdSegmentId, std::string("v1.00"));
+	ASSERT_EQ(settings.stages[1].createdSegmentId, std::string("v1.01"));
+	ASSERT_EQ(settings.stages[2].createdSegmentId, std::string("v2.00"));
+	ASSERT_TRUE(settings.stages[3].createdSegmentId.empty());
+}
+
+namespace {
 	bool ContainsId(const std::vector<std::string>& ids, const std::string& id)
 	{
 		return std::find(ids.begin(), ids.end(), id) != ids.end();
@@ -1525,6 +1684,95 @@ TEST(StageQueueRunner, EmptySettingsPathNeverWritesTheSettingsFile)
 }
 
 namespace {
+	StageSettings ChainStartFromSource(const std::string& stageName, VersionIncrement increment, const std::string& sourceSegmentId)
+	{
+		StageSettings entry;
+		entry.stageName = stageName;
+		entry.targetTotalTimesteps = 1000;
+		entry.startsNewChain = true;
+		entry.versionIncrement = increment;
+		entry.bootstrap.mode = BootstrapConfig::Mode::LoadFromOtherStage;
+		entry.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
+		entry.bootstrap.sourceStage = "main";
+		entry.bootstrap.sourceVersionId = sourceSegmentId;
+		return entry;
+	}
+
+	StageSettings MinorFollower(const std::string& stageName)
+	{
+		StageSettings entry;
+		entry.stageName = stageName;
+		entry.targetTotalTimesteps = 2000;
+		entry.versionIncrement = VersionIncrement::Minor;
+		return entry;
+	}
+
+	std::vector<std::string> PlannedSegmentIds(const std::vector<QueuePlanEntry>& plan)
+	{
+		std::vector<std::string> ids;
+		for (const QueuePlanEntry& planEntry : plan)
+			ids.push_back(planEntry.segmentId);
+		return ids;
+	}
+}
+
+TEST(PlanQueue, ConsecutiveMajorBumpsGetDistinctIds)
+{
+	ForgeSettings settings;
+	StageSettings firstChain = FreshChainStart("arm-a", 1000);
+	firstChain.versionIncrement = VersionIncrement::Major;
+	StageSettings secondChain = FreshChainStart("arm-b", 1000);
+	secondChain.versionIncrement = VersionIncrement::Major;
+	settings.stages = { firstChain, MinorFollower("arm-a-late"), secondChain, MinorFollower("arm-b-late") };
+
+	const fs::path root = TempStageQueueStorageRoot("plan_distinct_majors");
+	BuildStorage storage(root, "V1");
+
+	const std::vector<std::string> expected = { "v1.00", "v1.01", "v2.00", "v2.01" };
+	ASSERT_EQ(PlannedSegmentIds(PlanQueue(settings, storage, NullInspector())), expected);
+
+	fs::remove_all(root);
+}
+
+TEST(PlanQueue, MinorChainStartsFromOneSourceContinueTheNumbering)
+{
+	ForgeSettings settings;
+	settings.stages = {
+		ChainStartFromSource("arm-a", VersionIncrement::Minor, "v5.12"),
+		MinorFollower("arm-a-late"),
+		ChainStartFromSource("arm-b", VersionIncrement::Minor, "v5.12"),
+		MinorFollower("arm-b-late"),
+	};
+
+	const fs::path root = TempStageQueueStorageRoot("plan_minor_chain_starts");
+	BuildStorage storage(root, "V1");
+	SaveSegmentForVersionTest(storage, "v5.12");
+
+	SegmentInspector inspect = InspectorForSegments({ { "v5.12", "main", "", 5000 } });
+	const std::vector<std::string> expected = { "v5.13", "v5.14", "v5.15", "v5.16" };
+	ASSERT_EQ(PlannedSegmentIds(PlanQueue(settings, storage, inspect)), expected);
+
+	fs::remove_all(root);
+}
+
+TEST(PlanQueue, MajorBumpInABuildWithHistoryStartsAfterTheNewestMajor)
+{
+	ForgeSettings settings;
+	StageSettings chain = FreshChainStart("arm-a", 1000);
+	chain.versionIncrement = VersionIncrement::Major;
+	settings.stages = { chain };
+
+	const fs::path root = TempStageQueueStorageRoot("plan_major_with_history");
+	BuildStorage storage(root, "V1");
+	SaveSegmentForVersionTest(storage, "v5.12");
+
+	const std::vector<std::string> expected = { "v6.00" };
+	ASSERT_EQ(PlannedSegmentIds(PlanQueue(settings, storage, NullInspector())), expected);
+
+	fs::remove_all(root);
+}
+
+namespace {
 	/** A temp build of the EngineQueue fixture agent with its own settings file. */
 	struct EngineQueueBuild {
 		fs::path root = RocketForgeTests::TestTempDir();
@@ -1657,23 +1905,36 @@ TEST(QueueReset, PutsBackWhatTheRunRewrote)
 	}
 }
 
-TEST(QueueReset, EntryRecordedWithoutARequestedSetupStartsFromScratch)
+TEST(QueueReset, EntriesRecordedWithoutARequestedSetupStartEveryChainFromScratch)
 {
-	StageSettings first;
-	first.stageName = "stage-a";
-	first.branchName = "experiment";
-	FlipBootstrapToContinueExisting(first, "v1.00");
+	StageSettings laterChainStart = FreshChainStart("arm-b", 2000);
+	laterChainStart.bootstrap.mode = BootstrapConfig::Mode::LoadFromOtherStage;
+	laterChainStart.bootstrap.sourceStage = "warmup";
+	laterChainStart.bootstrap.sourceVersionId = "v1.00";
 
 	ForgeSettings settings;
-	settings.stages = { first };
+	settings.stages = { FreshChainStart("arm-a", 1000), MinorFollower("arm-a-late"), laterChainStart };
+
+	FlipBootstrapToContinueExisting(settings.stages[0], "v1.00");
+	FlipBootstrapToContinueExisting(settings.stages[1], "v1.01");
+	settings.stages[2].createdSegmentId = "v2.00";
+	for (StageSettings& entry : settings.stages)
+		entry.branchName = "arm";
 
 	ResetQueueProgress(settings);
 
-	const StageSettings& entry = settings.stages[0];
-	EXPECT_TRUE(entry.createdSegmentId.empty());
-	EXPECT_EQ(entry.branchName, "main");
-	EXPECT_EQ(entry.bootstrap.mode, BootstrapConfig::Mode::New);
-	EXPECT_TRUE(entry.bootstrap.selectedExistingVersionId.empty());
+	for (size_t i = 0; i < settings.stages.size(); ++i) {
+		SCOPED_TRACE(i);
+		const StageSettings& entry = settings.stages[i];
+		EXPECT_TRUE(entry.createdSegmentId.empty());
+		EXPECT_EQ(entry.branchName, "main");
+
+		if (IsChainStart(settings, i)) {
+			EXPECT_EQ(entry.bootstrap.mode, BootstrapConfig::Mode::New);
+			EXPECT_EQ(entry.bootstrap.branchMode, BootstrapConfig::BranchMode::ContinueExisting);
+			EXPECT_TRUE(entry.bootstrap.selectedExistingVersionId.empty());
+		}
+	}
 }
 
 TEST(QueueReset, SavedSetupSurvivesUntilTheEntryStartsOver)

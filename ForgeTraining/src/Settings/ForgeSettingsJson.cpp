@@ -12,11 +12,8 @@
 namespace fs = std::filesystem;
 using nlohmann::json;
 
-// TODO: Unknown field preservation. Per design spec,
-// unknown JSON fields should be preserved in memory and round-tripped on save so
-// older binaries don't drop fields written by newer binaries. Current implementation
-// silently drops unknown fields. Acceptable while there is one schema version, but
-// must be added before the schema evolves to v2.
+// Unknown JSON fields are not preserved on a round trip.
+// An older binary refuses a newer schema version outright rather than loading the file and dropping its fields.
 
 namespace RocketForgeTraining {
 
@@ -91,6 +88,9 @@ namespace RocketForgeTraining {
 
 		if (ar.IsLoading() || requestedSetup.has_value())
 			ar.Field("requestedSetup", requestedSetup);
+
+		if (ar.IsLoading() || startsNewChain)
+			ar.Field("startsNewChain", startsNewChain);
 
 		// The old hand-written loader fell back to the legacy key whenever the resulting VALUE
 		// was empty (not only when the primary key was absent) — match that exactly here rather
@@ -247,8 +247,21 @@ namespace RocketForgeTraining {
 		return result;
 	}
 
+	int RequiredSchemaVersion(const ForgeSettings& settings) {
+		const bool usesNewChain = std::any_of(
+			settings.stages.begin(), settings.stages.end(), [](const StageSettings& stage) { return stage.startsNewChain; });
+
+		return usesNewChain ? 2 : 1;
+	}
+
 	void ForgeSettings::Serialize(GGL::JsonArchive& ar) {
-		ar.Field("schemaVersion", schemaVersion);
+		if (ar.IsSaving()) {
+			int requiredVersion = RequiredSchemaVersion(*this);
+			ar.Field("schemaVersion", requiredVersion);
+		} else {
+			ar.Field("schemaVersion", schemaVersion);
+		}
+
 		ar.Field("agentName", agentName);
 		ar.Field("buildName", buildName, std::string(GGL::DEFAULT_BUILD_NAME));
 		ar.Field("globals", globals);
@@ -257,7 +270,8 @@ namespace RocketForgeTraining {
 	}
 
 	ForgeSettingsLoadResult LoadForgeSettings(const fs::path& path) {
-		return GGL::JsonLoadFromFileWithSchema<ForgeSettings>(path, "schemaVersion", kForgeSettingsSchemaVersion);
+		return GGL::JsonLoadFromFileWithSchema<ForgeSettings>(
+			path, "schemaVersion", kForgeSettingsMinSchemaVersion, kForgeSettingsSchemaVersion);
 	}
 
 	fs::path GetDefaultModelBenchmarkSettingsPath() {

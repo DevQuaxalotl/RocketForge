@@ -109,6 +109,7 @@ private slots:
     void OnRenamePresetClicked();
     void OnDeletePresetClicked();
     void OnQueueChanged();
+    void OnResetProgressRequested();
     void OnPruneToggleClicked(bool checked);
     void OnStaticOpponentsClicked();
     void OnSkillReferencesClicked();
@@ -186,6 +187,15 @@ private:
 
     /** Enables the preset picker and queue editing for the active run state and the preset's kind. */
     void UpdatePresetControls();
+
+    /**
+     * Puts the shown queue back to "never run" and saves it to the current preset. OnResetProgressRequested confirms first.
+     * False with error set, and the queue untouched, when the preset could not be written.
+     */
+    bool ResetQueueProgressNow(QString* error);
+
+    /** Writes settings to the current preset under the build's writer lock. False with error set when it could not. */
+    bool WriteSettingsToPreset(const RocketForgeTraining::ForgeSettings& settings, QString* error);
 
     /** Asks for a preset name; false when the user cancels or leaves it empty. */
     bool AskPresetName(const QString& title, const QString& initialName, QString* presetName);

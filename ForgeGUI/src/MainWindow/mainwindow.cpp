@@ -336,6 +336,7 @@ void MainWindow::SetupDebugTab()
 void MainWindow::ConnectTrainingControls()
 {
     connect(m_queueWidget, &TrainingQueueWidget::changed, this, &MainWindow::OnQueueChanged);
+    connect(m_queueWidget, &TrainingQueueWidget::resetProgressRequested, this, &MainWindow::OnResetProgressRequested);
 
     auto* presetMenu = new QMenu(ui->presetActionsBtn);
     presetMenu->addAction("New...",       this, &MainWindow::OnNewPresetClicked);

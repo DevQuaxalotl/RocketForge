@@ -36,6 +36,9 @@ public:
 signals:
 	void changed();
 
+	/** The user asked to reset the queue's recorded progress; the owner confirms, resets, and saves. */
+	void resetProgressRequested();
+
 private slots:
 	void OnAddStageClicked();
 	void OnRowChanged();
@@ -44,16 +47,20 @@ private slots:
 	void OnRowMoveDown();
 
 private:
+	friend class TrainingDashboardTests;
+
 	void RebuildEmptyState();
 	void RenumberRows();
 	void RefreshValidationStyles();
 	void RefreshAllVersionLabels();
+	void UpdateResetProgressButton();
 
 	QString                              m_agentName;
 	QString                              m_buildName;
 	QVBoxLayout*                         m_rowsLayout = nullptr;
 	QVector<TrainingStageRowWidget*>     m_rows;
 	QPushButton*                         m_addButton = nullptr;
+	QPushButton*                         m_resetProgressButton = nullptr;
 	QLabel*                              m_emptyLabel = nullptr;
 	bool                                 m_validationStylesSuppressed = false;
 	bool                                 m_readOnly = false;
