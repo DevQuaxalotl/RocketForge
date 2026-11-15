@@ -23,6 +23,7 @@ public:
 	void ClearCreatedIds();
 
 	void SetReadOnly(bool readOnly);
+	bool IsReadOnly() const;
 	void SetValidationStylesSuppressed(bool suppressed);
 	void UpdateLiveTotalTimesteps(int stageIndex, quint64 totalTimesteps);
 	void UpdateLiveEta(int stageIndex, const QString& etaText);
@@ -55,4 +56,5 @@ private:
 	QPushButton*                         m_addButton = nullptr;
 	QLabel*                              m_emptyLabel = nullptr;
 	bool                                 m_validationStylesSuppressed = false;
+	bool                                 m_readOnly = false;
 };

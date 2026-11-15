@@ -9,7 +9,7 @@ namespace ForgeGUI
 {
 	namespace
 	{
-		QStringList BaseArguments(const QString& scriptPath, const QString& agent, const QString& build)
+		QStringList BaseArguments(const QString& scriptPath, const QString& agent, const QString& build, const QString& preset)
 		{
 			if (agent.trimmed().isEmpty())
 				return {};
@@ -18,6 +18,10 @@ namespace ForgeGUI
 
 			if (!build.isEmpty())
 				arguments << "-Build" << build;
+
+			// The scripts default to main, so main needs no argument.
+			if (!preset.isEmpty() && preset != "main")
+				arguments << "-Preset" << preset;
 
 			arguments << "-PlainProgress";
 			return arguments;
@@ -40,7 +44,7 @@ namespace ForgeGUI
 
 	QStringList BuildPowerShellArguments(const QString& scriptPath, const PullOptions& options)
 	{
-		QStringList arguments = BaseArguments(scriptPath, options.agent, options.build);
+		QStringList arguments = BaseArguments(scriptPath, options.agent, options.build, options.preset);
 		if (arguments.isEmpty())
 			return arguments;
 
@@ -58,12 +62,12 @@ namespace ForgeGUI
 
 	QStringList BuildPowerShellArguments(const QString& scriptPath, const PushOptions& options)
 	{
-		return BaseArguments(scriptPath, options.agent, options.build);
+		return BaseArguments(scriptPath, options.agent, options.build, options.preset);
 	}
 
 	QStringList BuildPowerShellArguments(const QString& scriptPath, const PushImageOptions& options)
 	{
-		QStringList arguments = BaseArguments(scriptPath, options.agent, options.build);
+		QStringList arguments = BaseArguments(scriptPath, options.agent, options.build, options.preset);
 		if (arguments.isEmpty())
 			return arguments;
 

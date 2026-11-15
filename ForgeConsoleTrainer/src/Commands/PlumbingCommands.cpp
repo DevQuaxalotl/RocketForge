@@ -4,6 +4,7 @@
 #include "Cli/CliResolve.h"
 
 #include "AgentModelPaths.h"
+#include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "StageQueue/StageQueueRunner.h"
 #include "StageQueue/SyncManifest.h"
@@ -69,12 +70,34 @@ namespace {
 		return tag.empty() ? "build" : tag;
 	}
 
+	string PresetSettingsRelativePath(const string& agentName, const string& presetName)
+	{
+		return MakeRepoRelativePath(GetPresetSettingsPath(agentName, presetName));
+	}
+
 	int RunModelsPathCommand(const CliArgs& args)
 	{
 		const string agentName = ResolveAgent(args);
 		PrintResolved(cerr, { { "agent", agentName } });
 
 		cout << ResolveAgentModelsRelativePath(agentName) << "\n";
+
+		return 0;
+	}
+
+	int RunSettingsPathCommand(const CliArgs& args)
+	{
+		const string agentName = ResolveAgent(args);
+
+		// The file may not exist yet (a pod asks before the sync brings it), so --preset is only checked as a name.
+		const optional<string> preset = args.Get("--preset");
+		if (preset.has_value())
+			RequireValidPresetName(*preset, agentName);
+
+		const string presetName = preset.value_or(LoadSelectedPreset(agentName));
+		PrintResolved(cerr, { { "agent", agentName }, { "preset", presetName } });
+
+		cout << PresetSettingsRelativePath(agentName, presetName) << "\n";
 
 		return 0;
 	}
@@ -89,7 +112,7 @@ namespace {
 		settings.agentName = agentName;
 		settings.buildName = buildName;
 
-		PrintResolved(cerr, { { "agent", agentName }, { "build", buildName } });
+		PrintResolved(cerr, { { "agent", agentName }, { "preset", ResolvedPresetLabel(args, agentName) }, { "build", buildName } });
 
 		BuildStorage storage(ResolveAgentModelsFolder(agentName), buildName);
 		const string buildFolder = storage.BuildRoot().filename().string();
@@ -130,8 +153,11 @@ namespace {
 		else if (args.Has("--temp-checkpoints"))
 			scope = SyncManifestScope::TempCheckpoints;
 
+		// --file is the copy to read (often a pulled remote one); the manifest always lists the preset's own file.
+		const bool allowPresetWithFile = true;
 		const string agentName = ResolveAgent(args);
-		const fs::path settingsPath = ResolveSettingsPath(args, agentName);
+		const string presetName = ResolvePresetName(args, agentName, allowPresetWithFile);
+		const fs::path settingsPath = SettingsPathForPreset(args, agentName, presetName);
 
 		// --build is taken as given: a pull lists a build that may so far exist only on the remote.
 		const optional<string> buildOverride = args.Get("--build");
@@ -141,7 +167,7 @@ namespace {
 		settings.agentName = agentName;
 		settings.buildName = buildName;
 
-		PrintResolved(cerr, { { "agent", agentName }, { "build", buildName } });
+		PrintResolved(cerr, { { "agent", agentName }, { "preset", presetName }, { "build", buildName } });
 
 		if (settings.stages.empty())
 			throw CliRuntimeError("the stage queue for '" + agentName + "' is empty");
@@ -153,6 +179,7 @@ namespace {
 
 		SyncManifestContext context;
 		context.modelsRel = ResolveAgentModelsRelativePath(agentName);
+		context.settingsRel = PresetSettingsRelativePath(agentName, presetName);
 		context.staticOpponentGlobs = ListOpponentModelSyncPaths(agentName, buildName);
 
 		const SyncManifest manifest = BuildSyncManifest(settings, storage, inspect, context);
@@ -170,7 +197,7 @@ namespace {
 		const string agentName = ResolveAgent(args);
 		const fs::path localPath = ResolveSettingsPath(args, agentName);
 
-		PrintResolved(cerr, { { "agent", agentName }, { "settings", localPath.string() } });
+		PrintResolved(cerr, { { "agent", agentName }, { "preset", ResolvedPresetLabel(args, agentName) }, { "settings", localPath.string() } });
 
 		const bool fromIsUserNamed = true;
 		ForgeSettings local = LoadExistingSettings(localPath, agentName, args.Get("--file").has_value());
@@ -197,6 +224,16 @@ namespace {
 		"Options:\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n";
 
+	const char* const SETTINGS_PATH_USAGE =
+		"Usage: ForgeConsoleTrainer settings-path [--agent <name>] [--preset <name>]\n"
+		"\n"
+		"Prints the preset's settings file relative to the repo root, as the only line on stdout.\n"
+		"Needs no settings file: --preset is checked as a name only, since the file may not have arrived yet.\n"
+		"\n"
+		"Options:\n"
+		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n";
+
 	const char* const BUILD_INFO_USAGE =
 		"Usage: ForgeConsoleTrainer build-info [options]\n"
 		"\n"
@@ -206,31 +243,38 @@ namespace {
 		"\n"
 		"Options:\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>    Build (default: the build in forge_settings.json)\n"
-		"  --file <path>     forge_settings.json to read (default: the agent's; it must exist)\n";
+		"  --build <name>    Build (default: the build in the preset's settings file)\n"
+		"  --file <path>     Settings file to read instead of the preset's (it must exist)\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n";
 
 	const char* const SYNC_MANIFEST_USAGE =
 		"Usage: ForgeConsoleTrainer sync-manifest [options]\n"
 		"\n"
-		"Prints an rclone filter list on stdout of the files the build's stage queue needs (for push, pull and pod seed).\n"
+		"Prints an rclone filter list on stdout of the files a preset's run needs (for push, pull and pod seed):\n"
+		"the preset's own settings file, build and segment metadata, every segment of the stage queue,\n"
+		"their pools, and the static opponents.\n"
 		"\n"
 		"Options:\n"
 		"  --agent <name>        Agent (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>        Build to list, taken as given (default: the build in forge_settings.json)\n"
-		"  --file <path>         forge_settings.json to read (default: the agent's; it must exist)\n"
+		"  --build <name>        Build to list, taken as given (default: the build in the settings file)\n"
+		"  --preset <name>       Preset whose settings file the list names: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
+		"  --file <path>         Settings file to read instead of the preset's, such as a pulled remote copy (it must exist).\n"
+		"                        Combines with --preset, unlike every other command: the list still names the preset's file,\n"
+		"                        and --preset is checked as a name only, since that file is not read\n"
 		"  --metadata-only       List only build and segment metadata\n"
 		"  --temp-checkpoints    List only the queue segments' autosaves (temp_checkpoints/)\n";
 
 	const char* const MERGE_SEGMENT_IDS_USAGE =
 		"Usage: ForgeConsoleTrainer merge-segment-ids --from <path> [options]\n"
 		"\n"
-		"Copies the segment ids recorded in another copy of the agent's settings (a remote run's)\n"
-		"into the local forge_settings.json, keeping every other local edit.\n"
+		"Copies the segment ids recorded in another copy of a preset's settings (a remote run's)\n"
+		"into the local preset's settings file, keeping every other local edit.\n"
 		"\n"
 		"Options:\n"
 		"  --from <path>     Settings file whose recorded segment ids are adopted (required)\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
-		"  --file <path>     Local forge_settings.json to update (default: the agent's)\n";
+		"  --file <path>     Local settings file to update instead of the preset's\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n";
 
 }
 
@@ -246,30 +290,38 @@ vector<CliCommand> RocketForge::Cli::PlumbingCommands()
 	modelsPath.options.valueOptions = { "--agent" };
 	modelsPath.run = RunModelsPathCommand;
 
+	CliCommand settingsPath;
+	settingsPath.name = "settings-path";
+	settingsPath.group = group;
+	settingsPath.summary = "Prints the preset's settings file relative to the repo root";
+	settingsPath.usage = SETTINGS_PATH_USAGE;
+	settingsPath.options.valueOptions = { "--agent", "--preset" };
+	settingsPath.run = RunSettingsPathCommand;
+
 	CliCommand buildInfo;
 	buildInfo.name = "build-info";
 	buildInfo.group = group;
 	buildInfo.summary = "Prints KEY=VALUE lines describing the build (folder, Models path, start segment, image tag)";
 	buildInfo.usage = BUILD_INFO_USAGE;
-	buildInfo.options.valueOptions = { "--agent", "--build", "--file" };
+	buildInfo.options.valueOptions = { "--agent", "--build", "--file", "--preset" };
 	buildInfo.run = RunBuildInfoCommand;
 
 	CliCommand syncManifest;
 	syncManifest.name = "sync-manifest";
 	syncManifest.group = group;
-	syncManifest.summary = "Prints an rclone filter list of the files the build's stage queue needs (for push/pull/seed)";
+	syncManifest.summary = "Prints an rclone filter list of the files a preset's run needs (for push/pull/seed)";
 	syncManifest.usage = SYNC_MANIFEST_USAGE;
-	syncManifest.options.valueOptions = { "--agent", "--build", "--file" };
+	syncManifest.options.valueOptions = { "--agent", "--build", "--file", "--preset" };
 	syncManifest.options.switches = { "--metadata-only", "--temp-checkpoints" };
 	syncManifest.run = RunSyncManifestCommand;
 
 	CliCommand mergeSegmentIds;
 	mergeSegmentIds.name = "merge-segment-ids";
 	mergeSegmentIds.group = group;
-	mergeSegmentIds.summary = "Copies the segment ids recorded in another settings file (--from) into the local forge_settings.json";
+	mergeSegmentIds.summary = "Copies the segment ids recorded in another settings file (--from) into the local preset's file";
 	mergeSegmentIds.usage = MERGE_SEGMENT_IDS_USAGE;
-	mergeSegmentIds.options.valueOptions = { "--agent", "--file", "--from" };
+	mergeSegmentIds.options.valueOptions = { "--agent", "--file", "--preset", "--from" };
 	mergeSegmentIds.run = RunMergeSegmentIdsCommand;
 
-	return { modelsPath, buildInfo, syncManifest, mergeSegmentIds };
+	return { modelsPath, settingsPath, buildInfo, syncManifest, mergeSegmentIds };
 }

@@ -17,7 +17,7 @@ namespace ForgeGUI
 		Q_OBJECT
 
 	public:
-		PushImageDialog(const QString& repoRoot, const QString& agent, const QString& build, QWidget* parent = nullptr);
+		PushImageDialog(const QString& repoRoot, const QString& agent, const QString& build, const QString& preset, QWidget* parent = nullptr);
 
 		PushImageOptions Options() const;
 
@@ -26,6 +26,7 @@ namespace ForgeGUI
 
 		QString m_agent;
 		QString m_build;
+		QString m_preset;
 		QString m_dockerUser;
 
 		QLineEdit* m_tagEdit = nullptr;

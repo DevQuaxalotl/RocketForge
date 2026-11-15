@@ -3,6 +3,7 @@
 #include "TestSupport.h"
 
 #include "ForgeTraining.h"
+#include "Settings/ForgeSettings.h"
 #include "StageQueue/StageQueueRunner.h"
 #include "StageRegistry.h"
 #include "StaticOpponents/StaticOpponentSelection.h"
@@ -1478,7 +1479,6 @@ TEST(StageQueueRunner, PersistedGlobalsKeepRunOverridesOutOfTheSettingsFile)
 
 	ForgeSettings saved = MakeEngineQueue({ MakeEngineQueueStage(ENGINE_QUEUE_ITERATION) });
 	saved.globals.persistSegmentSnapshotsDuringTraining = false;
-	saved.stages[0].bootstrap.selectedExistingVersionId = "v9.99";
 	ASSERT_TRUE(GGL::JsonSaveToFile(saved, settingsPath));
 
 	ForgeSettings run = saved;
@@ -1493,7 +1493,8 @@ TEST(StageQueueRunner, PersistedGlobalsKeepRunOverridesOutOfTheSettingsFile)
 	ASSERT_EQ(reloaded.stages.size(), 1u);
 
 	// The completion reset is runner bookkeeping and must still reach the file.
-	EXPECT_TRUE(reloaded.stages[0].bootstrap.selectedExistingVersionId.empty());
+	EXPECT_TRUE(reloaded.stages[0].createdSegmentId.empty());
+	EXPECT_FALSE(reloaded.stages[0].requestedSetup.has_value());
 }
 
 TEST(StageQueueRunner, EmptySettingsPathNeverWritesTheSettingsFile)
@@ -1521,4 +1522,174 @@ TEST(StageQueueRunner, EmptySettingsPathNeverWritesTheSettingsFile)
 
 	EXPECT_EQ(readBytes(), before);
 	EXPECT_EQ(SegmentIds(storage).size(), segmentsBefore + 1);
+}
+
+namespace {
+	/** A temp build of the EngineQueue fixture agent with its own settings file. */
+	struct EngineQueueBuild {
+		fs::path root = RocketForgeTests::TestTempDir();
+		fs::path settingsPath = root / "forge_settings.json";
+		BuildStorage storage{ root / "Models", ENGINE_QUEUE_BUILD };
+
+		EngineQueueBuild() { RegisterEngineQueueFixtures(root / "Models", 2); }
+
+		/** Saves settings as the build's settings file, then runs them with progress recorded into it. */
+		RunResult Run(ForgeSettings& settings, const StageEvents& events = {}) const
+		{
+			RunResult result;
+			std::string error;
+			if (!GGL::JsonSaveToFile(settings, settingsPath, &error)) {
+				result.status = RunStatus::Error;
+				result.errorMessage = error;
+				return result;
+			}
+
+			return RunTraining(settings, RunPersistence{ settingsPath }, events);
+		}
+
+		/** The settings file as the next run loads it; default settings when it fails to load. */
+		ForgeSettings Reload() const { return LoadForgeSettings(settingsPath).value; }
+
+		std::string ParentOf(const std::string& segmentId) const
+		{
+			const std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(segmentId);
+			return segment ? segment->parentSegmentId : "<missing " + segmentId + ">";
+		}
+	};
+
+	StageEvents OnStageStarted(size_t stageIndex, const std::function<void()>& action)
+	{
+		StageEvents events;
+		events.onStageStarted = [stageIndex, action](int index, const std::string&, const std::string&) {
+			if ((size_t)index == stageIndex)
+				action();
+		};
+		return events;
+	}
+}
+
+TEST(QueueReset, MatchesAQueueThatJustCompleted)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineQueueBuild build;
+	ForgeSettings queue = MakeEngineQueue({ MakeEngineQueueStage(ENGINE_QUEUE_ITERATION), MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 3) });
+	ASSERT_EQ(build.Run(queue, OnStageStarted(1, [] { RequestStop(); })).status, RunStatus::Stopped);
+
+	ForgeSettings halfRun = build.Reload();
+	ASSERT_EQ(halfRun.stages.size(), 2u);
+	ASSERT_FALSE(halfRun.stages[1].createdSegmentId.empty());
+
+	ForgeSettings reset = halfRun;
+	ResetQueueProgress(reset);
+
+	ASSERT_EQ(build.Run(halfRun).status, RunStatus::Completed);
+	const ForgeSettings completed = build.Reload();
+
+	nlohmann::json resetJson;
+	nlohmann::json completedJson;
+	GGL::JsonSave(reset, resetJson);
+	GGL::JsonSave(completed, completedJson);
+	EXPECT_EQ(resetJson, completedJson);
+}
+
+TEST(QueueReset, CompletedQueueKeepsTheBranchItWasGiven)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineQueueBuild build;
+	StageSettings first = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	first.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
+	first.branchName = "experiment";
+	ForgeSettings queue = MakeEngineQueue({ first, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2) });
+
+	ASSERT_EQ(build.Run(queue).status, RunStatus::Completed);
+	const ForgeSettings completed = build.Reload();
+
+	ASSERT_EQ(completed.stages.size(), 2u);
+	EXPECT_EQ(completed.stages[0].bootstrap.branchMode, BootstrapConfig::BranchMode::CreateNew);
+	EXPECT_EQ(completed.stages[0].branchName, "experiment");
+	for (const StageSettings& entry : completed.stages) {
+		EXPECT_TRUE(entry.createdSegmentId.empty());
+		EXPECT_FALSE(entry.requestedSetup.has_value());
+	}
+}
+
+TEST(QueueReset, PutsBackWhatTheRunRewrote)
+{
+	StageSettings first;
+	first.stageName = "stage-a";
+	first.targetTotalTimesteps = 1000;
+	first.branchName = "experiment";
+	first.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+	first.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
+	first.bootstrap.selectedExistingVersionId = "v1.00";
+	first.versionIncrement = VersionIncrement::Major;
+
+	StageSettings second;
+	second.stageName = "stage-b";
+	second.targetTotalTimesteps = 3000;
+	second.versionIncrement = VersionIncrement::Minor;
+
+	ForgeSettings settings;
+	settings.stages = { first, second };
+
+	for (StageSettings& entry : settings.stages)
+		SaveRequestedSetup(entry);
+
+	FlipBootstrapToContinueExisting(settings.stages[0], "v2.00");
+	FlipBootstrapToContinueExisting(settings.stages[1], "v2.01");
+	settings.stages[1].targetTotalTimesteps = 2500;
+	for (StageSettings& entry : settings.stages)
+		entry.branchName = "main";
+
+	ResetQueueProgress(settings);
+
+	const std::vector<StageSettings> requested = { first, second };
+	for (size_t i = 0; i < requested.size(); ++i) {
+		nlohmann::json resetJson;
+		nlohmann::json requestedJson;
+		GGL::JsonSave(settings.stages[i], resetJson);
+		GGL::JsonSave(requested[i], requestedJson);
+		EXPECT_EQ(resetJson, requestedJson) << i;
+	}
+}
+
+TEST(QueueReset, EntryRecordedWithoutARequestedSetupStartsFromScratch)
+{
+	StageSettings first;
+	first.stageName = "stage-a";
+	first.branchName = "experiment";
+	FlipBootstrapToContinueExisting(first, "v1.00");
+
+	ForgeSettings settings;
+	settings.stages = { first };
+
+	ResetQueueProgress(settings);
+
+	const StageSettings& entry = settings.stages[0];
+	EXPECT_TRUE(entry.createdSegmentId.empty());
+	EXPECT_EQ(entry.branchName, "main");
+	EXPECT_EQ(entry.bootstrap.mode, BootstrapConfig::Mode::New);
+	EXPECT_TRUE(entry.bootstrap.selectedExistingVersionId.empty());
+}
+
+TEST(QueueReset, SavedSetupSurvivesUntilTheEntryStartsOver)
+{
+	StageSettings entry;
+	entry.stageName = "stage-a";
+	entry.targetTotalTimesteps = 1000;
+	SaveRequestedSetup(entry);
+
+	entry.targetTotalTimesteps = 2000;
+	SaveRequestedSetup(entry);
+	ASSERT_TRUE(entry.requestedSetup.has_value());
+	EXPECT_EQ(entry.requestedSetup->targetTotalTimesteps, 2000u) << "an entry with no recorded segment saves its latest edits";
+
+	entry.createdSegmentId = "v1.00";
+	entry.targetTotalTimesteps = 1500;
+	SaveRequestedSetup(entry);
+	EXPECT_EQ(entry.requestedSetup->targetTotalTimesteps, 2000u) << "a recorded entry keeps the setup it ran with";
 }

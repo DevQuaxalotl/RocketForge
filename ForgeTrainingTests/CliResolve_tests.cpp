@@ -2,8 +2,12 @@
 
 #include "Cli/CliErrors.h"
 #include "Cli/CliResolve.h"
+#include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "TestSupport.h"
+
+#include <GigaLearnInfer/Agent.h>
+#include <GigaLearnInfer/AgentRegistry.h>
 
 #include <filesystem>
 #include <fstream>
@@ -12,6 +16,31 @@
 #include <vector>
 
 using namespace RocketForge::Cli;
+
+namespace {
+
+	const char* const PRESET_AGENT = "cli-resolve-preset-test-agent";
+
+	const CliOptionSpec PRESET_SPEC{ { "--file", "--preset" }, {}, 0 };
+
+	/** Registers the preset test agent over a fresh temp agent folder holding presets/fast.json. */
+	void RegisterPresetAgent(const std::string& label)
+	{
+		const std::filesystem::path modelsRoot = RocketForgeTests::TestTempDir(label) / "Agent" / "Models";
+		std::filesystem::create_directories(modelsRoot);
+
+		AgentRegistry::Register(PRESET_AGENT, [modelsRoot] {
+			auto agent = std::make_unique<Agent>();
+			agent->agentName = PRESET_AGENT;
+			agent->modelPath = modelsRoot;
+			return agent;
+		});
+
+		std::filesystem::create_directories(RocketForgeTraining::GetPresetsFolder(PRESET_AGENT));
+		std::ofstream(RocketForgeTraining::GetPresetSettingsPath(PRESET_AGENT, "fast")) << "{}";
+	}
+
+}
 
 TEST(CliResolve, UnknownNameNamesTheListCommand)
 {
@@ -156,4 +185,77 @@ TEST(CliResolve, CheckpointPicksRequestedOrNewest)
 	const fs::path emptySegment = RocketForgeTests::TestTempDir("CliResolveCheckpointEmpty") / "v2.0_stage";
 	fs::create_directories(emptySegment);
 	EXPECT_THROW(ResolveCheckpoint(CliArgs::Parse({}, spec), emptySegment), CliRuntimeError);
+}
+
+TEST(CliResolve, PresetOptionResolvesToThePresetsFolder)
+{
+	RegisterPresetAgent("CliResolvePresetOption");
+
+	const CliArgs args = CliArgs::Parse({ "--preset", "fast" }, PRESET_SPEC);
+
+	EXPECT_EQ(ResolvePresetName(args, PRESET_AGENT), "fast");
+	EXPECT_EQ(ResolveSettingsPath(args, PRESET_AGENT), RocketForgeTraining::GetPresetsFolder(PRESET_AGENT) / "fast.json");
+}
+
+TEST(CliResolve, PresetAndFileTogetherIsAUsageError)
+{
+	RegisterPresetAgent("CliResolvePresetAndFile");
+
+	const CliArgs args = CliArgs::Parse({ "--preset", "fast", "--file", "other.json" }, PRESET_SPEC);
+
+	EXPECT_THROW(ResolvePresetName(args, PRESET_AGENT), CliUsageError);
+	EXPECT_THROW(ResolveSettingsPath(args, PRESET_AGENT), CliUsageError);
+
+	const bool allowBoth = true;
+	EXPECT_EQ(ResolvePresetName(args, PRESET_AGENT, allowBoth), "fast");
+}
+
+TEST(CliResolve, UnknownPresetSuggestsListPresets)
+{
+	namespace fs = std::filesystem;
+
+	RegisterPresetAgent("CliResolveUnknownPreset");
+
+	const fs::path presetsFolder = RocketForgeTraining::GetPresetsFolder(PRESET_AGENT);
+	const fs::path agentRoot = presetsFolder.parent_path();
+
+	// A file outside presets/ that a path-like name would reach if it were joined unchecked.
+	std::ofstream(agentRoot / "x.json") << "{}";
+
+	for (const char* name : { "fats", "../x", "a/b", "main.json", "fast.json" }) {
+		SCOPED_TRACE(name);
+
+		const CliArgs args = CliArgs::Parse({ "--preset", name }, PRESET_SPEC);
+
+		try {
+			ResolveSettingsPath(args, PRESET_AGENT);
+			ADD_FAILURE() << "expected CliUsageError";
+		} catch (const CliUsageError& error) {
+			EXPECT_NE(std::string(error.what()).find("ForgeConsoleTrainer list presets"), std::string::npos) << error.what();
+		}
+	}
+
+	try {
+		ResolvePresetName(CliArgs::Parse({ "--preset", "fats" }, PRESET_SPEC), PRESET_AGENT);
+		ADD_FAILURE() << "expected CliUsageError";
+	} catch (const CliUsageError& error) {
+		EXPECT_NE(std::string(error.what()).find("fast"), std::string::npos) << error.what();
+	}
+
+	std::vector<std::string> presetFiles;
+	for (const fs::directory_entry& entry : fs::directory_iterator(presetsFolder))
+		presetFiles.push_back(entry.path().filename().string());
+
+	EXPECT_EQ(presetFiles, std::vector<std::string>{ "fast.json" });
+	EXPECT_FALSE(fs::exists(agentRoot / "forge_settings.json"));
+}
+
+TEST(CliResolve, DefaultPresetIsMain)
+{
+	RegisterPresetAgent("CliResolveDefaultPreset");
+
+	const CliArgs args = CliArgs::Parse({}, PRESET_SPEC);
+
+	EXPECT_EQ(ResolvePresetName(args, PRESET_AGENT), RocketForgeTraining::MAIN_PRESET_NAME);
+	EXPECT_EQ(ResolveSettingsPath(args, PRESET_AGENT), RocketForgeTraining::GetDefaultForgeSettingsPath(PRESET_AGENT));
 }

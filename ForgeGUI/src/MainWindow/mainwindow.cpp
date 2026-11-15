@@ -32,6 +32,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QList>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -46,6 +47,7 @@
 #include <QTextOption>
 #include <QThread>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -135,7 +137,7 @@ MainWindow::MainWindow(QWidget* parent, bool loadSettings)
 
     m_currentAgent = ui->agentCombo->CurrentAgentName();
     if (loadSettings)
-        LoadOrCreateForgeSettings();
+        LoadSelectedPresetForAgent();
     else
         m_autoSaveSuspended = true;
 
@@ -335,6 +337,13 @@ void MainWindow::ConnectTrainingControls()
 {
     connect(m_queueWidget, &TrainingQueueWidget::changed, this, &MainWindow::OnQueueChanged);
 
+    auto* presetMenu = new QMenu(ui->presetActionsBtn);
+    presetMenu->addAction("New...",       this, &MainWindow::OnNewPresetClicked);
+    presetMenu->addAction("Duplicate...", this, &MainWindow::OnDuplicatePresetClicked);
+    m_renamePresetAction = presetMenu->addAction("Rename...", this, &MainWindow::OnRenamePresetClicked);
+    m_deletePresetAction = presetMenu->addAction("Delete...", this, &MainWindow::OnDeletePresetClicked);
+    ui->presetActionsBtn->setMenu(presetMenu);
+
     connect(ui->continueTrainingBtn, &QPushButton::clicked, this, &MainWindow::OnStartTrainingClicked);
     connect(ui->saveAndSkipButton,   &QPushButton::clicked, this, &MainWindow::OnSaveAndSkipClicked);
     connect(ui->saveAndStopBtn,      &QPushButton::clicked, this, &MainWindow::OnSaveAndStopClicked);
@@ -344,6 +353,7 @@ void MainWindow::ConnectTrainingControls()
     connect(ui->newBuildBtn,         &QPushButton::clicked, this, &MainWindow::OnNewBuildClicked);
     connect(ui->newBotBtn,           &QPushButton::clicked, this, &MainWindow::OnNewBotClicked);
     connect(ui->renameBuildBtn,      &QPushButton::clicked, this, &MainWindow::OnRenameBuildClicked);
+    connect(ui->presetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { OnPresetChanged(); });
     connect(ui->pruneSourceCheck,    &QCheckBox::clicked,   this, &MainWindow::OnPruneToggleClicked);
 
     connect(ui->agentCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { OnAgentChanged(); });

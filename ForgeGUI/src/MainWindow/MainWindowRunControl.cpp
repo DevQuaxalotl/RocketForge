@@ -122,7 +122,7 @@ void MainWindow::OnStartTrainingClicked()
     if (!ConfirmContinueSegmentMetadataOverwrite(this, settings))
         return;
 
-    const QString settingsPath = QString::fromStdString(GetDefaultForgeSettingsPath(settings.agentName).string());
+    const QString settingsPath = QString::fromStdString(CurrentSettingsPath().string());
     std::string saveError;
 
     if (!GGL::JsonSaveToFile(settings, settingsPath.toStdString(), &saveError)) {
@@ -148,7 +148,6 @@ void MainWindow::OnStartTrainingClicked()
 
     m_activeRunMode = ActiveRunMode::Queue;
     SetTrainingActive(true);
-    m_queueWidget->SetReadOnly(true);
 
     m_closeAfterTraining = false;
     m_worker->PrepareRun();
@@ -160,7 +159,6 @@ void MainWindow::OnStartTrainingClicked()
     if (!dispatched) {
         m_activeRunMode = ActiveRunMode::None;
         SetTrainingActive(false);
-        m_queueWidget->SetReadOnly(false);
         AppendLog("Error: Failed to dispatch training task — worker thread not running.", "#ff4444");
     }
 }
@@ -202,7 +200,6 @@ void MainWindow::OnTrainingFinished()
     m_runOutcome = m_stopRequested ? "Stopped" : "Finished";
     m_activeRunMode = ActiveRunMode::None;
     SetTrainingActive(false);
-    m_queueWidget->SetReadOnly(false);
     if (m_closeAfterTraining) QTimer::singleShot(0, this, &QWidget::close);
 }
 
@@ -218,7 +215,6 @@ void MainWindow::OnTrainingError(const QString& message, bool simulatorUnavailab
     m_lastTrainingError = message;
     m_activeRunMode = ActiveRunMode::None;
     SetTrainingActive(false);
-    m_queueWidget->SetReadOnly(false);
     AppendLog("Error: " + message, "#ff4444");
     if (simulatorUnavailable)
         ShowSimulatorUnavailable(this, message);
@@ -452,7 +448,6 @@ void MainWindow::OnRemoteSyncRunningChanged(bool running, RemoteSyncKind kind)
 
     // The agent, build and queue name what the sync transfers, and a pull reloads them afterwards.
     m_autoSaveSuspended = running;
-    m_queueWidget->SetReadOnly(running);
     ui->agentCombo->setEnabled(!running);
     ui->buildCombo->setEnabled(!running);
     ui->newBuildBtn->setEnabled(!running);
@@ -490,7 +485,7 @@ void MainWindow::OnRemoteSyncFinished(RemoteSyncKind kind, RemoteSyncOutcome out
         break;
     }
 
-    // A pull's first pass rewrites forge_settings.json, so even one that stopped partway may have changed it;
+    // A pull's first pass rewrites the preset's settings file, so even one that stopped partway may have changed it;
     // without a reload, the next auto-save would write the stale in-memory queue back over the pulled segment ids.
     if (kind == RemoteSyncKind::Pull) {
         LoadOrCreateForgeSettings();
@@ -516,6 +511,7 @@ void MainWindow::UpdateBuildPromptState()
         ui->renameBuildBtn->setEnabled(!needsBuild && !anyRunActive);
     ui->continueTrainingBtn->setEnabled(!needsBuild && !anyRunActive);
 
+    UpdatePresetControls();
     UpdateRemoteSyncPanelState();
     UpdateStatusBarState();
 }
@@ -530,7 +526,7 @@ void MainWindow::UpdateRemoteSyncPanelState()
     // A pull may overwrite checkpoints a debug render or benchmark has loaded.
     const bool canPull = canPush && !m_debugRenderActive && !m_modelBenchmarkActive;
 
-    m_remoteSyncPanel->SetTarget(m_currentAgent, CurrentBuildName());
+    m_remoteSyncPanel->SetTarget(m_currentAgent, CurrentBuildName(), CurrentPresetName());
     m_remoteSyncPanel->SetAvailability(canPush, canPull);
 }
 

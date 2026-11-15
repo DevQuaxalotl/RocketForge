@@ -129,8 +129,6 @@ void MainWindow::SetTrainingTabLockedForParamTesting(bool locked)
         return;
 
     m_autoSaveSuspended = locked;
-    if (m_queueWidget)
-        m_queueWidget->SetReadOnly(locked);
 
     ui->agentCombo->setEnabled(!locked);
     ui->buildCombo->setEnabled(!locked);
@@ -148,6 +146,7 @@ void MainWindow::SetTrainingTabLockedForParamTesting(bool locked)
     ui->performanceCoresCheck->setEnabled(!locked);
     ui->saveAndStopBtn->setEnabled(false);
     ui->saveAndSkipButton->setEnabled(false);
+    UpdatePresetControls();
 
     if (m_debugTab)
         m_debugTab->SetExternalRunActive(locked || m_trainingActive || m_modelBenchmarkActive);

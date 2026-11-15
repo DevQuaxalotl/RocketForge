@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -29,11 +30,6 @@ namespace fs = std::filesystem;
 namespace RocketForgeTraining {
 
 	namespace {
-		std::string BuildNameOrDefault(const ForgeSettings& settings)
-		{
-			return settings.buildName.empty() ? GGL::DEFAULT_BUILD_NAME : settings.buildName;
-		}
-
 		std::string NormalizeBranchName(const std::string& branchName)
 		{
 			const size_t first = branchName.find_first_not_of(" \t\r\n");
@@ -907,6 +903,80 @@ namespace RocketForgeTraining {
 		}
 	}
 
+	void SaveRequestedSetup(StageSettings& entry)
+	{
+		if (!entry.createdSegmentId.empty() && entry.requestedSetup.has_value())
+			return;
+
+		RequestedStageSetup& setup = entry.requestedSetup.emplace();
+		setup.targetTotalTimesteps = entry.targetTotalTimesteps;
+		setup.branchName = entry.branchName;
+		setup.versionIncrement = entry.versionIncrement;
+		setup.versionOverride = entry.versionOverride;
+		setup.bootstrap = entry.bootstrap;
+	}
+
+	bool RestoreRequestedSetup(StageSettings& entry)
+	{
+		if (!entry.requestedSetup.has_value())
+			return false;
+
+		const RequestedStageSetup& setup = *entry.requestedSetup;
+		entry.targetTotalTimesteps = setup.targetTotalTimesteps;
+		entry.branchName = setup.branchName;
+		entry.versionIncrement = setup.versionIncrement;
+		entry.versionOverride = setup.versionOverride;
+		entry.bootstrap = setup.bootstrap;
+		entry.requestedSetup.reset();
+		return true;
+	}
+
+	void ResetQueueProgress(ForgeSettings& settings)
+	{
+		for (size_t i = 0; i < settings.stages.size(); ++i) {
+			StageSettings& entry = settings.stages[i];
+
+			// A file recorded before entries saved their requestedSetup can only start over from scratch.
+			if (!RestoreRequestedSetup(entry) && !entry.createdSegmentId.empty()) {
+				if (i == 0) {
+					entry.bootstrap.mode = BootstrapConfig::Mode::New;
+					entry.bootstrap.branchMode = BootstrapConfig::BranchMode::ContinueExisting;
+					entry.bootstrap.selectedExistingVersionId.clear();
+				}
+
+				entry.branchName = "main";
+			}
+
+			entry.createdSegmentId.clear();
+		}
+	}
+
+	QueueProgressDescription DescribeQueueProgress(const ForgeSettings& settings)
+	{
+		QueueProgressDescription description;
+		std::ostringstream text;
+		bool anyWithoutRequestedSetup = false;
+
+		for (size_t i = 0; i < settings.stages.size(); ++i) {
+			const StageSettings& entry = settings.stages[i];
+			if (entry.createdSegmentId.empty())
+				continue;
+
+			++description.recordedCount;
+			anyWithoutRequestedSetup |= !entry.requestedSetup.has_value();
+			text << (i + 1) << ". " << entry.stageName << "  " << entry.createdSegmentId << "\n";
+		}
+
+		if (description.recordedCount > 0)
+			text << "Every entry goes back to the start, branch and target it had before the queue ran.\n";
+
+		if (anyWithoutRequestedSetup)
+			text << "Entries recorded by an older version go back to branch main instead, and the first entry to starting from scratch.\n";
+
+		description.text = text.str();
+		return description;
+	}
+
 	RunResult RunStageQueue(ForgeSettings& settings, const RunPersistence& persistence, const StageEvents& events)
 	{
 		// Cleared before the slow preparation below, so a stop requested during it ends the run before the first stage.
@@ -931,6 +1001,9 @@ namespace RocketForgeTraining {
 		BuildStorage buildStorage(ResolveAgentModelsFolder(settings.agentName), buildName);
 		TrainingBuildLock writerLock(buildStorage.BuildRoot());
 		buildStorage.EnsureBuildExists();
+
+		for (StageSettings& entry : settings.stages)
+			SaveRequestedSetup(entry);
 
 		PrepareFirstStageContinueLatest(settings, buildStorage);
 
@@ -1222,20 +1295,9 @@ namespace RocketForgeTraining {
 				events.onStageCompleted((int)i);
 		}
 
-		// All stages finished. Reset state so the next launch starts completely fresh:
-		//   - Stage 0 bootstrap → New (so the GUI shows "start from scratch" by default).
-		//   - createdSegmentId cleared on all stages so the GUI shows accurate "Will create"
-		//     labels after reloading from disk, and DecideAction has no stale IDs to resume.
+		// A finished queue starts over on its next launch.
 		if (!settings.stages.empty()) {
-			auto& stage0 = settings.stages[0];
-			stage0.bootstrap.mode = BootstrapConfig::Mode::New;
-			stage0.bootstrap.branchMode = BootstrapConfig::BranchMode::ContinueExisting;
-			stage0.bootstrap.selectedExistingVersionId.clear();
-
-			for (auto& stage : settings.stages) {
-				stage.branchName = "main";
-				stage.createdSegmentId.clear();
-			}
+			ResetQueueProgress(settings);
 
 			std::string saveErr;
 			if (!PersistQueueSettings(settings, persistence, &saveErr))

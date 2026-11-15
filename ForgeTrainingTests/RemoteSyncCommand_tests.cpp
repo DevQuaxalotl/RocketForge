@@ -95,6 +95,61 @@ TEST(RemoteSyncCommand, PushImageArgumentsMapEachOption)
 	}
 }
 
+TEST(RemoteSyncCommand, PresetIsPassedToEveryScript)
+{
+	PullOptions pull;
+	pull.agent = "example-agent";
+	pull.preset = "fast-test";
+
+	PushOptions push;
+	push.agent = "example-agent";
+	push.preset = "fast-test";
+
+	PushImageOptions pushImage;
+	pushImage.agent = "example-agent";
+	pushImage.preset = "fast-test";
+
+	for (const QStringList& arguments : { BuildPowerShellArguments(SCRIPT, pull), BuildPowerShellArguments(SCRIPT, push), BuildPowerShellArguments(SCRIPT, pushImage) }) {
+		ASSERT_GE(arguments.indexOf("-Preset"), 0);
+		EXPECT_EQ(arguments.at(arguments.indexOf("-Preset") + 1), "fast-test");
+	}
+}
+
+TEST(RemoteSyncCommand, PresetNameWithSpaceStaysOneArgument)
+{
+	PushOptions push;
+	push.agent = "example-agent";
+	push.preset = "my preset";
+
+	const QStringList arguments = BuildPowerShellArguments(SCRIPT, push);
+
+	ASSERT_GE(arguments.indexOf("-Preset"), 0);
+	EXPECT_EQ(arguments.at(arguments.indexOf("-Preset") + 1), "my preset");
+}
+
+TEST(RemoteSyncCommand, MainPresetAddsNoArgument)
+{
+	for (const QString& preset : { QString(), QString("main") }) {
+		SCOPED_TRACE(preset.toStdString());
+
+		PullOptions pull;
+		pull.agent = "example-agent";
+		pull.preset = preset;
+
+		PushOptions push;
+		push.agent = "example-agent";
+		push.preset = preset;
+
+		PushImageOptions pushImage;
+		pushImage.agent = "example-agent";
+		pushImage.preset = preset;
+
+		EXPECT_FALSE(BuildPowerShellArguments(SCRIPT, pull).contains("-Preset"));
+		EXPECT_FALSE(BuildPowerShellArguments(SCRIPT, push).contains("-Preset"));
+		EXPECT_FALSE(BuildPowerShellArguments(SCRIPT, pushImage).contains("-Preset"));
+	}
+}
+
 TEST(RemoteSyncCommand, EmptyAgentProducesNoCommand)
 {
 	const QStringList pullArguments = BuildPowerShellArguments(SCRIPT, PullOptions{ "", "B1", true, true });

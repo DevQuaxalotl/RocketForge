@@ -71,6 +71,18 @@ namespace RocketForgeTraining {
 	/** The schema version this binary writes/expects. */
 	constexpr int kForgeSettingsSchemaVersion = 1;
 
+	/** The fields of a queue entry that the runner rewrites while it records progress, as the user set them. */
+	struct RequestedStageSetup {
+		uint64_t targetTotalTimesteps = 0;
+		std::string branchName = "main";
+		VersionIncrement versionIncrement = VersionIncrement::None;
+		std::optional<GGL::SegmentVersionNumber> versionOverride;
+		BootstrapConfig bootstrap;
+
+		/** Serializes all fields to/from JSON via the shared JsonArchive. */
+		void Serialize(GGL::JsonArchive& ar);
+	};
+
 	/** All settings for a single stage in the queue. */
 	struct StageSettings {
 		std::string stageName;
@@ -95,6 +107,9 @@ namespace RocketForgeTraining {
 
 		/** Empty until the runner first creates a Training Segment for this queue entry. */
 		std::string     createdSegmentId;
+
+		/** Runner bookkeeping: the entry's own setup, saved before a run first rewrote it, so a progress reset can put it back. */
+		std::optional<RequestedStageSetup> requestedSetup;
 
 		/** Transient only: restored per-segment Agent setup selected by the GUI preflight. **/
 		std::optional<RocketForge::AgentSetupSnapshot> agentSetupOverride;
@@ -199,6 +214,12 @@ namespace RocketForgeTraining {
 	/** Result of loading the shared Model Benchmarking setup file: ok with 'value' populated, or 'errors'. */
 	using ModelBenchmarkSettingsLoadResult = GGL::JsonFileLoadResult<ModelBenchmarkSettings>;
 
+	/** The build a run uses: the settings' buildName, or the default build when it is empty. */
+	inline std::string BuildNameOrDefault(const ForgeSettings& settings)
+	{
+		return settings.buildName.empty() ? std::string(GGL::DEFAULT_BUILD_NAME) : settings.buildName;
+	}
+
 	/** Loads ForgeSettings from a JSON file. Missing file returns ok=false with a single descriptive error. */
 	ForgeSettingsLoadResult LoadForgeSettings(const std::filesystem::path& path);
 
@@ -223,9 +244,14 @@ namespace RocketForgeTraining {
 	    Returns an empty vector when valid; otherwise a list of human-readable error strings. */
 	std::vector<std::string> ValidateForgeSettings(const ForgeSettings& settings);
 
+	/** The repo's forge_app_state.json, shared by the GUI and the console. */
+	std::filesystem::path GetAppStatePath();
+
 	/** Returns the last selected agent name persisted in the app state file, or empty if none. */
+	std::string LoadLastSelectedAgent(const std::filesystem::path& appStatePath);
 	std::string LoadLastSelectedAgent();
 
-	/** Persists the selected agent name to the app state file. */
+	/** Persists the selected agent name to the app state file, keeping every other key in it. */
+	void SaveLastSelectedAgent(const std::string& agentName, const std::filesystem::path& appStatePath);
 	void SaveLastSelectedAgent(const std::string& agentName);
 }

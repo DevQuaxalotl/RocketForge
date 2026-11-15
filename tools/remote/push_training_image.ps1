@@ -21,10 +21,15 @@
   Falls back to the timestamp yyyyMMdd-HHmm when the console isn't built or
   resolution fails. An explicit -Tag always wins.
 
+.PARAMETER Preset
+  Training preset the auto tag is resolved for and whose files are pushed to R2 after the image.
+  Default: main. Forwarded to push_models.ps1. A pod trains the preset named on its start command
+  (`--preset <name>`), so pass the same name there.
+
 .PARAMETER Build
   Optional build name or Models folder name to pass to push_models.ps1 when
   seeding R2 after the image push. This only changes the R2 upload; the image
-  still trains the build from its baked forge_settings.json.
+  still trains the build from its baked settings file.
 
 .PARAMETER Agent
   Agent whose build supplies the auto tag and whose models are pushed after the image.
@@ -39,12 +44,14 @@
 
 .EXAMPLE
   ./tools/remote/push_training_image.ps1 -User myname -Tag example-reward-v2
+  ./tools/remote/push_training_image.ps1 -User myname -Agent example-agent -Preset sweep
 #>
 param(
     [string]$User = $env:DOCKERHUB_USER,
     [string]$Repo = "rocketforge",
     [string]$Tag  = (Get-Date -Format "yyyyMMdd-HHmm"),
     [string]$Agent = "",
+    [string]$Preset = "",
     [string]$Build = "",
     [switch]$SkipLatest,
     [switch]$SkipModels,
@@ -72,7 +79,8 @@ try {
         $exe = Get-ChildItem -Path (Join-Path $RepoRoot "out\build") -Recurse -Filter "ForgeConsoleTrainer.exe" -ErrorAction SilentlyContinue |
                Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($exe) {
-            $buildInfoArgs = @()
+            # Always explicit: without --preset the trainer follows the GUI's selected preset, not main.
+            $buildInfoArgs = @("--preset", $(if ([string]::IsNullOrWhiteSpace($Preset)) { "main" } else { $Preset }))
             if (-not [string]::IsNullOrWhiteSpace($Agent)) { $buildInfoArgs += @("--agent", $Agent) }
 
             $info = @{}
@@ -120,6 +128,9 @@ try {
             $pushModelsArgs = @{}
             if (-not [string]::IsNullOrWhiteSpace($Agent)) {
                 $pushModelsArgs.Agent = $Agent
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Preset)) {
+                $pushModelsArgs.Preset = $Preset
             }
             if (-not [string]::IsNullOrWhiteSpace($Build)) {
                 $pushModelsArgs.Build = $Build

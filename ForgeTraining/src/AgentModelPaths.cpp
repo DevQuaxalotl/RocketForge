@@ -117,10 +117,13 @@ std::string RocketForgeTraining::ResolveAgentModelsRelativePath(const std::strin
 	// matching alone. An agent can live in a folder whose name matches neither the
 	// agent nor a sibling agent that shares the folder, so only the agent's
 	// own modelPath maps it to the correct on-disk Models folder.
-	const fs::path absolutePath = ResolveAgentModelsFolder(agentName);
-	const fs::path projectRoot = fs::path(PROJECT_ROOT);
-	fs::path relativePath = absolutePath.lexically_relative(projectRoot);
+	return MakeRepoRelativePath(ResolveAgentModelsFolder(agentName));
+}
+
+std::string RocketForgeTraining::MakeRepoRelativePath(const fs::path& path)
+{
+	fs::path relativePath = path.lexically_relative(fs::path(PROJECT_ROOT));
 	if (relativePath.empty())
-		relativePath = absolutePath;
+		relativePath = path;
 	return relativePath.generic_string();   // forward slashes, for rclone
 }

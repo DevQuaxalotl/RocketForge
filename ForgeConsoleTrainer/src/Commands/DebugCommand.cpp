@@ -62,6 +62,7 @@ namespace {
 		"  --episode-seconds <f>    End each episode after this much game time\n"
 		"  --speed <f>              Game speed, e.g. 2 for double speed\n"
 		"  --file <path>            forge_settings.json that names the default build\n"
+		"  --preset <name>          Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
 		"\n"
 #ifdef _MSC_VER
 		"Press 'q' to quit (it works while the viewer has focus).\n";
@@ -358,7 +359,7 @@ vector<CliCommand> RocketForge::Cli::DebugCommands()
 	debug.usage = DEBUG_USAGE;
 	debug.options.valueOptions = {
 		"--agent", "--build", "--segment", "--imported", "--checkpoint", "--stage", "--state-setter", "--team-size",
-		"--player", "--opponent", "--episode-seconds", "--speed", "--file",
+		"--player", "--opponent", "--episode-seconds", "--speed", "--file", "--preset",
 	};
 	debug.run = RunDebugCommand;
 

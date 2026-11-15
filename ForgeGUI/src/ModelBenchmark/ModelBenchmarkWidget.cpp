@@ -1401,7 +1401,7 @@ void ModelBenchmarkWidget::OnContextChanged()
     if (CurrentAgentName() != m_loadedAgentName) {
         m_loadedAgentName = CurrentAgentName();
         if (m_persistSetup)
-            RocketForgeTraining::SaveLastSelectedAgent(m_loadedAgentName.toStdString());
+            RocketForgeTraining::SaveLastSelectedAgent(m_loadedAgentName.toStdString(), m_appStatePath);
         RefreshBuildSelector();
     }
     if (sender() == m_agentCombo || sender() == m_buildCombo)
@@ -1573,7 +1573,7 @@ void ModelBenchmarkWidget::LoadPersistedSetup()
     RocketForgeTraining::ModelBenchmarkSettings setup;
     const std::string agentName = m_loadedAgentName.toStdString();
     if (!agentName.empty())
-        RocketForgeTraining::SaveLastSelectedAgent(agentName);
+        RocketForgeTraining::SaveLastSelectedAgent(agentName, m_appStatePath);
 
     RocketForgeTraining::ModelBenchmarkSettingsLoadResult result = RocketForgeTraining::LoadModelBenchmarkSettings(m_settingsPath);
     if (result.ok)

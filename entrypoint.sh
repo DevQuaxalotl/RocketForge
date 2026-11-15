@@ -36,12 +36,19 @@ RCLONE_SYNC_FLAGS=(--update --transfers 8 --checkers 16 -P)
 # skipping anything this fresh keeps a half-written checkpoint off R2 (it goes up next cycle).
 TEMP_CHECKPOINT_MIN_AGE=2m
 
-# Prints the value of the start command's `--agent X`, or nothing when it names no agent
-# (the trainer then uses the GUI-selected agent), with or without a leading `train` command word.
+# Any forge_app_state.json in the image is a build-time snapshot, not a live selection,
+# so a run that names no preset trains this one.
+DEFAULT_PRESET=main
+
+# Prints the value of the start command's `--<name> X` (name given without dashes, e.g. agent or preset),
+# or nothing when the command does not name it, with or without a leading `train` command word.
 # The CLI has no --opt=value form, so only the separate-word form is recognised.
-resolve_agent_arg() {
+# $1 = option name, the rest = the start command's arguments.
+resolve_option_arg() {
+    local option="--$1"
+    shift
     while [[ $# -gt 0 ]]; do
-        if [[ "$1" == "--agent" && $# -ge 2 ]]; then
+        if [[ "$1" == "$option" && $# -ge 2 ]]; then
             echo "$2"
             return 0
         fi
@@ -49,13 +56,38 @@ resolve_agent_arg() {
     done
 }
 
+# Prints the start command's --preset, or DEFAULT_PRESET when it names none.
+# $@ = the start command's arguments.
+resolve_preset() {
+    local preset
+    preset="$(resolve_option_arg preset "$@")"
+    echo "${preset:-$DEFAULT_PRESET}"
+}
+
+# Sets TRAINER_ARGS to the start command's arguments,
+# plus `--preset DEFAULT_PRESET` for a train run that names neither --preset nor --file.
+# Other commands are passed through unchanged, since not every command takes --preset.
+# $@ = the start command's arguments.
+build_trainer_args() {
+    TRAINER_ARGS=("$@")
+    local command="${1:-}"
+    if [[ -n "$command" && "$command" != train && "$command" != -* ]]; then
+        return 0
+    fi
+    if [[ -n "$(resolve_option_arg preset "$@")" || -n "$(resolve_option_arg file "$@")" ]]; then
+        return 0
+    fi
+    TRAINER_ARGS+=(--preset "$DEFAULT_PRESET")
+}
+
 # Writes the trainer's rclone filter list for the selected build to a temp file and prints its path.
-# $1 = optional agent (empty = GUI-selected), $2 = optional extra sync-manifest flag (e.g. --metadata-only).
+# $1 = optional agent (empty = the trainer's default), $2 = optional preset (empty = DEFAULT_PRESET),
+# $3 = optional extra sync-manifest flag (e.g. --metadata-only).
 # Returns non-zero (and prints nothing) if the manifest could not be computed.
 write_manifest() {
-    local agent="${1:-}" mode="${2:-}" file
+    local agent="${1:-}" preset="${2:-$DEFAULT_PRESET}" mode="${3:-}" file
     file="$(mktemp)" || return 1
-    if ! ForgeConsoleTrainer sync-manifest ${agent:+--agent "$agent"} ${mode} > "$file"; then
+    if ! ForgeConsoleTrainer sync-manifest ${agent:+--agent "$agent"} --preset "$preset" ${mode} > "$file"; then
         rm -f "$file"
         return 1
     fi
@@ -68,14 +100,14 @@ write_manifest() {
 # Uses `copy` (never deletes) + `--update` (never clobbers a newer remote file).
 # Returns non-zero if the copy failed, so the caller can gate pod self-termination on a successful export.
 # Recomputed on every call, so a queue that advanced to its next stage is picked up.
-# $1 = optional agent.
+# $1 = optional agent, $2 = optional preset.
 run_export() {
     if [[ -z "${R2_BUCKET:-}" ]]; then
         echo "[entrypoint] R2_BUCKET not set — skipping checkpoint export."
         return 0
     fi
     local filter
-    if ! filter="$(write_manifest "${1:-}")"; then
+    if ! filter="$(write_manifest "${1:-}" "${2:-}")"; then
         echo "[entrypoint] WARNING: could not compute the sync manifest — skipping export."
         return 1
     fi
@@ -86,7 +118,7 @@ run_export() {
         rc=1
     fi
     rm -f "$filter"
-    run_export_temp_checkpoints "${1:-}"
+    run_export_temp_checkpoints "${1:-}" "${2:-}"
     echo "[entrypoint] Export complete."
     return $rc
 }
@@ -94,10 +126,10 @@ run_export() {
 # Push the queue segments' temp checkpoints (the tsPerSave autosaves) to R2 so a lost
 # instance leaves its latest autosave recoverable by hand. Non-critical: a failure warns
 # and is ignored — it never affects export_ok or the self-terminate gate.
-# $1 = optional agent.
+# $1 = optional agent, $2 = optional preset.
 run_export_temp_checkpoints() {
     local filter
-    if ! filter="$(write_manifest "${1:-}" --temp-checkpoints)"; then
+    if ! filter="$(write_manifest "${1:-}" "${2:-}" --temp-checkpoints)"; then
         echo "[entrypoint] WARNING: could not compute the temp-checkpoint manifest — skipping."
         return 0
     fi
@@ -112,13 +144,13 @@ run_export_temp_checkpoints() {
 # so a run that ended without a durable save (a crash, preemption, or SIGKILL) resumes from it.
 # The trainer promotes a resumed autosave to a durable checkpoint, which the regular export then carries.
 # Non-fatal: on failure the run resumes from the newest durable checkpoint.
-# $1 = optional agent.
+# $1 = optional agent, $2 = optional preset.
 run_seed_newest_temp_checkpoints() {
     if [[ -z "${R2_BUCKET:-}" ]]; then
         return 0
     fi
     local filter listing
-    if ! filter="$(write_manifest "${1:-}" --temp-checkpoints)"; then
+    if ! filter="$(write_manifest "${1:-}" "${2:-}" --temp-checkpoints)"; then
         echo "[entrypoint] WARNING: could not compute the temp-checkpoint manifest — skipping autosave seed."
         return 0
     fi
@@ -147,13 +179,13 @@ run_seed_newest_temp_checkpoints() {
 # autosaves from accumulating one checkpoint per tsPerSave forever.
 # Runs after run_seed_newest_temp_checkpoints, so the newest autosave survives locally and is promoted on resume.
 # Non-fatal: a failure only means stale autosaves linger until the next launch.
-# $1 = optional agent.
+# $1 = optional agent, $2 = optional preset.
 run_prune_temp_checkpoints() {
     if [[ -z "${R2_BUCKET:-}" ]]; then
         return 0
     fi
     local filter
-    if ! filter="$(write_manifest "${1:-}" --temp-checkpoints)"; then
+    if ! filter="$(write_manifest "${1:-}" "${2:-}" --temp-checkpoints)"; then
         echo "[entrypoint] WARNING: could not compute the temp-checkpoint manifest — skipping prune."
         return 0
     fi
@@ -182,33 +214,34 @@ run_export_log() {
 
 # Pull what the selected agent's stage queue needs from R2 before training
 # so a cloud run CONTINUES an in-progress stage instead of starting fresh.
-# Three passes: forge_settings.json (it names the segment a previous run created, so a duplicate is never created),
+# Three passes: the preset's settings file (it names the segment a previous run created, so a duplicate is never created),
 # the build's metadata (segment.json files the lineage walk reads), then the full manifest.
 # The pod disk starts empty (Models excluded from the image), so a plain `copy` is correct and non-destructive.
 # Non-fatal: on any failure we simply start from scratch.
-# Args: the same argv passed to the trainer, so `--agent <agent>` seeds <agent>,
-# while a run that names no agent seeds the GUI-selected agent.
+# Args: the start command's arguments, so `--agent <agent>` seeds <agent> and `--preset <preset>` its preset;
+# a run that names no preset seeds DEFAULT_PRESET.
 run_seed() {
     if [[ -z "${R2_BUCKET:-}" ]]; then
         echo "[entrypoint] R2_BUCKET not set — skipping checkpoint seed."
         return 0
     fi
-    local seed_agent
-    seed_agent="$(resolve_agent_arg "$@")"
+    local seed_agent seed_preset
+    seed_agent="$(resolve_option_arg agent "$@")"
+    seed_preset="$(resolve_preset "$@")"
 
-    # `models-path` only needs the agent name, not settings content, so it is safe to call
-    # before the remote forge_settings.json has landed.
-    local models_rel settings_rel
-    models_rel="$(ForgeConsoleTrainer models-path ${seed_agent:+--agent "$seed_agent"})" || models_rel=""
-    if [[ -n "$models_rel" ]]; then
-        settings_rel="${models_rel%/Models}/forge_settings.json"
+    # `settings-path` only checks the agent and preset names, not settings content, so it is safe to call
+    # before the remote settings file has landed.
+    local settings_rel
+    settings_rel="$(ForgeConsoleTrainer settings-path ${seed_agent:+--agent "$seed_agent"} --preset "$seed_preset")" || settings_rel=""
+    if [[ -n "$settings_rel" ]]; then
+        echo "[entrypoint] Seeding settings ${settings_rel} from r2:${R2_BUCKET} ..."
         rclone copyto "r2:${R2_BUCKET}/${settings_rel}" "${SRC_ROOT}/${settings_rel}" --update \
-            || echo "[entrypoint] (no remote forge_settings.json yet — using baked-in defaults)"
+            || echo "[entrypoint] (no remote ${settings_rel} yet — using baked-in defaults)"
     fi
 
     local mode label filter
     for mode in --metadata-only ""; do
-        if ! filter="$(write_manifest "$seed_agent" "$mode")"; then
+        if ! filter="$(write_manifest "$seed_agent" "$seed_preset" "$mode")"; then
             echo "[entrypoint] WARNING: could not compute the sync manifest — skipping seed."
             return 0
         fi
@@ -280,7 +313,7 @@ self_terminate() {
 # unconfigured or BACKUP_INTERVAL_SECONDS<=0. A failed cycle warns and retries;
 # it never idles or self-terminates (only the FINAL export gates lifecycle).
 backup_loop() {
-    local agent="${1:-}"
+    local agent="${1:-}" preset="${2:-}"
     local interval="${BACKUP_INTERVAL_SECONDS:-600}"
     # Disabled when R2 is unconfigured, or when the interval is not a positive
     # integer (treats a typo like "10m" as "off" instead of erroring on the
@@ -291,7 +324,7 @@ backup_loop() {
     while true; do
         sleep "$interval"
         echo "[entrypoint] Periodic backup to R2 ..."
-        run_export "$agent" || echo "[entrypoint] WARNING: periodic backup had failures — retrying next interval."
+        run_export "$agent" "$preset" || echo "[entrypoint] WARNING: periodic backup had failures — retrying next interval."
         run_export_log   # mirror the final path: also push the latest log snapshot
     done
 }
@@ -304,16 +337,16 @@ main() {
     # backgrounded trainer does): the trainer is still a normal background job.
     exec > >(tee "$LOG_FILE") 2>&1
 
-    # The seed/export agent, derived the same way run_seed does.
-    seed_agent="$(resolve_agent_arg "$@")"
+    # The seed/export agent and preset, derived the same way run_seed does.
+    seed_agent="$(resolve_option_arg agent "$@")"
+    seed_preset="$(resolve_preset "$@")"
+    build_trainer_args "$@"
 
     start_sshd
 
-    # With no start command the trainer itself defaults to the saved queue for the
-    # GUI-selected agent, so no command injection is needed here.
     run_seed "$@"
-    run_seed_newest_temp_checkpoints "$seed_agent"
-    run_prune_temp_checkpoints "$seed_agent"
+    run_seed_newest_temp_checkpoints "$seed_agent" "$seed_preset"
+    run_prune_temp_checkpoints "$seed_agent" "$seed_preset"
 
     # Forward graceful-stop signals so the trainer saves a checkpoint before exiting,
     # and USR1 (`docker kill -s USR1`) so the trainer skips to its next queued stage.
@@ -335,14 +368,14 @@ main() {
     trap forward_usr1 USR1
 
     # Launch the trainer in the background so we can trap signals and export after it exits.
-    ForgeConsoleTrainer "$@" &
+    ForgeConsoleTrainer "${TRAINER_ARGS[@]}" &
     trainer_pid=$!
     if [[ $stop_pending -eq 1 ]]; then kill -TERM "$trainer_pid" 2>/dev/null || true; fi
 
     # Periodically back up the manifest's files to R2 while training runs (no-op
     # without R2 or with BACKUP_INTERVAL_SECONDS<=0). Killed before the final export
     # below so the two never run concurrently.
-    backup_loop "$seed_agent" &
+    backup_loop "$seed_agent" "$seed_preset" &
     backup_pid=$!
 
     # The first wait is interrupted when a trapped signal fires; loop with kill -0
@@ -357,7 +390,7 @@ main() {
     kill "$backup_pid" 2>/dev/null || true
     wait "$backup_pid" 2>/dev/null || true
 
-    run_export "$seed_agent"; export_ok=$?
+    run_export "$seed_agent" "$seed_preset"; export_ok=$?
 
     # Upload the run log too (non-critical — never folded into export_ok).
     run_export_log

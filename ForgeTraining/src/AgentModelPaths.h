@@ -17,4 +17,7 @@ namespace RocketForgeTraining
 	 * Resolves through the agent's real modelPath, so the agent's registration must be linked in.
 	 **/
 	std::string ResolveAgentModelsRelativePath(const std::string& agentName);
+
+	/** The path relative to the repo root (PROJECT_ROOT) with forward slashes, or the path itself when it has no relative form (another drive). */
+	std::string MakeRepoRelativePath(const std::filesystem::path& path);
 }

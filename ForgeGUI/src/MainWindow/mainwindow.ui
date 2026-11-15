@@ -203,6 +203,41 @@
             </layout>
            </item>
 
+           <!-- Preset row -->
+           <item>
+            <layout class="QHBoxLayout" name="presetRowLayout">
+             <property name="spacing">
+              <number>6</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="presetLabel">
+               <property name="text"><string>Preset:</string></property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="presetCombo">
+               <property name="sizePolicy">
+                <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+                 <horstretch>1</horstretch><verstretch>0</verstretch>
+                </sizepolicy>
+               </property>
+               <property name="minimumWidth">
+                <number>220</number>
+               </property>
+               <property name="toolTip">
+                <string>The settings file the Training tab edits and runs. main is the agent's forge_settings.json.</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QToolButton" name="presetActionsBtn">
+               <property name="text"><string>Preset Actions</string></property>
+               <property name="popupMode"><enum>QToolButton::InstantPopup</enum></property>
+              </widget>
+             </item>
+            </layout>
+           </item>
+
            <!-- Build tools row -->
            <item>
             <layout class="QHBoxLayout" name="buildToolsLayout">

@@ -2,11 +2,14 @@
 
 #include "Cli/CliErrors.h"
 #include "Commands/Commands.h"
+#include "Settings/ForgePresets.h"
+#include "Settings/ForgeSettings.h"
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
 
 #include <GigaLearnInfer/Agent.h>
 #include <GigaLearnInfer/AgentRegistry.h>
+#include <GigaLearnInfer/JsonArchive.h>
 
 #include <filesystem>
 #include <fstream>
@@ -84,6 +87,29 @@ namespace {
 		}
 
 		throw std::runtime_error("no list command registered");
+	}
+
+	/** One `list presets` row, looked up by preset name. */
+	const std::vector<std::string>& FindPresetRow(const ListOutput& output, const std::string& presetName)
+	{
+		for (const std::vector<std::string>& row : output.rows) {
+			if (!row.empty() && row[0] == presetName)
+				return row;
+		}
+
+		throw std::runtime_error("no preset row named " + presetName);
+	}
+
+	/** A two-entry queue on build V1 whose first entry has recorded its segment. */
+	ForgeSettings MakeQueuePreset()
+	{
+		ForgeSettings settings = MakeDefaultForgeSettings(LIST_AGENT, "example-ball-chase");
+		settings.buildName = LIST_BUILD;
+		settings.stages[0].createdSegmentId = "v1.00";
+		settings.stages.push_back(settings.stages[0]);
+		settings.stages[1].createdSegmentId.clear();
+
+		return settings;
 	}
 
 }
@@ -206,4 +232,66 @@ TEST(ListCommands, ListsRegisteredAgentsAndStages)
 
 	EXPECT_TRUE(foundExampleAgent);
 	EXPECT_TRUE(foundExampleStage);
+}
+
+TEST(ListCommands, PresetsShowsKindBuildAndProgress)
+{
+	RegisterListFixtureAgent();
+	fs::create_directories(GetPresetsFolder(LIST_AGENT));
+	ASSERT_TRUE(GGL::JsonSaveToFile(MakeQueuePreset(), GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
+	ForgeSettings sweep = MakeQueuePreset();
+	sweep.buildName = "Sweep";
+	sweep.stages[0].createdSegmentId.clear();
+	ASSERT_TRUE(GGL::JsonSaveToFile(sweep, GetPresetSettingsPath(LIST_AGENT, "lr sweep")));
+
+	const ListOutput output = ListSubject("presets", ParseListArgs({ "presets", "--agent", LIST_AGENT }));
+
+	const std::vector<std::string> expectedHeaders = { "preset", "kind", "build", "progress", "default" };
+	ASSERT_EQ(output.headers, expectedHeaders);
+	ASSERT_EQ(output.rows.size(), 2u);
+	EXPECT_EQ(output.rows[0][0], MAIN_PRESET_NAME);
+
+	const std::vector<std::string> expectedMain = { MAIN_PRESET_NAME, "queue", LIST_BUILD, "1/2 entries", "*" };
+	EXPECT_EQ(FindPresetRow(output, MAIN_PRESET_NAME), expectedMain);
+
+	const std::vector<std::string> expectedSweep = { "lr sweep", "queue", "Sweep", "0/2 entries", "" };
+	EXPECT_EQ(FindPresetRow(output, "lr sweep"), expectedSweep);
+
+	ASSERT_EQ(output.json.size(), 2u);
+	EXPECT_EQ(output.json[1]["name"].get<std::string>(), "lr sweep");
+	EXPECT_EQ(output.json[1]["kind"].get<std::string>(), "queue");
+	EXPECT_EQ(output.json[1]["path"].get<std::string>(), GetPresetSettingsPath(LIST_AGENT, "lr sweep").string());
+	EXPECT_TRUE(output.json[0]["default"].get<bool>());
+}
+
+TEST(ListCommands, PresetsShowsTheDefaultBuildWhenTheFileNamesNone)
+{
+	RegisterListFixtureAgent();
+	ForgeSettings unnamedBuild = MakeQueuePreset();
+	unnamedBuild.buildName.clear();
+	ASSERT_TRUE(GGL::JsonSaveToFile(unnamedBuild, GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
+
+	const ListOutput output = ListSubject("presets", ParseListArgs({ "presets", "--agent", LIST_AGENT }));
+
+	const std::string expectedBuild = BuildNameOrDefault(unnamedBuild);
+	ASSERT_FALSE(expectedBuild.empty());
+	EXPECT_EQ(FindPresetRow(output, MAIN_PRESET_NAME)[2], expectedBuild);
+	EXPECT_EQ(output.json[0]["build"].get<std::string>(), expectedBuild);
+}
+
+TEST(ListCommands, PresetsReportsAnInvalidFileWithoutFailing)
+{
+	RegisterListFixtureAgent();
+	ASSERT_TRUE(GGL::JsonSaveToFile(MakeQueuePreset(), GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
+	fs::create_directories(GetPresetsFolder(LIST_AGENT));
+	std::ofstream(GetPresetSettingsPath(LIST_AGENT, "broken")) << "{ not json";
+
+	const ListOutput output = ListSubject("presets", ParseListArgs({ "presets", "--agent", LIST_AGENT }));
+
+	ASSERT_EQ(output.rows.size(), 2u);
+
+	const std::vector<std::string>& broken = FindPresetRow(output, "broken");
+	EXPECT_EQ(broken[1], "invalid");
+	EXPECT_FALSE(broken[3].empty());
+	EXPECT_EQ(FindPresetRow(output, MAIN_PRESET_NAME)[1], "queue");
 }

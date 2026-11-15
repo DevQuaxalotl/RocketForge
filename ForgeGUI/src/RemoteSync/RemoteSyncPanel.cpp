@@ -76,10 +76,11 @@ namespace ForgeGUI
 		UpdateControls();
 	}
 
-	void RemoteSyncPanel::SetTarget(const QString& agent, const QString& build)
+	void RemoteSyncPanel::SetTarget(const QString& agent, const QString& build, const QString& preset)
 	{
 		m_agent = agent;
 		m_build = build;
+		m_preset = preset;
 		UpdateControls();
 	}
 
@@ -105,6 +106,7 @@ namespace ForgeGUI
 		PullOptions options;
 		options.agent = m_agent;
 		options.build = m_build;
+		options.preset = m_preset;
 		options.trainingOnly = !m_allModelsCheck->isChecked();
 		options.tempCheckpoints = m_tempCheckpointsCheck->isChecked();
 		options.allTempCheckpoints = m_allTempCheckpointsCheck->isChecked();
@@ -116,15 +118,15 @@ namespace ForgeGUI
 	void RemoteSyncPanel::OnPushClicked()
 	{
 		emit FlushSettingsRequested();
-		StartSync(RemoteSyncKind::Push, BuildPowerShellArguments(ScriptPath(RemoteSyncKind::Push), PushOptions{ m_agent, m_build }));
+		StartSync(RemoteSyncKind::Push, BuildPowerShellArguments(ScriptPath(RemoteSyncKind::Push), PushOptions{ m_agent, m_build, m_preset }));
 	}
 
 	void RemoteSyncPanel::OnPushImageClicked()
 	{
-		// The dialog's build-info call reads forge_settings.json, so flush before it opens.
+		// The dialog's build-info call reads the preset's settings file, so flush before it opens.
 		emit FlushSettingsRequested();
 
-		PushImageDialog dialog(m_repoRoot, m_agent, m_build, this);
+		PushImageDialog dialog(m_repoRoot, m_agent, m_build, m_preset, this);
 		if (dialog.exec() != QDialog::Accepted)
 			return;
 
@@ -165,6 +167,8 @@ namespace ForgeGUI
 			return;
 
 		SetStatus("Starting…", Theme::TEXT_MUTED);
+		emit LineReceived(QString("Starting sync: agent %1, build %2, preset %3")
+			.arg(m_agent, m_build.isEmpty() ? QString("(default)") : m_build, m_preset.isEmpty() ? QString("main") : m_preset));
 		emit RunningChanged(true, kind);
 
 		// A program that fails to start finishes synchronously in here, so RunningChanged(true) must already be out.

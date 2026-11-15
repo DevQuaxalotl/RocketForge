@@ -40,11 +40,12 @@ namespace {
 		"\n"
 		"Options:\n"
 		"  --agent <name>       Agent to analyse (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>       Build to analyse (default: the build named by forge_settings.json)\n"
+		"  --build <name>       Build to analyse (default: the build named by the preset's settings file)\n"
 		"  --segment <id>       Segment to analyse (default: the build's active segment; see `list segments`)\n"
 		"  --stage <name>       Stage to analyse on (default: the segment's trained stage)\n"
 		"  --timesteps <n>      Timesteps per team size (default: the stage's batch size)\n"
-		"  --file <path>        forge_settings.json that names the default build\n";
+		"  --file <path>        forge_settings.json that names the default build\n"
+		"  --preset <name>      Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n";
 
 	const char* const ACTION_TRACE_USAGE =
 		"Usage: ForgeConsoleTrainer action-trace [options]\n"
@@ -54,10 +55,11 @@ namespace {
 		"\n"
 		"Options:\n"
 		"  --agent <name>           Agent to trace (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>           Build to trace (default: the build named by forge_settings.json)\n"
+		"  --build <name>           Build to trace (default: the build named by the preset's settings file)\n"
 		"  --segment <id>           Segment to trace (default: the build's active segment; see `list segments`)\n"
 		"  --checkpoint <ts>        Checkpoint timesteps within the segment (default: newest; see `list checkpoints`)\n"
 		"  --file <path>            forge_settings.json that names the default build\n"
+		"  --preset <name>          Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
 		"  --setup <path>           training_setup.json or agent_setup JSON source, instead of the segment's\n"
 		"  --checkpoint-path <path> Folder containing POLICY.lt, instead of the segment's checkpoint\n"
 		"  --out <path>             CSV output path (default: action_trace.csv)\n"
@@ -179,7 +181,7 @@ vector<CliCommand> RocketForge::Cli::AnalysisCommands()
 	rewardAnalysis.group = "Debug & analysis";
 	rewardAnalysis.summary = "Collects N timesteps of experience and reports the discounted return contribution of each reward";
 	rewardAnalysis.usage = REWARD_ANALYSIS_USAGE;
-	rewardAnalysis.options.valueOptions = { "--agent", "--build", "--segment", "--stage", "--timesteps", "--file" };
+	rewardAnalysis.options.valueOptions = { "--agent", "--build", "--segment", "--stage", "--timesteps", "--file", "--preset" };
 	rewardAnalysis.run = RunRewardAnalysisCommand;
 
 	CliCommand actionTrace;
@@ -188,8 +190,8 @@ vector<CliCommand> RocketForge::Cli::AnalysisCommands()
 	actionTrace.summary = "Traces a saved policy's selected and per-tick applied actions to CSV";
 	actionTrace.usage = ACTION_TRACE_USAGE;
 	actionTrace.options.valueOptions = {
-		"--agent", "--build", "--segment", "--checkpoint", "--file", "--setup", "--checkpoint-path", "--out", "--episodes", "--max-ticks",
-		"--team-size", "--seed", "--stage-reset", "--snapshot-csv", "--snapshot-tick", "--snapshot-bot-index", "--snapshot-car-id",
+		"--agent", "--build", "--segment", "--checkpoint", "--file", "--preset", "--setup", "--checkpoint-path", "--out", "--episodes",
+		"--max-ticks", "--team-size", "--seed", "--stage-reset", "--snapshot-csv", "--snapshot-tick", "--snapshot-bot-index", "--snapshot-car-id",
 		"--action-sequence-csv", "--control-replay-csv", "--control-replay-input-delay-ticks", "--force-action", "--temperature",
 	};
 	actionTrace.options.switches = {

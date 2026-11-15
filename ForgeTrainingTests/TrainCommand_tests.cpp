@@ -35,7 +35,6 @@ namespace {
 
 		return loaded;
 	}
-
 }
 
 TEST(TrainCommand, QueueRunKeepsOverridesOutOfPersistedGlobals)

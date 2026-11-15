@@ -9,6 +9,7 @@
 #include <ForgeTraining.h>
 #include <TrainingStage.h>
 #include <TrainingSetup/VersionManagement.h>
+#include <StageQueue/StageQueueRunner.h>
 #include <GigaLearnCPP/SegmentVersioning.h>
 
 #include <QButtonGroup>
@@ -136,6 +137,12 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 	        this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_targetSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
 	        this, &TrainingStageRowWidget::OnAnyChanged);
+
+	// A target edited after a run is what the user now wants, so a progress reset keeps it.
+	connect(m_targetSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
+		if (!m_emittingChange && m_requestedSetup.has_value())
+			m_requestedSetup->targetTotalTimesteps = ToStageSettings().targetTotalTimesteps;
+	});
 
 	// Bootstrap
 	connect(m_bootstrapNewRadio,      &QRadioButton::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
@@ -732,6 +739,12 @@ void TrainingStageRowWidget::SetFreshQueueMode(bool fresh)
 
 void TrainingStageRowWidget::ClearCreatedIds()
 {
+	if (m_requestedSetup.has_value()) {
+		StageSettings settings = ToStageSettings();
+		RestoreRequestedSetup(settings);
+		FromStageSettings(settings);
+	}
+
 	m_createdSegmentId.clear();
 	UpdateVersionGroupVisibility();
 	UpdateVersionLabel();
@@ -824,6 +837,7 @@ StageSettings TrainingStageRowWidget::ToStageSettings() const
 	s.staticOpponentsEnabled = m_staticOpponentsCheck->isChecked();
 
 	s.createdSegmentId = m_createdSegmentId.toStdString();
+	s.requestedSetup   = m_requestedSetup;
 
 	return s;
 }
@@ -965,6 +979,7 @@ void TrainingStageRowWidget::FromStageSettings(const StageSettings& s)
 	m_staticOpponentsCheck->setChecked(s.staticOpponentsEnabled);
 
 	m_createdSegmentId = QString::fromStdString(s.createdSegmentId);
+	m_requestedSetup   = s.requestedSetup;
 
 	m_emittingChange = false;
 

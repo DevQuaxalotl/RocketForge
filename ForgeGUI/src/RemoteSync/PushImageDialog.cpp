@@ -19,7 +19,7 @@ namespace ForgeGUI
 	{
 		constexpr int BUILD_INFO_TIMEOUT_MS = 15000;
 
-		QString ResolveBuildInfoTag(const QString& repoRoot, const QString& agent, const QString& build)
+		QString ResolveBuildInfoTag(const QString& repoRoot, const QString& agent, const QString& build, const QString& preset)
 		{
 			const QString consoleTrainer = FindNewestConsoleTrainer(repoRoot);
 			if (consoleTrainer.isEmpty())
@@ -34,6 +34,8 @@ namespace ForgeGUI
 			QStringList arguments = { "build-info", "--agent", agent };
 			if (!build.isEmpty())
 				arguments << "--build" << build;
+			if (!preset.isEmpty())
+				arguments << "--preset" << preset;
 
 			process.start(consoleTrainer, arguments);
 			if (!process.waitForFinished(BUILD_INFO_TIMEOUT_MS) || process.exitCode() != 0)
@@ -43,12 +45,12 @@ namespace ForgeGUI
 		}
 	}
 
-	PushImageDialog::PushImageDialog(const QString& repoRoot, const QString& agent, const QString& build, QWidget* parent)
-		: QDialog(parent), m_agent(agent), m_build(build), m_dockerUser(qEnvironmentVariable("DOCKERHUB_USER"))
+	PushImageDialog::PushImageDialog(const QString& repoRoot, const QString& agent, const QString& build, const QString& preset, QWidget* parent)
+		: QDialog(parent), m_agent(agent), m_build(build), m_preset(preset), m_dockerUser(qEnvironmentVariable("DOCKERHUB_USER"))
 	{
 		setWindowTitle("Push Training Image");
 
-		m_tagEdit = new QLineEdit(ResolveBuildInfoTag(repoRoot, agent, build), this);
+		m_tagEdit = new QLineEdit(ResolveBuildInfoTag(repoRoot, agent, build, preset), this);
 		m_tagLatestCheck = new QCheckBox("Also tag :latest", this);
 		m_pushModelsCheck = new QCheckBox("Also push models to R2", this);
 		m_previewLabel = new QLabel(this);
@@ -95,6 +97,7 @@ namespace ForgeGUI
 		PushImageOptions options;
 		options.agent = m_agent;
 		options.build = m_build;
+		options.preset = m_preset;
 		options.tag = m_tagEdit->text().trimmed();
 		options.tagLatest = m_tagLatestCheck->isChecked();
 		options.pushModels = m_pushModelsCheck->isChecked();

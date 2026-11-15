@@ -20,12 +20,18 @@ namespace ForgeGUI
 
 		/** Pull every remote autosave instead of only the newest. Only honored with tempCheckpoints. */
 		bool allTempCheckpoints = false;
+
+		/** Empty or "main" means the agent's forge_settings.json. */
+		QString preset;
 	};
 
 	struct PushOptions
 	{
 		QString agent;
 		QString build;
+
+		/** Empty or "main" means the agent's forge_settings.json. */
+		QString preset;
 	};
 
 	struct PushImageOptions
@@ -38,6 +44,9 @@ namespace ForgeGUI
 
 		bool tagLatest = true;
 		bool pushModels = true;
+
+		/** Empty or "main" means the agent's forge_settings.json. */
+		QString preset;
 	};
 
 	/** The script that performs a sync, relative to the repo root (e.g. "tools/remote/pull_models.ps1"). */

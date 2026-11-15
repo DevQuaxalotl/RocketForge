@@ -283,6 +283,7 @@ void TrainingQueueWidget::SetStages(const std::vector<StageSettings>& stages)
 		row->SetAgentName(m_agentName);
 		row->SetBuildName(m_buildName);
 		row->FromStageSettings(stage);
+		row->SetReadOnly(m_readOnly);
 
 		connect(row, &TrainingStageRowWidget::changed,          this, &TrainingQueueWidget::OnRowChanged);
 		connect(row, &TrainingStageRowWidget::deleteRequested,  this, &TrainingQueueWidget::OnRowDelete);
@@ -310,9 +311,15 @@ std::vector<StageSettings> TrainingQueueWidget::Stages() const
 
 void TrainingQueueWidget::SetReadOnly(bool readOnly)
 {
+	m_readOnly = readOnly;
 	for (auto* row : m_rows)
 		row->SetReadOnly(readOnly);
 	m_addButton->setEnabled(!readOnly);
+}
+
+bool TrainingQueueWidget::IsReadOnly() const
+{
+	return m_readOnly;
 }
 
 void TrainingQueueWidget::SetValidationStylesSuppressed(bool suppressed)

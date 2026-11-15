@@ -5,6 +5,7 @@
 
 .DESCRIPTION
   Resolves the agent (the -Agent override, else lastSelectedAgent from forge_app_state.json)
+  and the preset (the -Preset override, else main)
   and asks the built ForgeConsoleTrainer (`sync-manifest`) which files its stage queue touches:
   build metadata, every segment.json, the segments the queue continues or creates,
   the lineage's recent-policy and skill-benchmark pools,
@@ -17,8 +18,13 @@
 .PARAMETER Agent
   Agent name to push. Default: the GUI-selected agent in forge_app_state.json.
 
+.PARAMETER Preset
+  Training preset whose settings file (and so stage queue) to push for. Default: main,
+  the forge_settings.json queue. The scripts always name the preset explicitly instead of following
+  the GUI's selection, so a push never silently follows whatever preset the GUI last had open.
+
 .PARAMETER Build
-  Optional build name to push instead of forge_settings.json's buildName.
+  Optional build name to push instead of the preset's buildName.
 
 .PARAMETER Bucket
   R2 bucket. Default: $env:R2_BUCKET, else "rocketforge-checkpoints".
@@ -37,10 +43,12 @@
   ./tools/remote/push_models.ps1
   ./tools/remote/push_models.ps1 -Agent example-agent
   ./tools/remote/push_models.ps1 -Agent example-agent -Build MyBuild
+  ./tools/remote/push_models.ps1 -Agent example-agent -Preset sweep
   ./tools/remote/push_models.ps1 -Agent Nexto -ImportedModels
 #>
 param(
     [string]$Agent  = "",
+    [string]$Preset = "",
     [string]$Build  = "",
     [string]$Bucket = "",
     [switch]$ImportedModels,
@@ -52,7 +60,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 # --stats lines log at INFO by default, below rclone's NOTICE log level, so raise them to NOTICE.
-$RcloneProgress = if ($PlainProgress) { @('--stats', '2s', '--stats-one-line', '--stats-log-level', 'NOTICE') } else { @('-P') }
+# The outer @() keeps a one-element result an array: an if returning @('-P') yields the string '-P', which splats as '-' and 'P'.
+$RcloneProgress = @(if ($PlainProgress) { '--stats', '2s', '--stats-one-line', '--stats-log-level', 'NOTICE' } else { '-P' })
 
 # Writes the trainer's rclone filter list to a temp file and returns its path.
 # rclone reads the file byte-for-byte, so it must be UTF-8 without a BOM.
@@ -118,28 +127,34 @@ try {
         return
     }
 
+    # Always explicit: without --preset the trainer follows the GUI's selected preset, not main.
+    $presetName = if ([string]::IsNullOrWhiteSpace($Preset)) { "main" } else { $Preset }
+    Write-Host "==> Preset: $presetName" -ForegroundColor Cyan
+
     $manifestArgs = @()
     if (-not [string]::IsNullOrWhiteSpace($Agent)) { $manifestArgs += @("--agent", $Agent) }
+    $manifestArgs += @("--preset", $presetName)
     if (-not [string]::IsNullOrWhiteSpace($Build)) {
         $manifestArgs += @("--build", $Build)
         Write-Host "==> Using build override '$Build'" -ForegroundColor Cyan
 
-        # -Build only changes what is pushed; a pod still trains forge_settings.json's buildName.
-        $modelsRel = if ([string]::IsNullOrWhiteSpace($Agent)) {
-            (& $exe.FullName models-path | Select-Object -Last 1).Trim()
-        } else {
-            (& $exe.FullName models-path --agent $Agent | Select-Object -Last 1).Trim()
+        # -Build only changes what is pushed; a pod still trains the preset file's buildName.
+        $settingsArgs = @("--preset", $presetName)
+        if (-not [string]::IsNullOrWhiteSpace($Agent)) { $settingsArgs += @("--agent", $Agent) }
+        $settingsRel = ([string](& $exe.FullName settings-path @settingsArgs | Select-Object -Last 1)).Trim()
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($settingsRel)) {
+            throw "settings-path did not return a settings file for preset '$presetName'."
         }
-        $localSettings = Join-Path $RepoRoot ((($modelsRel -replace '/Models$', '') + "/forge_settings.json") -replace '/', '\')
+        $localSettings = Join-Path $RepoRoot ($settingsRel -replace '/', '\')
         if (Test-Path $localSettings) {
             try {
                 $settingsBuild = [string]((Get-Content $localSettings -Raw | ConvertFrom-Json).buildName)
                 if (-not [string]::IsNullOrWhiteSpace($settingsBuild) -and $settingsBuild -ne $Build) {
-                    Write-Warning "-Build '$Build' only overrides the build being pushed. forge_settings.json still says buildName '$settingsBuild', so a pod will train that build, not '$Build'."
+                    Write-Warning "-Build '$Build' only overrides the build being pushed. $settingsRel still says buildName '$settingsBuild', so a pod will train that build, not '$Build'."
                 }
             }
             catch {
-                Write-Warning "Could not inspect forge_settings.json buildName: $($_.Exception.Message)"
+                Write-Warning "Could not inspect buildName in ${settingsRel}: $($_.Exception.Message)"
             }
         }
     }

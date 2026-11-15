@@ -2,6 +2,7 @@
 
 #include "AgentModelPaths.h"
 #include "Cli/CommandTable.h"
+#include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
@@ -11,6 +12,7 @@
 #include <GigaLearnInfer/JsonArchive.h>
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -243,4 +245,111 @@ TEST(PlumbingCommands, MergeSegmentIdsRewritesTheLocalFileOnlyWhenSomethingChang
 	ASSERT_EQ(unchanged.exitCode, 0) << unchanged.err;
 	EXPECT_EQ(unchanged.out, "Adopted 0 recorded segment id(s) into " + localPath.string() + "\n");
 	EXPECT_EQ(fs::last_write_time(localPath), writtenAt);
+}
+
+TEST(PlumbingCommands, SettingsPathPrintsOnlyThePathOnStdout)
+{
+	RegisterPlumbingAgent("PlumbingSettingsPath");
+	fs::create_directories(GetPresetsFolder(PLUMBING_AGENT));
+	std::ofstream(GetPresetSettingsPath(PLUMBING_AGENT, "fast")) << "{}";
+
+	const std::string agentRel = fs::path(ResolveAgentModelsRelativePath(PLUMBING_AGENT)).parent_path().generic_string();
+
+	const CliRun mainPreset = RunCliWith({ "settings-path", "--agent", PLUMBING_AGENT });
+	ASSERT_EQ(mainPreset.exitCode, 0) << mainPreset.err;
+	EXPECT_EQ(mainPreset.out, agentRel + "/forge_settings.json\n");
+	EXPECT_NE(mainPreset.err.find(std::string("agent: ") + PLUMBING_AGENT), std::string::npos) << mainPreset.err;
+	EXPECT_NE(mainPreset.err.find("preset: main"), std::string::npos) << mainPreset.err;
+
+	const CliRun named = RunCliWith({ "settings-path", "--agent", PLUMBING_AGENT, "--preset", "fast" });
+	ASSERT_EQ(named.exitCode, 0) << named.err;
+	EXPECT_EQ(named.out, agentRel + "/presets/fast.json\n");
+	EXPECT_NE(named.err.find("preset: fast"), std::string::npos) << named.err;
+
+	for (const char* name : { "../x", "a/b", "main.json" }) {
+		SCOPED_TRACE(name);
+
+		const CliRun invalid = RunCliWith({ "settings-path", "--agent", PLUMBING_AGENT, "--preset", name });
+		EXPECT_EQ(invalid.exitCode, 2) << invalid.out << invalid.err;
+		EXPECT_TRUE(invalid.out.empty()) << invalid.out;
+		EXPECT_NE(invalid.err.find("list presets"), std::string::npos) << invalid.err;
+	}
+}
+
+TEST(PlumbingCommands, SettingsPathNeedsNoSettingsFile)
+{
+	const fs::path settingsPath = RegisterPlumbingAgent("PlumbingSettingsPathNoFile");
+	ASSERT_FALSE(fs::exists(settingsPath));
+
+	const std::string agentRel = fs::path(ResolveAgentModelsRelativePath(PLUMBING_AGENT)).parent_path().generic_string();
+
+	const CliRun run = RunCliWith({ "settings-path", "--agent", PLUMBING_AGENT, "--preset", "not-pulled-yet" });
+
+	ASSERT_EQ(run.exitCode, 0) << run.err;
+	EXPECT_EQ(run.out, agentRel + "/presets/not-pulled-yet.json\n");
+	EXPECT_FALSE(fs::exists(settingsPath));
+	EXPECT_FALSE(fs::exists(GetPresetsFolder(PLUMBING_AGENT)));
+}
+
+TEST(PlumbingCommands, SyncManifestReadsAFileAndListsThePreset)
+{
+	RegisterPlumbingAgent("PlumbingManifestPreset");
+	fs::create_directories(GetPresetsFolder(PLUMBING_AGENT));
+	SavePlumbingSettings(GetPresetSettingsPath(PLUMBING_AGENT, "p"));
+
+	ForgeSettings remote = MakeDefaultForgeSettings(PLUMBING_AGENT, PLUMBING_STAGE);
+	remote.buildName = PLUMBING_BUILD;
+	remote.stages[0].createdSegmentId = "v1.07";
+	const fs::path remotePath = GetPresetsFolder(PLUMBING_AGENT).parent_path() / "remote_copy.json";
+	ASSERT_TRUE(GGL::JsonSaveToFile(remote, remotePath));
+
+	const CliRun run = RunCliWith({ "sync-manifest", "--agent", PLUMBING_AGENT, "--preset", "p", "--file", remotePath.string() });
+
+	ASSERT_EQ(run.exitCode, 0) << run.err;
+	EXPECT_NE(run.out.find("/presets/p.json\n"), std::string::npos) << run.out;
+	EXPECT_EQ(run.out.find("forge_settings.json"), std::string::npos) << run.out;
+	EXPECT_NE(run.out.find("/segments/v1.07_*/**"), std::string::npos) << run.out;
+}
+
+TEST(PlumbingCommands, SyncManifestWithAFileNamesAPresetThatIsNotLocal)
+{
+	const fs::path mainPath = RegisterPlumbingAgent("PlumbingManifestRemotePreset");
+	const fs::path remotePath = mainPath.parent_path() / "remote_copy.json";
+	fs::create_directories(remotePath.parent_path());
+	SavePlumbingSettings(remotePath);
+	ASSERT_FALSE(fs::exists(GetPresetSettingsPath(PLUMBING_AGENT, "only-remote")));
+
+	const CliRun run = RunCliWith({ "sync-manifest", "--agent", PLUMBING_AGENT, "--preset", "only-remote", "--file", remotePath.string() });
+
+	ASSERT_EQ(run.exitCode, 0) << run.err;
+	EXPECT_NE(run.out.find("/presets/only-remote.json\n"), std::string::npos) << run.out;
+
+	const CliRun invalidName = RunCliWith({ "sync-manifest", "--agent", PLUMBING_AGENT, "--preset", "../escape", "--file", remotePath.string() });
+	EXPECT_EQ(invalidName.exitCode, 2) << invalidName.err;
+	EXPECT_NE(invalidName.err.find("invalid preset name"), std::string::npos) << invalidName.err;
+}
+
+TEST(PlumbingCommands, MergeSegmentIdsUpdatesAPresetFile)
+{
+	const fs::path mainPath = RegisterPlumbingAgent("PlumbingMergePreset");
+	fs::create_directories(GetPresetsFolder(PLUMBING_AGENT));
+	const fs::path presetPath = GetPresetSettingsPath(PLUMBING_AGENT, "p");
+
+	ForgeSettings local = MakeDefaultForgeSettings(PLUMBING_AGENT, PLUMBING_STAGE);
+	local.buildName = PLUMBING_BUILD;
+	ASSERT_TRUE(GGL::JsonSaveToFile(local, presetPath));
+
+	ForgeSettings remote = local;
+	remote.stages[0].createdSegmentId = "v1.00";
+	const fs::path remotePath = presetPath.parent_path().parent_path() / "remote_p.json";
+	ASSERT_TRUE(GGL::JsonSaveToFile(remote, remotePath));
+
+	const CliRun run = RunCliWith({ "merge-segment-ids", "--agent", PLUMBING_AGENT, "--preset", "p", "--from", remotePath.string() });
+	ASSERT_EQ(run.exitCode, 0) << run.err;
+	EXPECT_EQ(run.out, "Adopted 1 recorded segment id(s) into " + presetPath.string() + "\n");
+
+	const ForgeSettingsLoadResult merged = LoadForgeSettings(presetPath);
+	ASSERT_TRUE(merged.ok);
+	EXPECT_EQ(merged.value.stages[0].createdSegmentId, "v1.00");
+	EXPECT_FALSE(fs::exists(mainPath));
 }

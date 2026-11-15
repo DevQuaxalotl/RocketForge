@@ -123,9 +123,33 @@ namespace RocketForgeTraining {
 	std::vector<RocketSim::EngineId> ResolveTrainingSimulation(ForgeSettings& settings);
 
 	/**
-	* Runs a queue of stages defined by ForgeSettings. Settings are mutated in place
-	* (created segment IDs written, skip-rewritten targets) and saved through persistence
-	* after each mutation.
-	*/
+	 * Saves the entry's requestedSetup before the runner rewrites it.
+	 * An entry with no recorded segment is saved again, so edits made since an earlier run count;
+	 * an entry with one keeps the setup it was saved with.
+	 */
+	void SaveRequestedSetup(StageSettings& entry);
+
+	/** Puts the entry's requestedSetup back and clears it. Returns false, changing nothing, when the entry has none. */
+	bool RestoreRequestedSetup(StageSettings& entry);
+
+	/**
+	 * Puts a queue back to "never run": every createdSegmentId cleared and every entry back to its requestedSetup.
+	 * A recorded entry with no requestedSetup goes back to branch "main", and the first entry to starting from scratch.
+	 */
+	void ResetQueueProgress(ForgeSettings& settings);
+
+	/** What ResetQueueProgress would forget: one line per entry with a recorded segment, then a note on what it changes. */
+	struct QueueProgressDescription {
+		std::string text;
+		size_t recordedCount = 0;
+	};
+
+	QueueProgressDescription DescribeQueueProgress(const ForgeSettings& settings);
+
+	/**
+	 * Runs a queue of stages defined by ForgeSettings. Settings are mutated in place
+	 * (created segment IDs written, skip-rewritten targets) and saved through persistence
+	 * after each mutation.
+	 */
 	RunResult RunStageQueue(ForgeSettings& settings, const RunPersistence& persistence, const StageEvents& events);
 }

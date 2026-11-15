@@ -4,8 +4,10 @@
 #include "ClosestMatches.h"
 
 #include "AgentModelPaths.h"
+#include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "StageRegistry.h"
+#include "Storage/TrainingBuildLock.h"
 #include "TrainingSetup/VersionManagement.h"
 
 #include <GigaLearnCPP/TrainingStorage.h>
@@ -70,11 +72,45 @@ string RocketForge::Cli::ResolveAgent(const CliArgs& args)
 	return ResolveAgentName(args, LoadLastSelectedAgent(), AgentRegistry::GetAvailableAgents());
 }
 
-fs::path RocketForge::Cli::ResolveSettingsPath(const CliArgs& args, const string& agentName)
+void RocketForge::Cli::RequireValidPresetName(const string& presetName, const string& agentName)
+{
+	if (!IsValidPresetName(presetName))
+		throw CliUsageError("invalid preset name '" + presetName + "'. Run `ForgeConsoleTrainer list presets --agent " + agentName + "`");
+}
+
+string RocketForge::Cli::ResolvePresetName(const CliArgs& args, const string& agentName, bool allowBoth)
+{
+	const optional<string> preset = args.Get("--preset");
+	if (!preset.has_value())
+		return LoadSelectedPreset(agentName);
+
+	if (args.Get("--file").has_value()) {
+		if (!allowBoth)
+			throw CliUsageError("--preset and --file can't be combined");
+
+		RequireValidPresetName(*preset, agentName);
+		return *preset;
+	}
+
+	// Only names of files already in presets/ are accepted, so a path-like value never reaches the filesystem.
+	return RequireKnownName("preset", *preset, ListPresetNames(agentName), "list presets --agent " + agentName);
+}
+
+string RocketForge::Cli::ResolvedPresetLabel(const CliArgs& args, const string& agentName)
+{
+	return args.Get("--file").has_value() ? "(file)" : ResolvePresetName(args, agentName);
+}
+
+fs::path RocketForge::Cli::ResolveSettingsPath(const CliArgs& args, const string& agentName, bool allowBoth)
+{
+	return SettingsPathForPreset(args, agentName, ResolvePresetName(args, agentName, allowBoth));
+}
+
+fs::path RocketForge::Cli::SettingsPathForPreset(const CliArgs& args, const string& agentName, const string& presetName)
 {
 	const optional<string> file = args.Get("--file");
 	if (!file.has_value())
-		return GetDefaultForgeSettingsPath(agentName);
+		return GetPresetSettingsPath(agentName, presetName);
 
 	const fs::path path = *file;
 	return path.is_relative() ? fs::current_path() / path : path;
@@ -169,6 +205,17 @@ ResolvedCheckpoint RocketForge::Cli::ResolveCheckpoint(const CliArgs& args, cons
 
 	RequireKnownName("checkpoint", to_string(*requested), timesteps, "list checkpoints");
 	return {};
+}
+
+unique_ptr<TrainingBuildLock> RocketForge::Cli::LockAgentBuild(const string& agentName, const string& buildName)
+{
+	const fs::path buildRoot = BuildStorage(ResolveAgentModelsFolder(agentName), buildName).BuildRoot();
+
+	try {
+		return make_unique<TrainingBuildLock>(buildRoot);
+	} catch (const runtime_error& error) {
+		throw CliRuntimeError(string("build is in use by a running trainer (") + error.what() + ")");
+	}
 }
 
 void RocketForge::Cli::PrintResolved(ostream& out, const vector<pair<string, string>>& fields)

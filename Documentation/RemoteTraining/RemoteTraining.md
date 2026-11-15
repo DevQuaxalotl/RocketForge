@@ -47,7 +47,8 @@ The sync points are `push_models.ps1`, `pull_models.ps1 -Agent -TrainingOnly`,
 and the pod's seed, export, and periodic backup.
 The manifest lists the following items:
 
-- The build's metadata: `forge_settings.json`, `builds.json`, `build.json`, the registries,
+- The build's metadata: the preset's settings file (`forge_settings.json` for the default `main` preset,
+  `presets/<name>.json` for any other), `builds.json`, `build.json`, the registries,
   and every segment's `segment.json` and `training_setup.json` files.
 - The **whole folders** of the segments that the queue continues, loads from, or created.
 - The recent-policy and skill-benchmark pool entries whose source segment is in that lineage.
@@ -57,15 +58,15 @@ Each sync point writes that list to a temporary file and runs **one** `rclone co
 so rclone never walks the segments and pool entries that it doesn't need.
 On a build with dozens of segments, that's the difference between minutes and seconds.
 
-The `forge_settings.json` file is baked into the image, but it also travels through R2,
+The settings file is baked into the image, but it also travels through R2,
 where the last writer wins through `--update`.
 It travels because it carries `createdSegmentId`, which records the segment that a run already created or continued.
-Pulling it first, with the settings-independent `models-path` command,
+Pulling it first, with the `settings-path` command (which checks only the agent and preset names, not the file's content),
 lets the next run, local or remote, continue that segment instead of creating a duplicate.
 Pulls, meaning `-TrainingOnly` and the pod's seed, then run a `--metadata-only` pass before the full pass,
 because the lineage walk reads `segment.json` files that a remote run might have created.
 
-The `forge_app_state.json` file, which records the selected agent, is only baked into the image and never travels through R2.
+The `forge_app_state.json` file, which records the selected agent and preset, is only baked into the image and never travels through R2.
 `build-info` (`BUILD_FOLDER`, `MODELS_REL`, `START_SEGMENT`, `TAG`, and the other keys) names the image tag.
 
 > **Important:** Never train the same stage in two places at the same time.
@@ -295,7 +296,7 @@ This test needs a GPU.
    - The `-v` mount keeps `Bots/**/Models` on your machine.
      Without it, the checkpoints disappear when Docker removes the container.
    - To use your own agent and stage, replace `--agent example-agent --stage example-ball-chase`.
-     To run the GUI-selected queue, which is what a pod runs by default, omit the trailing arguments.
+     To run the agent's `main` queue, which is what a pod runs by default, omit the trailing arguments.
 
 1. Let it train for a few iterations.
 1. Stop the container to exercise the graceful save and the skipped export.
@@ -336,7 +337,7 @@ in [Run your first remote training](#run-your-first-remote-training).
 
 The run goes through the pod's lifecycle:
 
-1. **Seed.** `rclone copy` pulls what the GUI-selected agent's stage queue needs from R2 into the container.
+1. **Seed.** `rclone copy` pulls what the stage queue of the pod's preset (`main` by default) needs from R2 into the container.
    The image ships without `Models`, exactly like the pod's disk.
    Look for `[entrypoint] Seeding build metadata from r2:...`,
    followed by `[entrypoint] Seeding training manifest from r2:...`.
@@ -380,11 +381,12 @@ When all of these checks pass, you're ready to train remotely.
 
 ## Run your first remote training
 
-1. In the GUI, pick the agent and the training settings.
+1. In the GUI, pick the agent, the preset, and the training settings.
 
-   Selecting them writes the `forge_app_state.json` file (the selected agent)
-   and the `forge_settings.json` file (the stage queue).
-   Both are baked into the image, so the pod runs exactly what you selected.
+   Selecting them writes the `forge_app_state.json` file (the selected agent and preset)
+   and the preset's settings file (its stage queue).
+   Both are baked into the image, but a pod trains `main` unless its start command names another preset;
+   see [Run a preset on a pod](#run-a-preset-on-a-pod).
 
 1. Build the image, push it, and seed R2 with one command:
 
@@ -403,8 +405,11 @@ When all of these checks pass, you're ready to train remotely.
 
    `-Build` overrides only which build is pushed to R2.
    It doesn't change the build that the image trains,
-   which still comes from the `forge_settings.json` file baked into the image.
+   which still comes from the settings file baked into the image.
    For normal cloud training, make sure that `-Build` matches the GUI-selected build.
+
+   `-Preset NAME` pushes the files of that training preset's stage queue instead of the default `main` queue,
+   and resolves the auto tag for it. See [Run a preset on a pod](#run-a-preset-on-a-pod).
 
    The first build takes about 20-30 minutes, because it downloads about 2 GB of libtorch and compiles everything.
    Later builds are incremental and usually take under 2 minutes.
@@ -463,20 +468,48 @@ When all of these checks pass, you're ready to train remotely.
 ./tools/remote/pull_models.ps1 -Agent example-agent                 # the agent's whole Models tree
 ./tools/remote/pull_models.ps1                                    # whole Bots tree
 ./tools/remote/pull_models.ps1 -Agent example-agent -Build MyBuild
+./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -Preset sweep   # a preset's queue
 ```
 
 - `-Agent AGENT -TrainingOnly` is the normal pull after a run. `-TrainingOnly` requires `-Agent`.
-  It fetches `forge_settings.json`, then the build metadata,
+  It fetches the preset's settings file, then the build metadata,
   and then only the segments and pool entries that the queue touches.
 
-  If your local `forge_settings.json` file is newer than the remote one, the script keeps it,
+  If your local settings file is newer than the remote one, the script keeps it,
   but gives it the segment IDs that the remote run recorded (`ForgeConsoleTrainer merge-segment-ids`),
   so that the local queue continues those segments instead of planning new ones.
-- `-Agent AGENT` alone pulls that agent's entire `Models` tree plus `forge_settings.json`.
+- `-Agent AGENT` alone pulls that agent's entire `Models` tree plus the preset's settings file.
+- `-Preset NAME` picks the preset whose settings file and stage queue are pulled. It defaults to `main`
+  (`forge_settings.json`), never to the GUI's selection, and it applies with `-Agent`.
 - With no arguments, the script pulls all of `Bots`.
 - `-Build` overrides the selected build.
   It accepts either the display name from `builds.json` or the folder name under `Models`.
   With `-Agent` alone, it narrows the pull to that build's folder plus `builds.json`.
+
+## Run a preset on a pod
+
+A training preset is a named stage queue stored in `presets/<name>.json`
+beside the agent's `forge_settings.json` (the default `main` preset).
+The pod's entrypoint trains the preset that its start command names with `--preset`,
+the same way it reads `--agent`:
+
+```text
+train --agent example-agent --preset sweep
+```
+
+The entrypoint passes that name to every `sync-manifest` call and asks `settings-path` which file to seed,
+so the seed, the periodic backup, and the final export all follow that preset.
+The startup log names the file it resolved (`[entrypoint] Seeding settings Bots/.../presets/sweep.json ...`).
+
+- A pod never reads a selected preset from app state, so name the preset on the start command.
+  A start command with no `--preset` trains `main`: the entrypoint syncs `main`,
+  and adds `--preset main` to a `train` start command that names neither `--preset` nor `--file`.
+- Seed R2 for the same preset from your machine with `-Preset`:
+  `./tools/remote/push_training_image.ps1 -Preset sweep`, or `./tools/remote/push_models.ps1 -Agent example-agent -Preset sweep`.
+- After the run, pull that preset's queue back with `./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -Preset sweep`.
+  The recorded segment ids merge into the preset's own file, not `forge_settings.json`.
+- Because the preset file is baked into the image, rebuild and push the image after you edit the preset;
+  R2 carries the file too, but the last writer wins.
 
 ## Iterate after the first run
 
@@ -497,7 +530,9 @@ Each iteration has the following steps:
      Use it when the cloud already has the checkpoints that you want to continue.
    - `-Build BUILD` seeds that build folder during the model upload.
      It accepts a build name or folder.
-     It changes only the R2 upload; the image still trains the build in its baked `forge_settings.json`.
+     It changes only the R2 upload; the image still trains the build in its baked settings file.
+   - `-Preset NAME` resolves the auto tag for that preset and seeds R2 with its files
+     (forwarded to `push_models.ps1`). It doesn't change what the pod trains; the start command does.
    - `-SkipLatest` pushes only the tagged image, not `:latest`.
 1. Deploy the new tag from the template, and monitor the run on W&B.
 1. Stop the run and pull the results back,
@@ -511,6 +546,7 @@ To move models without rebuilding the image, run the sync scripts directly:
 ./tools/remote/push_models.ps1                                     # push what the queue needs (seed the cloud)
 ./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly    # pull what the queue touched
 ./tools/remote/push_models.ps1 -Agent example-agent -Build MyBuild
+./tools/remote/push_models.ps1 -Agent example-agent -Preset sweep   # push a preset's queue
 ./tools/remote/pull_models.ps1 -Agent example-agent -Build MyBuild
 ```
 
@@ -534,7 +570,8 @@ push its whole imported-models tree:
 
 ### Sync from the GUI
 
-The **Remote Sync** group on the **Training** tab runs the same scripts for the selected agent and build:
+The **Remote Sync** group on the **Training** tab runs the same scripts for the selected agent, build, and preset.
+Every script gets `-Preset` with the selected preset, and the argument is left out for `main`.
 
 - **Pull Models** pulls training files only, like `-TrainingOnly`, unless you select **All models**.
   **Include temp checkpoints** adds `-TempCheckpoints`, and **All timesteps** adds `-AllTempCheckpoints`.
@@ -544,7 +581,7 @@ The **Remote Sync** group on the **Training** tab runs the same scripts for the 
   `DOCKERHUB_USER` must be set before the GUI starts.
 
 Output streams into **Console Output**, and **Cancel** stops the script and everything that it launched.
-After any pull, the GUI reloads `forge_settings.json`,
+After any pull, the GUI reloads the selected preset's settings file,
 so the next auto-save doesn't overwrite the segment IDs that a remote run recorded.
 
 The GUI passes `-PlainProgress`, which every sync script accepts.

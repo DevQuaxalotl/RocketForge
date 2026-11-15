@@ -33,6 +33,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSignalBlocker>
 #include <QStatusBar>
 #include <QTimer>
 
@@ -85,13 +86,24 @@ void MainWindow::LoadOrCreateForgeSettings()
     if (agent.empty())
         return;
 
-    const std::filesystem::path path = GetDefaultForgeSettingsPath(agent);
+    const std::filesystem::path path = CurrentSettingsPath();
     ForgeSettingsLoadResult result = LoadForgeSettings(path);
 
     ForgeSettings settings;
 
     if (result.ok) {
         settings = result.value;
+    } else if (m_currentPreset.toStdString() != MAIN_PRESET_NAME) {
+        // Showing defaults here would let the next auto-save overwrite the preset, so leave the file alone and show main.
+        AppendLog(QString("Preset '%1' could not be loaded:").arg(m_currentPreset), "#cc6666");
+        for (const std::string& error : result.errors)
+            AppendLog("  " + QString::fromStdString(error), "#cc6666");
+
+        m_currentPreset = QString::fromStdString(MAIN_PRESET_NAME);
+        SaveSelectedPreset(agent, MAIN_PRESET_NAME, m_appStatePath);
+        RefreshPresetCombo();
+        LoadOrCreateForgeSettings();
+        return;
     } else {
         const std::filesystem::path examplePath = GetExampleForgeSettingsPath(agent);
 
@@ -118,6 +130,7 @@ void MainWindow::LoadOrCreateForgeSettings()
     ui->performanceCoresCheck->setChecked(settings.globals.performanceCoresOnly);
 
     m_autoSaveSuspended = false;
+    UpdatePresetControls();
     SyncFileManagementContext();
 }
 
@@ -163,7 +176,7 @@ void MainWindow::SaveSettingsNow()
         }
     }
 
-    const std::filesystem::path path = GetDefaultForgeSettingsPath(settings.agentName);
+    const std::filesystem::path path = CurrentSettingsPath();
     std::string error;
     if (!GGL::JsonSaveToFile(settings, path, &error))
         AppendLog(QString("Auto-save failed: %1").arg(QString::fromStdString(error)), "#cc6666");
@@ -224,14 +237,21 @@ void MainWindow::RefreshBuildCombo(const QString& preferredBuild)
 
 void MainWindow::OnAgentChanged()
 {
-    m_currentAgent = ui->agentCombo->currentText();
-    SaveLastSelectedAgent(m_currentAgent.toStdString());
-    LoadOrCreateForgeSettings();
+    LoadTrainingAgent(ui->agentCombo->currentText());
 
     m_modelBenchmarkWidget->FollowTrainingAgent(m_currentAgent);
     m_paramTestingWidget->FollowTrainingAgent(m_currentAgent);
     m_impactAnalysisWidget->FollowTrainingAgent(m_currentAgent);
     m_debugTab->FollowTrainingAgent(m_currentAgent);
+}
+
+void MainWindow::LoadTrainingAgent(const QString& agentName)
+{
+    FlushPendingSettingsSave();
+
+    m_currentAgent = agentName;
+    SaveLastSelectedAgent(m_currentAgent.toStdString(), m_appStatePath);
+    LoadSelectedPresetForAgent();
 }
 
 void MainWindow::OnBuildChanged()
@@ -409,6 +429,186 @@ void MainWindow::SyncFileManagementContext()
 
     m_fileManagementWidget->SetTrainingContext(m_trainingActive, m_currentAgent, m_activeBuildName, m_activeStageName, m_activeVersionId);
     m_fileManagementWidget->SetContext(m_currentAgent, CurrentBuildName(), initialStage);
+}
+
+// ---------------------------------------------------------------------------
+// Presets
+// ---------------------------------------------------------------------------
+
+QString MainWindow::CurrentPresetName() const
+{
+    return m_currentPreset;
+}
+
+std::filesystem::path MainWindow::CurrentSettingsPath() const
+{
+    return GetPresetSettingsPath(m_currentAgent.toStdString(), m_currentPreset.toStdString());
+}
+
+void MainWindow::LoadSelectedPresetForAgent()
+{
+    const std::string agent = m_currentAgent.toStdString();
+
+    if (agent.empty())
+        return;
+
+    m_currentPreset = QString::fromStdString(LoadSelectedPreset(agent, m_appStatePath));
+    RefreshPresetCombo();
+    LoadOrCreateForgeSettings();
+}
+
+void MainWindow::SelectPreset(const QString& presetName)
+{
+    FlushPendingSettingsSave();
+    ShowPreset(presetName);
+}
+
+void MainWindow::ShowPreset(const QString& presetName)
+{
+    m_currentPreset = presetName;
+    SaveSelectedPreset(m_currentAgent.toStdString(), presetName.toStdString(), m_appStatePath);
+
+    RefreshPresetCombo();
+    LoadOrCreateForgeSettings();
+}
+
+void MainWindow::RefreshPresetCombo()
+{
+    if (!ui || !ui->presetCombo)
+        return;
+
+    QSignalBlocker blocker(ui->presetCombo);
+    ui->presetCombo->clear();
+
+    const std::string agent = m_currentAgent.toStdString();
+
+    if (agent.empty())
+        return;
+
+    for (const std::string& name : ListPresetNames(agent)) {
+        const QString presetName = QString::fromStdString(name);
+        ui->presetCombo->addItem(presetName, presetName);
+    }
+
+    ui->presetCombo->setCurrentIndex(ui->presetCombo->findData(m_currentPreset));
+}
+
+void MainWindow::UpdatePresetControls()
+{
+    if (!ui || !m_renamePresetAction)
+        return;
+
+    const bool runLocked = m_trainingActive || m_remoteSyncActive || m_paramTestingPreviewActive;
+    const bool isMain = m_currentPreset.toStdString() == MAIN_PRESET_NAME;
+
+    ui->presetCombo->setEnabled(!runLocked);
+    ui->presetActionsBtn->setEnabled(!runLocked);
+    m_renamePresetAction->setEnabled(!isMain);
+    m_deletePresetAction->setEnabled(!isMain);
+
+    if (m_queueWidget)
+        m_queueWidget->SetReadOnly(runLocked);
+}
+
+void MainWindow::OnPresetChanged()
+{
+    const QString presetName = ui->presetCombo->currentData().toString();
+
+    if (presetName.isEmpty() || presetName == m_currentPreset)
+        return;
+
+    SelectPreset(presetName);
+}
+
+bool MainWindow::AskPresetName(const QString& title, const QString& initialName, QString* presetName)
+{
+    bool ok = false;
+    *presetName = QInputDialog::getText(this, title, "Preset name:", QLineEdit::Normal, initialName, &ok).trimmed();
+
+    return ok && !presetName->isEmpty();
+}
+
+void MainWindow::OnNewPresetClicked()
+{
+    QString presetName;
+
+    if (!AskPresetName("New Preset", QString(), &presetName))
+        return;
+
+    FlushPendingSettingsSave();
+
+    ForgeSettings content = BuildForgeSettingsFromUI();
+    ClearPresetProgress(content);
+
+    std::string error;
+
+    if (!CreatePreset(m_currentAgent.toStdString(), presetName.toStdString(), content, &error)) {
+        QMessageBox::warning(this, "Cannot create preset", QString::fromStdString(error));
+        return;
+    }
+
+    ShowPreset(presetName);
+}
+
+void MainWindow::OnDuplicatePresetClicked()
+{
+    QString presetName;
+
+    if (!AskPresetName("Duplicate Preset", m_currentPreset + " copy", &presetName))
+        return;
+
+    // The copy is made from the file, so it must hold the edits on screen.
+    FlushPendingSettingsSave();
+
+    std::string error;
+
+    if (!DuplicatePreset(m_currentAgent.toStdString(), m_currentPreset.toStdString(), presetName.toStdString(), &error)) {
+        QMessageBox::warning(this, "Cannot duplicate preset", QString::fromStdString(error));
+        return;
+    }
+
+    ShowPreset(presetName);
+}
+
+void MainWindow::OnRenamePresetClicked()
+{
+    QString presetName;
+
+    if (!AskPresetName("Rename Preset", m_currentPreset, &presetName) || presetName == m_currentPreset)
+        return;
+
+    FlushPendingSettingsSave();
+
+    std::string error;
+
+    if (!RenamePreset(m_currentAgent.toStdString(), m_currentPreset.toStdString(), presetName.toStdString(), &error)) {
+        QMessageBox::warning(this, "Cannot rename preset", QString::fromStdString(error));
+        return;
+    }
+
+    ShowPreset(presetName);
+}
+
+void MainWindow::OnDeletePresetClicked()
+{
+    const QMessageBox::StandardButton answer = QMessageBox::question(this, "Delete Preset",
+        QString("Delete the preset \"%1\"? Its settings file is removed; its training segments stay in the build.").arg(m_currentPreset),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+
+    if (answer != QMessageBox::Yes)
+        return;
+
+    // A pending save would write the deleted preset's file back.
+    m_saveDebounceTimer->stop();
+
+    std::string error;
+
+    if (!DeletePreset(m_currentAgent.toStdString(), m_currentPreset.toStdString(), &error)) {
+        QMessageBox::warning(this, "Cannot delete preset", QString::fromStdString(error));
+        return;
+    }
+
+    ShowPreset(QString::fromStdString(MAIN_PRESET_NAME));
 }
 
 // ---------------------------------------------------------------------------

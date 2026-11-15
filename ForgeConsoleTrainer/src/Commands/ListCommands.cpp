@@ -6,6 +6,7 @@
 
 #include "AgentModelPaths.h"
 #include "ForgeTraining.h"
+#include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "StageRegistry.h"
 #include "StaticOpponents/StaticOpponentSelection.h"
@@ -16,7 +17,9 @@
 #include <GigaLearnCPP/TrainingStorage.h>
 #include <GigaLearnInfer/AgentRegistry.h>
 
+#include <algorithm>
 #include <iostream>
+#include <optional>
 #include <sstream>
 
 using namespace std;
@@ -31,7 +34,7 @@ namespace {
 	const char* const MARK = "*";
 
 	const vector<string> SUBJECTS = {
-		"agents", "stages", "builds", "segments", "checkpoints", "stage-options", "static-opponents", "imported-models",
+		"agents", "stages", "presets", "builds", "segments", "checkpoints", "stage-options", "static-opponents", "imported-models",
 	};
 
 	string Mark(bool marked)
@@ -95,6 +98,59 @@ namespace {
 		for (const string& name : StageRegistry::GetAvailableStages()) {
 			output.rows.push_back({ name });
 			output.json.push_back({ { "name", name } });
+		}
+
+		return output;
+	}
+
+	/** A loaded preset's kind and progress, as `list presets` shows them. */
+	struct PresetSummary {
+		string kind;
+		string progress;
+	};
+
+	PresetSummary SummarizeQueue(const ForgeSettings& settings)
+	{
+		const size_t recorded = std::count_if(settings.stages.begin(), settings.stages.end(), [](const StageSettings& stage) {
+			return !stage.createdSegmentId.empty();
+		});
+
+		return { "queue", to_string(recorded) + "/" + to_string(settings.stages.size()) + " entries" };
+	}
+
+	ListOutput ListPresets(const CliArgs& args)
+	{
+		const string agentName = ResolveAgent(args);
+		const string defaultPreset = LoadSelectedPreset(agentName);
+
+		ListOutput output;
+		output.headers = { "preset", "kind", "build", "progress", "default" };
+		output.resolved = { { "agent", agentName } };
+
+		for (const string& name : ListPresetNames(agentName)) {
+			const fs::path path = GetPresetSettingsPath(agentName, name);
+			const ForgeSettingsLoadResult loaded = LoadForgeSettings(path);
+
+			string buildName;
+			PresetSummary summary;
+			if (!loaded.ok) {
+				summary = { "invalid", loaded.errors.empty() ? string() : loaded.errors.front() };
+			} else {
+				buildName = BuildNameOrDefault(loaded.value);
+				summary = SummarizeQueue(loaded.value);
+			}
+
+			const bool isDefault = name == defaultPreset;
+
+			output.rows.push_back({ name, summary.kind, buildName, summary.progress, Mark(isDefault) });
+			output.json.push_back({
+				{ "name", name },
+				{ "kind", summary.kind },
+				{ "build", buildName },
+				{ "progress", summary.progress },
+				{ "default", isDefault },
+				{ "path", path.string() },
+			});
 		}
 
 		return output;
@@ -278,6 +334,8 @@ namespace {
 		"Subjects:\n"
 		"  agents            Registered agents; * marks the default for --agent\n"
 		"  stages            Registered training stages\n"
+		"  presets           The agent's presets (main, then the files in presets/) with kind, build and progress;\n"
+		"                    * marks the default for --preset\n"
 		"  builds            The agent's builds, with total timesteps\n"
 		"  segments          The build's segments; * marks the active segment and the ones exported to RLBot\n"
 		"  checkpoints       The segment's checkpoints and autosaves\n"
@@ -288,10 +346,11 @@ namespace {
 		"\n"
 		"Options:\n"
 		"  --agent <name>    Agent to read (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>    Build to read (default: the build in forge_settings.json)\n"
+		"  --build <name>    Build to read (default: the build in the preset's settings file)\n"
 		"  --segment <id>    Segment for `checkpoints` (default: the build's active segment)\n"
 		"  --stage <name>    Stage for `stage-options` (required); filters `segments`\n"
 		"  --file <path>     forge_settings.json that names the default build\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
 		"  --json            Print JSON on stdout and the resolved values on stderr\n";
 
 }
@@ -304,6 +363,8 @@ ListOutput RocketForge::Cli::ListSubject(const string& subject, const CliArgs& a
 		return ListAgents();
 	if (known == "stages")
 		return ListStages();
+	if (known == "presets")
+		return ListPresets(args);
 	if (known == "builds")
 		return ListBuilds(args);
 	if (known == "segments")
@@ -343,9 +404,9 @@ vector<CliCommand> RocketForge::Cli::InspectCommands()
 	CliCommand list;
 	list.name = "list";
 	list.group = "Inspect";
-	list.summary = "Lists agents, stages, builds, segments, checkpoints, stage options, static opponents or imported models";
+	list.summary = "Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents or imported models";
 	list.usage = LIST_USAGE;
-	list.options.valueOptions = { "--agent", "--build", "--segment", "--stage", "--file" };
+	list.options.valueOptions = { "--agent", "--build", "--segment", "--stage", "--file", "--preset" };
 	list.options.switches = { "--json" };
 	list.options.maxPositionals = 1;
 	list.run = RunListCommand;

@@ -1,5 +1,6 @@
 #include "ForgeSettings.h"
 #include "AgentModelPaths.h"
+#include "AppStateFile.h"
 
 #include <nlohmann/json.hpp>
 #include <ForgeDebugger.h>
@@ -63,6 +64,14 @@ namespace RocketForgeTraining {
 		ar.Field("value", value);
 	}
 
+	void RequestedStageSetup::Serialize(GGL::JsonArchive& ar) {
+		ar.Field("targetTotalTimesteps", targetTotalTimesteps);
+		ar.Field("branchName", branchName, std::string("main"));
+		ar.EnumField("versionIncrement", versionIncrement, VERSION_INCREMENT_NAMES);
+		ar.Field("versionOverride", versionOverride);
+		ar.Field("bootstrap", bootstrap);
+	}
+
 	void StageSettings::Serialize(GGL::JsonArchive& ar) {
 		ar.Field("stageName", stageName);
 		ar.Field("targetTotalTimesteps", targetTotalTimesteps);
@@ -79,6 +88,9 @@ namespace RocketForgeTraining {
 		ar.Field("parameterOverrides", parameterOverrides);
 
 		ar.Field("createdSegmentId", createdSegmentId);
+
+		if (ar.IsLoading() || requestedSetup.has_value())
+			ar.Field("requestedSetup", requestedSetup);
 
 		// The old hand-written loader fell back to the legacy key whenever the resulting VALUE
 		// was empty (not only when the primary key was absent) — match that exactly here rather
@@ -240,6 +252,7 @@ namespace RocketForgeTraining {
 		ar.Field("agentName", agentName);
 		ar.Field("buildName", buildName, std::string(GGL::DEFAULT_BUILD_NAME));
 		ar.Field("globals", globals);
+
 		ar.Field("stages", stages);
 	}
 
@@ -270,40 +283,47 @@ namespace RocketForgeTraining {
 		return modelsRoot.parent_path() / "forge_settings.example.json";
 	}
 
-	static fs::path GetAppStatePath() {
+	fs::path GetAppStatePath() {
 		return fs::path(PROJECT_ROOT) / "forge_app_state.json";
 	}
 
-	std::string LoadLastSelectedAgent() {
-		const fs::path path = GetAppStatePath();
-		if (!fs::exists(path))
-			return {};
-
-		std::ifstream fIn(path);
+	json LoadAppStateJson(const fs::path& appStatePath) {
+		std::ifstream fIn(appStatePath);
 		if (!fIn.good())
-			return {};
+			return json::object();
 
-		json j;
+		json state = json::parse(fIn, nullptr, false);
+		return state.is_object() ? state : json::object();
+	}
+
+	void SaveAppStateJson(const fs::path& appStatePath, const json& state) {
 		try {
-			fIn >> j;
-		} catch (...) {
-			return {};
-		}
+			fs::create_directories(appStatePath.parent_path());
+			std::ofstream fOut(appStatePath);
+			if (fOut.good())
+				fOut << state.dump(2);
+		} catch (...) {}
+	}
 
-		return j.value("lastSelectedAgent", std::string());
+	std::string LoadLastSelectedAgent(const fs::path& appStatePath) {
+		const json state = LoadAppStateJson(appStatePath);
+		const auto agent = state.find("lastSelectedAgent");
+
+		return agent != state.end() && agent->is_string() ? agent->get<std::string>() : std::string();
+	}
+
+	std::string LoadLastSelectedAgent() {
+		return LoadLastSelectedAgent(GetAppStatePath());
+	}
+
+	void SaveLastSelectedAgent(const std::string& agentName, const fs::path& appStatePath) {
+		json state = LoadAppStateJson(appStatePath);
+		state["lastSelectedAgent"] = agentName;
+		SaveAppStateJson(appStatePath, state);
 	}
 
 	void SaveLastSelectedAgent(const std::string& agentName) {
-		const fs::path path = GetAppStatePath();
-		try {
-			fs::create_directories(path.parent_path());
-			std::ofstream fOut(path);
-			if (!fOut.good())
-				return;
-			json j;
-			j["lastSelectedAgent"] = agentName;
-			fOut << j.dump(2);
-		} catch (...) {}
+		SaveLastSelectedAgent(agentName, GetAppStatePath());
 	}
 
 	ForgeSettings MakeDefaultForgeSettings(const std::string& agentName, const std::string& stageName) {

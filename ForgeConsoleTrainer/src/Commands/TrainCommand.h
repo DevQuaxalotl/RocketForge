@@ -29,6 +29,7 @@ struct AdHocSegments {
 
 /**
  * Builds the run from loaded settings and one-off flags. Pure: no file access.
+ * --stage replaces the queue with that one stage.
  * Throws CliUsageError for bootstrap flags without --stage, --new together with --from-stage,
  * --keep-run-id without --from-stage, or --from-stage with no source segment.
  */

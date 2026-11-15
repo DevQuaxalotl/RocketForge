@@ -24,7 +24,7 @@ namespace ForgeGUI
 	public:
 		explicit RemoteSyncPanel(const QString& repoRoot, QWidget* parent = nullptr);
 
-		void SetTarget(const QString& agent, const QString& build);
+		void SetTarget(const QString& agent, const QString& build, const QString& preset);
 
 		/** Which syncs may start; the owner derives these from the other runs in progress. */
 		void SetAvailability(bool canPush, bool canPull);
@@ -33,7 +33,7 @@ namespace ForgeGUI
 		void CancelAndWait();
 
 	signals:
-		/** Emitted before anything reads forge_settings.json from disk, so pending UI edits can be saved first. */
+		/** Emitted before anything reads the preset's settings file from disk, so pending UI edits can be saved first. */
 		void FlushSettingsRequested();
 
 		void RunningChanged(bool running, ForgeGUI::RemoteSyncKind kind);
@@ -54,6 +54,7 @@ namespace ForgeGUI
 		QString m_repoRoot;
 		QString m_agent;
 		QString m_build;
+		QString m_preset;
 		bool m_canPush = false;
 		bool m_canPull = false;
 

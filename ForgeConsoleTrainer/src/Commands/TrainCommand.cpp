@@ -7,6 +7,7 @@
 #include "Cli/Confirm.h"
 #include "Cli/ConsoleControl.h"
 
+#include "Settings/ForgePresets.h"
 #include "StageRegistry.h"
 #include "TrainingSetup/VersionManagement.h"
 
@@ -238,8 +239,9 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 	const string stageName = ResolveStage(args, false);
 	const bool adHoc = !stageName.empty();
 
-	// Only the agent's own default file is created from the example template on a first run.
-	if (args.Get("--file").has_value() && !filesystem::exists(settingsPath))
+	// Only the main preset's file is created from the example template on a first run.
+	const bool canCreateFromTemplate = !args.Get("--file").has_value() && ResolvePresetName(args, agentName) == MAIN_PRESET_NAME;
+	if (!canCreateFromTemplate && !filesystem::exists(settingsPath))
 		throw CliUsageError("settings file not found: " + settingsPath.string());
 
 	bool settingsFileExists = false;
@@ -265,10 +267,12 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 		throw CliUsageError("invalid settings in " + settingsPath.string() + ":" + NumberedErrors(errors));
 
 	vector<pair<string, string>> resolved = { { "agent", agentName }, { "build", buildName } };
-	if (adHoc)
+	if (adHoc) {
 		resolved.push_back({ "stage", stageName + " (one-off, settings file not written)" });
-	else
+	} else {
+		resolved.push_back({ "preset", ResolvedPresetLabel(args, agentName) });
 		resolved.push_back({ "settings", settingsPath.string() });
+	}
 
 	PrintResolved(cout, resolved);
 
@@ -297,18 +301,21 @@ vector<CliCommand> RocketForge::Cli::TrainingCommands()
 	CliCommand train;
 	train.name = "train";
 	train.group = "Training";
-	train.summary = "Runs the saved stage queue, or one stage forever";
+	train.summary = "Runs a preset's stage queue, or one stage forever";
 	train.usage =
 		"Usage: ForgeConsoleTrainer [train] [options]\n"
 		"\n"
-		"Runs the agent's saved stage queue from forge_settings.json (created from the example template on first run).\n"
-		"With --stage, trains that one stage forever instead of running the queue.\n"
-		"A queue run records its own progress (created segment ids, completion) in forge_settings.json;\n"
+		"Runs the preset's saved stage queue.\n"
+		"The preset's settings file also names the build. Only the main preset (forge_settings.json)\n"
+		"is created from the example template on first run.\n"
+		"With --stage, trains that one stage forever instead.\n"
+		"A queue run records its own progress (created segment ids, completion) in the preset's own file;\n"
 		"one-off flags and --stage runs never write it.\n"
 		"\n"
 		"Options:\n"
 		"  --agent <name>        Agent to train (default: the GUI-selected agent, else example-agent)\n"
-		"  --file <path>         forge_settings.json to use (relative paths resolve from the working directory)\n"
+		"  --file <path>         Settings file to use instead of the preset's (relative paths resolve from the working directory)\n"
+		"  --preset <name>       Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
 		"  --stage <name>        Train this stage alone, ignoring the queue; continues the stage's newest segment in the build\n"
 		"                        (a new segment if the stage has none)\n"
 		"  --new                 With --stage: start a new segment from scratch instead of continuing\n"
@@ -321,10 +328,10 @@ vector<CliCommand> RocketForge::Cli::TrainingCommands()
 		"\n"
 		"Stopping: the first Ctrl+C saves and stops the whole queue; a second one terminates immediately.\n"
 		"In an interactive terminal, Q saves and stops the queue and S saves and skips the current stage.\n"
-		"On Linux, `kill -USR1 <pid>` skips the current stage.\n"
+		"On Linux, `kill -USR1 <pid>` does the same as S.\n"
 		"\n"
 		"Run `ForgeConsoleTrainer list stages` for the stage names.\n";
-	train.options.valueOptions = { "--agent", "--file", STAGE_OPTION, FROM_STAGE_OPTION };
+	train.options.valueOptions = { "--agent", "--file", "--preset", STAGE_OPTION, FROM_STAGE_OPTION };
 	train.options.switches = { NEW_OPTION, KEEP_RUN_ID_OPTION, "--prune-source", "--preview", "--no-metrics", "--performance-cores" };
 	train.run = RunTrainCommand;
 

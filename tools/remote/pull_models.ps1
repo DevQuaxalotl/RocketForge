@@ -9,21 +9,28 @@
   Safe to run repeatedly.
 
   With no arguments it pulls the entire Bots tree.
-  -Agent pulls that agent's whole Models tree plus forge_settings.json.
+  -Agent pulls that agent's whole Models tree plus the preset's settings file.
   -Agent -TrainingOnly pulls only what the agent's stage queue needs,
   as listed by the built ForgeConsoleTrainer (`sync-manifest`):
-  forge_settings.json first (it names the segments a remote run created),
+  the preset's settings file first (it names the segments a remote run created),
   then the build's metadata, then the queue's segments,
   the lineage's recent-policy and skill-benchmark pools, and the static opponents.
-  It then copies the segment ids the remote run recorded into the local forge_settings.json,
+  It then copies the segment ids the remote run recorded into the local settings file,
   keeping every other local edit.
+
+  The preset is always named explicitly (-Preset, else main) rather than following the GUI's selection,
+  and the settings file is whatever the trainer's `settings-path` reports for it.
 
 .PARAMETER Agent
   Pull only this agent. Required with -TrainingOnly. Default: pull the whole Bots tree.
 
+.PARAMETER Preset
+  Training preset whose settings file and stage queue to pull. Default: main (forge_settings.json).
+  Used with -Agent.
+
 .PARAMETER TrainingOnly
   With -Agent: pull only the files the agent's stage queue needs
-  (three passes: forge_settings.json, build metadata, then the full manifest).
+  (three passes: the preset's settings file, build metadata, then the full manifest).
 
 .PARAMETER TempCheckpoints
   With -TrainingOnly: also pull the newest remote autosave (temp_checkpoints/) of each queue segment,
@@ -38,7 +45,7 @@
   (a later -TempCheckpoints pull brings the newest one back).
 
 .PARAMETER Build
-  Optional build name to pull instead of forge_settings.json's buildName. With -Agent
+  Optional build name to pull instead of the preset's buildName. With -Agent
   alone it narrows the Models pull to that build's folder + builds.json.
 
 .PARAMETER Bucket
@@ -52,12 +59,14 @@
   ./tools/remote/pull_models.ps1
   ./tools/remote/pull_models.ps1 -Agent example-agent
   ./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly
+  ./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -Preset sweep
   ./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -TempCheckpoints
   ./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -TempCheckpoints -AllTempCheckpoints
   ./tools/remote/pull_models.ps1 -Agent example-agent -Build MyBuild
 #>
 param(
     [string]$Agent  = "",
+    [string]$Preset = "",
     [string]$Build  = "",
     [string]$Bucket = "",
     [switch]$TrainingOnly,
@@ -71,7 +80,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 # --stats lines log at INFO by default, below rclone's NOTICE log level, so raise them to NOTICE.
-$RcloneProgress = if ($PlainProgress) { @('--stats', '2s', '--stats-one-line', '--stats-log-level', 'NOTICE') } else { @('-P') }
+# The outer @() keeps a one-element result an array: an if returning @('-P') yields the string '-P', which splats as '-' and 'P'.
+$RcloneProgress = @(if ($PlainProgress) { '--stats', '2s', '--stats-one-line', '--stats-log-level', 'NOTICE' } else { '-P' })
 
 function ConvertTo-BuildFolderName {
     param([string]$Name)
@@ -294,23 +304,28 @@ try {
         throw "ForgeConsoleTrainer.exe not found under out/build. Build the console first (cmake --preset forge, then cmake --build --preset build-console)."
     }
 
-    $modelsRel = (& $exe.FullName models-path --agent $Agent | Select-Object -Last 1).Trim()
+    $modelsRel = ([string](& $exe.FullName models-path --agent $Agent | Select-Object -Last 1)).Trim()
     if ([string]::IsNullOrWhiteSpace($modelsRel)) {
         throw "models-path did not return a Models path for agent '$Agent'."
     }
-    $agentRel    = $modelsRel -replace '/Models$', ''
-    $settingsRel = "$agentRel/forge_settings.json"
-    $botsRelativeModels = $modelsRel -replace '^Bots/', ''
-    $botsRelativeAgent  = $agentRel  -replace '^Bots/', ''
 
-    # forge_settings.json first: it carries createdSegmentId (the segment a remote run created or continued),
+    # Always explicit: without --preset the trainer follows the GUI's selected preset, not main.
+    $presetName = if ([string]::IsNullOrWhiteSpace($Preset)) { "main" } else { $Preset }
+    $settingsRel = ([string](& $exe.FullName settings-path --agent $Agent --preset $presetName | Select-Object -Last 1)).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($settingsRel)) {
+        throw "settings-path did not return a settings file for agent '$Agent' preset '$presetName'."
+    }
+    $botsRelativeModels   = $modelsRel   -replace '^Bots/', ''
+    $botsRelativeSettings = $settingsRel -replace '^Bots/', ''
+
+    # The settings file first: it carries createdSegmentId (the segment a remote run created or continued),
     # which sync-manifest reads to decide what the queue needs. It may not exist remotely yet, so no hard-fail.
     $localSettings = Join-Path $RepoRoot ($settingsRel -replace '/', '\')
     Write-Host "==> Pulling r2:$Bucket/$settingsRel" -ForegroundColor Cyan
     rclone copyto "r2:$Bucket/$settingsRel" $localSettings --update @RcloneProgress
 
     if (-not $TrainingOnly) {
-        $rules = @("+ /$botsRelativeAgent/forge_settings.json")
+        $rules = @("+ /$botsRelativeSettings")
         if ([string]::IsNullOrWhiteSpace($Build)) {
             $rules += "+ /$botsRelativeModels/**"
         }
@@ -330,7 +345,7 @@ try {
         return
     }
 
-    $manifestArgs = @("--agent", $Agent)
+    $manifestArgs = @("--agent", $Agent, "--preset", $presetName)
     if (-not [string]::IsNullOrWhiteSpace($Build)) {
         $manifestArgs += @("--build", $Build)
         Write-Host "==> Using build override '$Build'" -ForegroundColor Cyan
@@ -345,7 +360,7 @@ try {
         $manifestArgs += @("--file", $remoteSettings)
     }
     else {
-        Write-Warning "No remote forge_settings.json for '$Agent'; building the manifest from the local settings."
+        Write-Warning "No remote $settingsRel; building the manifest from the local settings."
     }
 
     try {
@@ -366,7 +381,7 @@ try {
         # The local settings stay on disk when they are newer, so give them the segments the remote run recorded;
         # otherwise the local queue would not treat the pulled segments as its own.
         if ($manifestArgs -contains "--file") {
-            & $exe.FullName merge-segment-ids --agent $Agent --from $remoteSettings
+            & $exe.FullName merge-segment-ids --agent $Agent --preset $presetName --from $remoteSettings
             if ($LASTEXITCODE -ne 0) { throw "merge-segment-ids failed (exit $LASTEXITCODE)." }
         }
     }

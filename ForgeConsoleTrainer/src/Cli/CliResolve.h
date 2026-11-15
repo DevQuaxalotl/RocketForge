@@ -7,10 +7,15 @@
 #include <GigaLearnCPP/SegmentVersioning.h>
 
 #include <filesystem>
+#include <memory>
 #include <ostream>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace RocketForgeTraining {
+	class TrainingBuildLock;
+}
 
 namespace RocketForge::Cli {
 
@@ -29,8 +34,24 @@ std::string ResolveAgentName(const CliArgs& args, const std::string& savedAgent,
 /** ResolveAgentName over the GUI-selected agent and the registered agents. Never writes the selection. */
 std::string ResolveAgent(const CliArgs& args);
 
-/** --file (relative paths resolve from the working directory), else the agent's forge_settings.json. */
-std::filesystem::path ResolveSettingsPath(const CliArgs& args, const std::string& agentName);
+/** Throws CliUsageError when presetName could never name a preset file; whether the file exists is not checked. */
+void RequireValidPresetName(const std::string& presetName, const std::string& agentName);
+
+/**
+ * --preset validated against the agent's presets, else the selected preset, else "main".
+ * Throws CliUsageError for --preset with --file unless allowBoth.
+ * With both, --file is the settings read and the preset file is never opened, so --preset is checked as a name only.
+ */
+std::string ResolvePresetName(const CliArgs& args, const std::string& agentName, bool allowBoth = false);
+
+/** The resolved "preset" value commands print: "(file)" when --file chose the settings, else ResolvePresetName. */
+std::string ResolvedPresetLabel(const CliArgs& args, const std::string& agentName);
+
+/** --file (relative paths resolve from the working directory), else the resolved preset's settings file. allowBoth as in ResolvePresetName. */
+std::filesystem::path ResolveSettingsPath(const CliArgs& args, const std::string& agentName, bool allowBoth = false);
+
+/** --file (relative paths resolve from the working directory), else presetName's settings file. */
+std::filesystem::path SettingsPathForPreset(const CliArgs& args, const std::string& agentName, const std::string& presetName);
 
 /** --stage validated against the registered stages; empty when absent and not required. */
 std::string ResolveStage(const CliArgs& args, bool required);
@@ -46,6 +67,12 @@ GGL::SegmentVersionSummary ResolveSegment(const CliArgs& args, const std::string
 
 /** --checkpoint timesteps, else the newest checkpoint; autosaves count, and a durable checkpoint wins a tie. */
 RocketForgeTraining::ResolvedCheckpoint ResolveCheckpoint(const CliArgs& args, const std::filesystem::path& segmentRoot);
+
+/**
+ * Holds the build's writer lock, so a running trainer or GUI session keeps the build to itself.
+ * Throws CliRuntimeError when the build is in use.
+ */
+std::unique_ptr<RocketForgeTraining::TrainingBuildLock> LockAgentBuild(const std::string& agentName, const std::string& buildName);
 
 /** Prints "name: value" pairs on one line, e.g. "agent: x  build: y  segment: z". */
 void PrintResolved(std::ostream& out, const std::vector<std::pair<std::string, std::string>>& fields);

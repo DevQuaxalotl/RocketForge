@@ -45,18 +45,6 @@ namespace {
 		return target;
 	}
 
-	/** Holds the build's writer lock, so a running trainer or GUI session keeps the build to itself. */
-	unique_ptr<TrainingBuildLock> LockBuild(const BuildTarget& target)
-	{
-		const fs::path buildRoot = BuildStorage(ResolveAgentModelsFolder(target.agentName), target.buildName).BuildRoot();
-
-		try {
-			return make_unique<TrainingBuildLock>(buildRoot);
-		} catch (const runtime_error& error) {
-			throw CliRuntimeError(string("build is in use by a running trainer (") + error.what() + ")");
-		}
-	}
-
 	/**
 	 * The stage the version functions find segments through.
 	 * Scoped to the target build so another build's same-numbered segment is never touched.
@@ -157,8 +145,9 @@ namespace {
 		"Options:\n"
 		"  --segment <id>    Segment to delete (required; see `list segments`)\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>    Build (default: the build in forge_settings.json)\n"
+		"  --build <name>    Build (default: the build in the preset's settings file)\n"
 		"  --file <path>     forge_settings.json that names the default build\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
 		"  --yes             Skip the confirmation (required when stdin is not a terminal)\n"
 		"\n"
 		"Refuses while a trainer holds the build.\n";
@@ -172,8 +161,9 @@ namespace {
 		"  --segment <id>    Segment to prune\n"
 		"  --all             Prune every segment of the build\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>    Build (default: the build in forge_settings.json)\n"
+		"  --build <name>    Build (default: the build in the preset's settings file)\n"
 		"  --file <path>     forge_settings.json that names the default build\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
 		"  --yes             Skip the confirmation (required when stdin is not a terminal)\n"
 		"\n"
 		"Refuses while a trainer holds the build.\n";
@@ -187,8 +177,9 @@ namespace {
 		"  --segment <id>    Segment to export (default: the build's active segment)\n"
 		"  --remove          Remove the segment's RLBot export instead\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>    Build (default: the build in forge_settings.json)\n"
-		"  --file <path>     forge_settings.json that names the default build\n";
+		"  --build <name>    Build (default: the build in the preset's settings file)\n"
+		"  --file <path>     forge_settings.json that names the default build\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n";
 
 	const char* const EXPORT_SUBMITTAL_USAGE =
 		"Usage: ForgeConsoleTrainer export-submittal --out <folder> [options]\n"
@@ -201,8 +192,9 @@ namespace {
 		"  --device <name>   cpu (default; the only device the RLBot bot pack builds) or gpu\n"
 		"  --segment <id>    Segment to package (default: the build's active segment)\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
-		"  --build <name>    Build (default: the build in forge_settings.json)\n"
-		"  --file <path>     forge_settings.json that names the default build\n";
+		"  --build <name>    Build (default: the build in the preset's settings file)\n"
+		"  --file <path>     forge_settings.json that names the default build\n"
+		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n";
 
 }
 
@@ -214,7 +206,7 @@ int RocketForge::Cli::RunDeleteSegmentCommand(const CliArgs& args, bool interact
 	const BuildTarget target = ResolveBuildTarget(args);
 	ResolveSegment(args, target.agentName, target.buildName);
 
-	const unique_ptr<TrainingBuildLock> lock = LockBuild(target);
+	const unique_ptr<TrainingBuildLock> lock = LockAgentBuild(target.agentName, target.buildName);
 
 	// Read again under the lock: a trainer may have written checkpoints before the lock was free.
 	const GGL::SegmentVersionSummary segment = ResolveSegment(args, target.agentName, target.buildName);
@@ -248,7 +240,7 @@ int RocketForge::Cli::RunPruneCommand(const CliArgs& args, bool interactive, ist
 	if (args.Get("--segment").has_value())
 		ResolveSegment(args, target.agentName, target.buildName);
 
-	const unique_ptr<TrainingBuildLock> lock = LockBuild(target);
+	const unique_ptr<TrainingBuildLock> lock = LockAgentBuild(target.agentName, target.buildName);
 
 	vector<PrunePlanEntry> plan = PlanPrune(target, args);
 
@@ -297,7 +289,7 @@ int RocketForge::Cli::RunExportRlbotCommand(const CliArgs& args)
 	ResolveSegment(args, target.agentName, target.buildName);
 
 	// Both directions rewrite segment.json, so they wait for any trainer to release the build.
-	const unique_ptr<TrainingBuildLock> lock = LockBuild(target);
+	const unique_ptr<TrainingBuildLock> lock = LockAgentBuild(target.agentName, target.buildName);
 
 	const GGL::SegmentVersionSummary segment = ResolveSegment(args, target.agentName, target.buildName);
 
@@ -344,7 +336,7 @@ int RocketForge::Cli::RunExportSubmittalCommand(const CliArgs& args)
 vector<CliCommand> RocketForge::Cli::ModelCommands()
 {
 	CliOptionSpec buildOptions;
-	buildOptions.valueOptions = { "--agent", "--build", "--segment", "--file" };
+	buildOptions.valueOptions = { "--agent", "--build", "--segment", "--file", "--preset" };
 
 	CliCommand deleteSegment;
 	deleteSegment.name = "delete-segment";

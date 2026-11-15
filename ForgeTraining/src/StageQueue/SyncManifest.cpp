@@ -20,12 +20,6 @@ namespace RocketForgeTraining {
 			return "/" + path;
 		}
 
-		std::string ParentPath(const std::string& path)
-		{
-			const size_t slash = path.find_last_of('/');
-			return slash == std::string::npos ? std::string() : path.substr(0, slash);
-		}
-
 		// Every queue id plus its parent chain, so lineage-filtered pools sync too.
 		std::vector<std::string> LineageSegmentIds(const BuildStorage& storage, const std::vector<std::string>& queueIds)
 		{
@@ -65,14 +59,13 @@ namespace RocketForgeTraining {
 		SyncManifest manifest;
 
 		const std::string modelsRel = RcloneGlobLiteral(context.modelsRel);
-		const std::string agentRel = ParentPath(modelsRel);
 		const std::string buildRel = modelsRel + "/" + RcloneGlobLiteral(storage.BuildRoot().filename().string());
 		const std::string segmentsRel = buildRel + "/" + BuildStorage::SEGMENTS_FOLDER_NAME;
 		const std::string recentRel = buildRel + "/" + BuildStorage::RECENT_POLICY_VERSIONS_FOLDER_NAME;
 		const std::string benchmarksRel = buildRel + "/" + BuildStorage::SKILL_BENCHMARKS_FOLDER_NAME;
 
 		manifest.metadataPaths = {
-			agentRel + "/forge_settings.json",
+			RcloneGlobLiteral(context.settingsRel),
 			modelsRel + "/" + BuildStorage::BUILD_REGISTRY_FILE_NAME,
 			buildRel + "/" + BuildStorage::BUILD_FILE_NAME,
 			buildRel + "/" + BuildStorage::STATIC_OPPONENTS_FILE_NAME,
@@ -146,6 +139,7 @@ namespace RocketForgeTraining {
 				continue;
 
 			// The whole continue-target must move with the id: a leftover version bump would make the queue plan a new segment.
+			SaveRequestedSetup(entry);
 			FlipBootstrapToContinueExisting(entry, remoteEntry.createdSegmentId);
 			entry.branchName = remoteEntry.branchName;
 			++updated;

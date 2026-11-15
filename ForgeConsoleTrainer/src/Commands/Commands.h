@@ -33,6 +33,13 @@ int RunCreateBotCommand(
 /** The Training group: `train`. */
 std::vector<CliCommand> TrainingCommands();
 
+/** The Training group's preset commands: `reset-progress`. */
+std::vector<CliCommand> PresetCommands();
+
+/** `reset-progress`: confirms, then clears a preset's recorded progress. Exit 2 when it refuses to ask, 1 when declined. */
+int RunResetProgressCommand(const CliArgs& args);
+int RunResetProgressCommand(const CliArgs& args, bool interactive, std::istream& in, std::ostream& out);
+
 /** The Inspect group: `list`. */
 std::vector<CliCommand> InspectCommands();
 
@@ -98,7 +105,7 @@ int RunModelBenchmarkCommand(const CliArgs& args);
  */
 void PrepareModelBenchmarkExportPath(const std::filesystem::path& exportPath);
 
-/** The Script plumbing group: `models-path`, `build-info`, `sync-manifest` and `merge-segment-ids`; stdout is machine-read. */
+/** The Script plumbing group: `models-path`, `settings-path`, `build-info`, `sync-manifest` and `merge-segment-ids`; stdout is machine-read. */
 std::vector<CliCommand> PlumbingCommands();
 
 }

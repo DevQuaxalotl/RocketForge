@@ -90,6 +90,8 @@ const vector<CliCommand>& RocketForge::Cli::AllCommands()
 		vector<CliCommand> table = BotCommands();
 		for (const CliCommand& command : TrainingCommands())
 			table.push_back(command);
+		for (const CliCommand& command : PresetCommands())
+			table.push_back(command);
 		for (const CliCommand& command : InspectCommands())
 			table.push_back(command);
 		for (const CliCommand& command : ModelCommands())

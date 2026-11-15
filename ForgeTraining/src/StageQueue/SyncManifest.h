@@ -40,6 +40,8 @@ namespace RocketForgeTraining {
 	struct SyncManifestContext {
 		/** The agent's Models directory relative to the repo root (see ResolveAgentModelsRelativePath). */
 		std::string modelsRel;
+		/** The run's preset settings file relative to the repo root, with forward slashes. */
+		std::string settingsRel;
 		/** Static-opponent and skill-reference folder globs relative to the repo root (see ListOpponentModelSyncPaths). */
 		std::vector<std::string> staticOpponentGlobs;
 	};

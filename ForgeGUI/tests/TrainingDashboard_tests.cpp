@@ -1,8 +1,10 @@
 #include "test_runner.h"
 #include "MainWindow/mainwindow.h"
 #include "MainWindow/SkillRatingsPanel.h"
+#include "ModelBenchmark/ModelBenchmarkWidget.h"
 #include "VersionManagementDialog.h"
 #include "ParamTesting/ParamTestingWidget.h"
+#include "TrainingSetup/TrainingQueueWidget.h"
 #include "Widgets/AgentComboBox.h"
 #include <GigaLearnInfer/AgentRegistry.h>
 #include <QComboBox>
@@ -12,6 +14,7 @@
 #include <QThread>
 #include "ui_mainwindow.h"
 #include "Widgets/TrainingMonitorWindow.h"
+#include <Settings/ForgePresets.h>
 #include <Storage/BuildStorage.h>
 #include <GigaLearnCPP/Util/Report.h>
 #include <QApplication>
@@ -30,8 +33,180 @@
 using namespace RocketForgeTraining;
 namespace fs = std::filesystem;
 
+namespace {
+    constexpr uint64_t OneMillion = 1000000;
+
+    /**
+     * Two agents whose settings folders live in a temp dir, each with a queue as its main preset,
+     * plus a queue preset "p" on the first.
+     */
+    struct PresetFixture {
+        QTemporaryDir directory;
+        fs::path appStatePath;
+        std::string agentA;
+        std::string agentB;
+
+        explicit PresetFixture(const std::string& label)
+            : agentA("PresetFixture" + label + "A"), agentB("PresetFixture" + label + "B") {
+            ASSERT_TRUE(directory.isValid());
+            const fs::path root(directory.path().toStdString());
+            appStatePath = root / "forge_app_state.json";
+
+            for (const std::string& agentName : {agentA, agentB}) {
+                const fs::path modelsRoot = root / agentName / "Models";
+                fs::create_directories(modelsRoot);
+                AgentRegistry::Register(agentName, [agentName, modelsRoot] {
+                    std::unique_ptr<Agent> agent = std::make_unique<Agent>();
+                    agent->agentName = agentName;
+                    agent->modelPath = modelsRoot;
+                    return agent;
+                });
+                fs::create_directories(GetPresetsFolder(agentName));
+            }
+
+            Save(agentA, MAIN_PRESET_NAME, MakeQueue(agentA, {1}));
+            Save(agentA, "p", MakeQueue(agentA, {3, 7}));
+            Save(agentB, MAIN_PRESET_NAME, MakeQueue(agentB, {5}));
+        }
+
+        static ForgeSettings MakeQueue(const std::string& agentName, const std::vector<uint64_t>& targetsInMillions) {
+            ForgeSettings settings;
+            settings.agentName = agentName;
+
+            for (uint64_t target : targetsInMillions) {
+                StageSettings stage;
+                stage.stageName = "example-ball-chase";
+                stage.targetTotalTimesteps = target * OneMillion;
+                settings.stages.push_back(stage);
+            }
+
+            return settings;
+        }
+
+        static void Save(const std::string& agentName, const std::string& presetName, const ForgeSettings& settings) {
+            std::string error;
+            ASSERT_TRUE(GGL::JsonSaveToFile(settings, GetPresetSettingsPath(agentName, presetName), &error));
+        }
+    };
+
+    std::string ReadBytes(const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        std::ostringstream bytes;
+        bytes << in.rdbuf();
+        return bytes.str();
+    }
+
+    std::vector<uint64_t> QueueTargets(const TrainingQueueWidget& queue) {
+        std::vector<uint64_t> targets;
+        for (const StageSettings& stage : queue.Stages())
+            targets.push_back(stage.targetTotalTimesteps);
+        return targets;
+    }
+}
+
 class TrainingDashboardTests {
 public:
+    /** A window that reads and writes only the fixture's app state, showing the fixture's first agent. */
+    static std::unique_ptr<MainWindow> MakePresetWindow(const PresetFixture& fixture) {
+        const bool loadSettings = false;
+        std::unique_ptr<MainWindow> window(new MainWindow(nullptr, loadSettings));
+        window->m_saveDebounceTimer->stop();
+        window->m_appStatePath = fixture.appStatePath;
+        window->LoadTrainingAgent(QString::fromStdString(fixture.agentA));
+        return window;
+    }
+
+    static void SelectPresetInPicker(MainWindow& window, const QString& presetName) {
+        QComboBox* picker = window.ui->presetCombo;
+        const int index = picker->findData(presetName);
+        ASSERT_TRUE(index >= 0);
+        picker->setCurrentIndex(index);
+    }
+
+    static void PresetSelectionLoadsItsStages() {
+        PresetFixture fixture("Load");
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        const std::vector<uint64_t> mainTargets = {1 * OneMillion};
+        const std::vector<uint64_t> presetTargets = {3 * OneMillion, 7 * OneMillion};
+        ASSERT_EQ(window->CurrentPresetName(), QString("main"));
+        ASSERT_TRUE(QueueTargets(*window->m_queueWidget) == mainTargets);
+
+        SelectPresetInPicker(*window, "p");
+        ASSERT_EQ(window->CurrentPresetName(), QString("p"));
+        ASSERT_TRUE(window->CurrentSettingsPath() == GetPresetSettingsPath(fixture.agentA, "p"));
+        ASSERT_TRUE(QueueTargets(*window->m_queueWidget) == presetTargets);
+        ASSERT_EQ(LoadSelectedPreset(fixture.agentA, fixture.appStatePath), std::string("p"));
+
+        window->SetTrainingActive(true);
+        ASSERT_FALSE(window->ui->presetCombo->isEnabled());
+        window->SetTrainingActive(false);
+        ASSERT_TRUE(window->ui->presetCombo->isEnabled());
+
+        std::cout << "Preset selection checks passed.\n";
+    }
+
+    static void PresetSelectionSurvivesAgentSwitch() {
+        PresetFixture fixture("Switch");
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        const std::vector<uint64_t> otherAgentTargets = {5 * OneMillion};
+        const std::vector<uint64_t> presetTargets = {3 * OneMillion, 7 * OneMillion};
+        SelectPresetInPicker(*window, "p");
+
+        window->LoadTrainingAgent(QString::fromStdString(fixture.agentB));
+        ASSERT_EQ(window->CurrentPresetName(), QString("main"));
+        ASSERT_TRUE(QueueTargets(*window->m_queueWidget) == otherAgentTargets);
+
+        window->LoadTrainingAgent(QString::fromStdString(fixture.agentA));
+        ASSERT_EQ(window->CurrentPresetName(), QString("p"));
+        ASSERT_TRUE(QueueTargets(*window->m_queueWidget) == presetTargets);
+
+        std::cout << "Preset agent-switch checks passed.\n";
+    }
+
+    static void PresetSaveWritesOnlyThatPreset() {
+        PresetFixture fixture("Save");
+        const fs::path mainPath = GetPresetSettingsPath(fixture.agentA, MAIN_PRESET_NAME);
+        const fs::path presetPath = GetPresetSettingsPath(fixture.agentA, "p");
+        const std::string mainBytes = ReadBytes(mainPath);
+
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        SelectPresetInPicker(*window, "p");
+
+        window->ui->metricsCheck->setChecked(!window->ui->metricsCheck->isChecked());
+        const bool metricsEnabled = window->ui->metricsCheck->isChecked();
+        window->FlushPendingSettingsSave();
+
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(presetPath);
+        ASSERT_TRUE(saved.ok);
+        ASSERT_EQ(saved.value.globals.metricsEnabled, metricsEnabled);
+        ASSERT_EQ(saved.value.stages.size(), size_t(2));
+        ASSERT_TRUE(ReadBytes(mainPath) == mainBytes);
+
+        std::cout << "Preset save checks passed.\n";
+    }
+
+    static void PresetSwitchSavesThePendingEdit() {
+        PresetFixture fixture("Pending");
+        const fs::path mainPath = GetPresetSettingsPath(fixture.agentA, MAIN_PRESET_NAME);
+        const fs::path presetPath = GetPresetSettingsPath(fixture.agentA, "p");
+        const std::string mainBytes = ReadBytes(mainPath);
+
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        SelectPresetInPicker(*window, "p");
+
+        window->ui->metricsCheck->setChecked(!window->ui->metricsCheck->isChecked());
+        const bool metricsEnabled = window->ui->metricsCheck->isChecked();
+        ASSERT_TRUE(window->m_saveDebounceTimer->isActive());
+        SelectPresetInPicker(*window, "main");
+
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(presetPath);
+        ASSERT_TRUE(saved.ok);
+        ASSERT_EQ(saved.value.globals.metricsEnabled, metricsEnabled);
+        ASSERT_TRUE(ReadBytes(mainPath) == mainBytes);
+
+        std::cout << "Preset switch pending-save checks passed.\n";
+    }
+
     static void CatalogReuse() {
         QTemporaryDir directory;
         ASSERT_TRUE(directory.isValid());
@@ -146,6 +321,14 @@ public:
         const bool loadSettings = false;
         MainWindow window(nullptr, loadSettings);
         window.m_saveDebounceTimer->stop();
+
+        // The benchmark tab persists its setup once the event loop runs, which this test's layout checks do.
+        QTemporaryDir persistence;
+        ASSERT_TRUE(persistence.isValid());
+        const fs::path persistenceRoot(persistence.path().toStdString());
+        window.m_appStatePath = persistenceRoot / "forge_app_state.json";
+        window.m_modelBenchmarkWidget->m_appStatePath = persistenceRoot / "forge_app_state.json";
+        window.m_modelBenchmarkWidget->m_settingsPath = persistenceRoot / "forge_model_benchmark_settings.json";
 
         const bool savePreference = false;
         window.SetColorsEnabled(true, savePreference);
@@ -321,6 +504,10 @@ int main(int argc, char** argv) {
     try {
         const QString output = app.arguments().size() > 1 ? app.arguments().at(1) : QString();
         TrainingDashboardTests::CatalogReuse();
+        TrainingDashboardTests::PresetSelectionLoadsItsStages();
+        TrainingDashboardTests::PresetSelectionSurvivesAgentSwitch();
+        TrainingDashboardTests::PresetSaveWritesOnlyThatPreset();
+        TrainingDashboardTests::PresetSwitchSavesThePendingEdit();
         TrainingDashboardTests::Run(output);
         std::cout.rdbuf(original);
         std::cout.clear();

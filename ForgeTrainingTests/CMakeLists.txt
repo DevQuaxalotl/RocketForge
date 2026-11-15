@@ -5,6 +5,7 @@ add_executable(ForgeTrainingTests
     AdvancedObsPadded_tests.cpp
     AgentComponentRegistry_tests.cpp
     ForgeSettings_tests.cpp
+    ForgePresets_tests.cpp
     AgentSetupSnapshot_tests.cpp
     AgentSimulation_tests.cpp
     InferenceModelSource_tests.cpp
@@ -104,6 +105,7 @@ add_executable(ForgeTrainingTests
     DebugRenderTarget_tests.cpp
     DebugCommand_tests.cpp
     PlumbingCommands_tests.cpp
+    PresetCommands_tests.cpp
     CreateBotCommand_tests.cpp
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/SimulationAnalysis/SnapshotReplay.cpp
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Cli/ConsoleControl.cpp
@@ -114,6 +116,7 @@ add_executable(ForgeTrainingTests
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Cli/TextTable.cpp
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Cli/CommandTable.cpp
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Commands/PlumbingCommands.cpp
+    ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Commands/PresetCommands.cpp
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Commands/CreateBotCommand.cpp
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Commands/TrainCommand.cpp
     ${CMAKE_SOURCE_DIR}/ForgeConsoleTrainer/src/Commands/ListCommands.cpp

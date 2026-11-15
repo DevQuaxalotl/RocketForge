@@ -153,6 +153,7 @@ private:
 
 	QTimer*       m_notesDebounceTimer = nullptr;
 	QString       m_createdSegmentId;
+	std::optional<RocketForgeTraining::RequestedStageSetup> m_requestedSetup;
 	QString       m_completionPreviewText;
 	QString       m_latestSegmentId;
 	QString       m_latestSegmentBranchName = "main";

@@ -79,6 +79,7 @@ private slots:
 
 private:
     friend class ModelBenchmarkPickerTests;
+    friend class TrainingDashboardTests;
     ModelBenchmarkWidget(QWidget* parent, bool persistSetup);
 
     struct BenchmarkVersionEntry {
@@ -312,6 +313,10 @@ private:
     /** Test widgets must never read or overwrite the user's last-used setup. */
     const bool m_persistSetup;
     std::filesystem::path m_settingsPath;
+
+    /** forge_app_state.json, where a persisting widget records the agent it shows. */
+    std::filesystem::path m_appStatePath = RocketForgeTraining::GetAppStatePath();
+
     bool m_loadingPersistedSetup = false;
     bool m_hasLastResult = false;
     QString m_loadedAgentName;

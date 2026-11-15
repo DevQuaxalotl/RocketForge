@@ -65,6 +65,7 @@ namespace {
 	{
 		SyncManifestContext context;
 		context.modelsRel = MODELS_REL;
+		context.settingsRel = "Bots/test-bot/TestAgent/forge_settings.json";
 		context.staticOpponentGlobs = { NEXTO_REL };
 		return context;
 	}
@@ -208,6 +209,25 @@ TEST(SyncManifest, StaticOpponents_AppearAsFolderGlobs)
 	SyncManifest manifest = BuildSyncManifest(s, storage, NullInspector(), TestContext());
 
 	ASSERT_TRUE(Contains(manifest.folderGlobs, NEXTO_REL + "/**"));
+
+	fs::remove_all(root);
+}
+
+TEST(SyncManifest, ListsThePresetsOwnSettingsFile)
+{
+	ForgeSettings s;
+	s.stages = { ContinueStage("score", "v1.01") };
+
+	fs::path root = TempManifestStorageRoot("preset_settings");
+	BuildStorage storage(root, "V1");
+
+	SyncManifestContext context = TestContext();
+	context.settingsRel = "Bots/test-bot/TestAgent/presets/p.json";
+
+	SyncManifest manifest = BuildSyncManifest(s, storage, NullInspector(), context);
+
+	ASSERT_TRUE(Contains(manifest.metadataPaths, "Bots/test-bot/TestAgent/presets/p.json"));
+	ASSERT_FALSE(Contains(manifest.metadataPaths, "Bots/test-bot/TestAgent/forge_settings.json"));
 
 	fs::remove_all(root);
 }
@@ -424,6 +444,11 @@ TEST(MergeRecordedSegmentIds, AdoptsRemoteSegmentAndKeepsLocalEdits)
 	ASSERT_EQ(merged.branchName, "side");
 	ASSERT_EQ(merged.targetTotalTimesteps, 5000u);
 	ASSERT_EQ(merged.versionNotes, "local notes");
+
+	ASSERT_TRUE(merged.requestedSetup.has_value());
+	EXPECT_EQ(merged.requestedSetup->bootstrap.mode, BootstrapConfig::Mode::New);
+	EXPECT_EQ(merged.requestedSetup->versionIncrement, VersionIncrement::Minor);
+	EXPECT_EQ(merged.requestedSetup->branchName, "main");
 }
 
 TEST(MergeRecordedSegmentIds, LeavesEntriesTheRemoteCannotVouchFor)

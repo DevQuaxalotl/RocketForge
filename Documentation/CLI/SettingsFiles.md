@@ -1,15 +1,17 @@
 # Settings files
 
-The console trainer reads four JSON files.
+The console trainer reads four kinds of JSON file, and reads the GUI's selected preset from a fifth.
 ForgeGUI reads and writes the same files, so you can edit them by hand, with the GUI, or both.
 The commands that use them are in the [console trainer guide](ConsoleTrainer.md).
 
 | File | Location | Read by |
 |---|---|---|
-| `forge_settings.json` | `Bots/<bot>/<Agent>/forge_settings.json`, next to the agent's `Models/` folder | `train` and every command that resolves a default build |
+| `forge_settings.json` | `Bots/<bot>/<Agent>/forge_settings.json`, next to the agent's `Models/` folder; the `main` preset | `train` and every command that resolves a default build |
+| `presets/<name>.json` | `Bots/<bot>/<Agent>/presets/<name>.json`; same format as `forge_settings.json` | The same commands, with `--preset <name>` |
 | `forge_debug_settings.json` | `Bots/<bot>/<Agent>/forge_debug_settings.json`, next to `forge_settings.json` | `debug` |
 | `forge_model_benchmark_settings.json` | The repository root | `model-benchmark` |
 | `static_opponents.json` | `Bots/<bot>/<Agent>/Models/<BuildFolder>/static_opponents.json` | `train`, `debug --opponent`, `list static-opponents` |
+| `forge_app_state.json` | The repository root | Every command that resolves a default agent or preset (read only) |
 
 Some rules apply to all of them:
 
@@ -27,10 +29,25 @@ Some rules apply to all of them:
 - **Values come from `list`.**
   The last column of each table names the `list` command that prints the legal values.
 
+## Presets
+
+A preset is one complete training setup for an agent: the build, the global switches, and a stage queue.
+The agent's own `forge_settings.json` is the preset named `main`.
+Every other preset is a file in the agent's `presets/` folder, and the file name without `.json` is its name.
+A preset name uses letters, digits, spaces, `_`, `-` and `.`, and can't be empty, `.` or `..`, or end in `.json`.
+All presets use the format described under `forge_settings.json` below, so a preset is a copy of a queue file under another name.
+`list presets` prints the names, and `--preset <name>` picks one in every command that reads a settings file.
+
+Only `main` is created from the example template on first run; a preset file is always written by you or by the GUI.
+Each preset records its own progress, so a queue resumes from its own file.
+`--preset` defaults to the preset last selected in the GUI, kept per agent under `selectedPresets` in `forge_app_state.json`
+(`{ "selectedPresets": { "example-agent": "optimizer-test" } }`), and to `main` when none is selected or its file is gone.
+
 ## `forge_settings.json`
 
 The agent's training setup: the build it trains, global switches, and the queue of stages `train` runs.
 `train --file <path>` reads a different copy; the agent's `forge_settings.example.json` is the template the first run copies.
+Every preset file has this format.
 
 A minimal two-stage queue (the file takes no comments, so the notes follow the block):
 
@@ -101,6 +118,7 @@ A minimal two-stage queue (the file takes no comments, so the notes follow the b
 | `bootstrap` | How the queue's first stage picks its starting point. Ignored on later stages. | Object, below | `new` | |
 | `parameterOverrides` | Reward weights or hyperparameters replaced after the stage builds its defaults. | Array of `{ kind, group, name, value }`; `kind` is `rewardWeight` or `hyperparameter` | none | |
 | `createdSegmentId` | The segment this entry created or continues. The runner fills it in; edit it only to point the entry at another segment. | Segment id, or empty | empty | `list segments` |
+| `requestedSetup` | Runner bookkeeping: the entry's `targetTotalTimesteps`, `branchName`, `versionIncrement`, `versionOverride` and `bootstrap` as you set them, saved before a run rewrites them to record its progress. Resetting the progress, or finishing the queue, puts them back and removes it. | Object | none | |
 
 ### `stages[].bootstrap`
 
@@ -325,10 +343,12 @@ Training fails when no entry can be resolved.
 
 ## Where these files meet the CLI
 
-- `train` reads `forge_settings.json`, and, for static opponents, `static_opponents.json`.
+- `train` reads the resolved preset's settings file (`forge_settings.json` for `main`), and, for static opponents, `static_opponents.json`.
+- Every command that resolves a default agent or preset reads `forge_app_state.json`; none writes it.
 - `debug` reads `forge_debug_settings.json`, and `static_opponents.json` for `--opponent`.
 - `model-benchmark` reads `forge_model_benchmark_settings.json`.
-- `models-path`, `build-info`, `sync-manifest` and `merge-segment-ids` read `forge_settings.json` for the build and its queue.
-  `merge-segment-ids --from <path>` copies the `createdSegmentId` values of a remote run's copy of `forge_settings.json` into the local file
+- `build-info`, `sync-manifest` and `merge-segment-ids` read the preset's settings file for the build and its queue.
+  `models-path` takes no `--preset` and reads no settings file, and `settings-path` only prints the preset's settings file path.
+  `merge-segment-ids --from <path>` copies the `createdSegmentId` values of a remote run's copy of the file into the local file
   and leaves your other edits alone.
 - The model and build folders themselves are described in `CLAUDE.md` under "Model / Build Storage".

@@ -5,12 +5,15 @@
 #include <QMap>
 #include <QSet>
 #include <QString>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <ParamTesting/ParamTesting.h>
 #include "RemoteSync/RemoteSyncCommand.h"
 #include "RewardVisualizer/TrainingLogParser.h"
+#include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "Settings/ForgeDebugSettings.h"
 
@@ -35,6 +38,7 @@ class VersionManagementDialog;
 class TrainingMonitorWindow;
 class SkillRatingsPanel;
 struct TrainingMonitorSnapshot;
+class QAction;
 class QCheckBox;
 class QCloseEvent;
 class QEvent;
@@ -69,7 +73,7 @@ class QTimer;
  *
  * The member functions are defined across several files, one per section below:
  *   mainwindow.cpp                    window construction, theme, window events, training monitor, log panel
- *   MainWindowSettings.cpp            agent/build selection and settings persistence
+ *   MainWindowSettings.cpp            agent/build/preset selection and settings persistence
  *   MainWindowRunControl.cpp          queue training and debug render runs, and locking other tabs while one is active
  *   MainWindowParamTestingPreview.cpp showing a Param Testing run in the Training tab
  *   MainWindowDashboard.cpp           the live stats cards, log event routing, and ETA tracking
@@ -82,6 +86,12 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow();
 
+    /** The Training tab's preset for the current agent: "main" or a file in its presets folder. */
+    QString CurrentPresetName() const;
+
+    /** The settings file of the current agent's selected preset; every queue load, save and run uses it. */
+    std::filesystem::path CurrentSettingsPath() const;
+
 protected:
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
@@ -93,6 +103,11 @@ private slots:
     void OnNewBuildClicked();
     void OnNewBotClicked();
     void OnRenameBuildClicked();
+    void OnPresetChanged();
+    void OnNewPresetClicked();
+    void OnDuplicatePresetClicked();
+    void OnRenamePresetClicked();
+    void OnDeletePresetClicked();
     void OnQueueChanged();
     void OnPruneToggleClicked(bool checked);
     void OnStaticOpponentsClicked();
@@ -154,6 +169,27 @@ private:
     /**************** Settings (MainWindowSettings.cpp) ****************/
     void LoadOrCreateForgeSettings();
     RocketForgeTraining::ForgeSettings BuildForgeSettingsFromUI() const;
+
+    /** Saves any pending edit, then shows agentName with its selected preset and records it as the selected agent. */
+    void LoadTrainingAgent(const QString& agentName);
+
+    /** Reads the current agent's selected preset from the app state and loads it. */
+    void LoadSelectedPresetForAgent();
+
+    /** Saves any pending edit to the current preset, then shows presetName. */
+    void SelectPreset(const QString& presetName);
+
+    /** Records presetName as the agent's selected preset and loads it, without saving the preset shown before. */
+    void ShowPreset(const QString& presetName);
+
+    void RefreshPresetCombo();
+
+    /** Enables the preset picker and queue editing for the active run state and the preset's kind. */
+    void UpdatePresetControls();
+
+    /** Asks for a preset name; false when the user cancels or leaves it empty. */
+    bool AskPresetName(const QString& title, const QString& initialName, QString* presetName);
+
     QString CurrentBuildName() const;
     void RefreshBuildCombo(const QString& preferredBuild = {});
     void UpdateStaticOpponentsButtonText();
@@ -249,6 +285,13 @@ private:
     std::vector<RocketForgeTraining::StageSettings> m_savedParamTestingQueueStages;
 
     QString m_currentAgent;
+    QString m_currentPreset = QString::fromStdString(RocketForgeTraining::MAIN_PRESET_NAME);
+
+    /** forge_app_state.json, which holds the selected agent and each agent's selected preset. */
+    std::filesystem::path m_appStatePath = RocketForgeTraining::GetAppStatePath();
+
+    QAction* m_renamePresetAction = nullptr;
+    QAction* m_deletePresetAction = nullptr;
 
     bool    m_stopRequested = false;
     bool    m_closeAfterTraining = false;

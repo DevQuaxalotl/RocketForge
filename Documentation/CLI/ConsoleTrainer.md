@@ -43,6 +43,7 @@ These names mean the same thing in every command that takes them.
 | `--stage <name>` | Training stage. |
 | `--checkpoint <ts>` | Checkpoint timesteps within the resolved segment. |
 | `--file <path>` | `forge_settings.json` to read instead of the agent's. |
+| `--preset <name>` | Preset whose settings file to read: `main` (the agent's `forge_settings.json`) or a file in the agent's `presets/` folder. Giving it with `--file` is a usage error. |
 | `--out <path>` | Where a command writes its output. |
 | `--yes` | Skip a confirmation. |
 | `--json` | Machine-readable output on stdout. |
@@ -54,11 +55,16 @@ Defaults are read-only: the CLI never writes `forge_app_state.json`.
 | Option | Default |
 |---|---|
 | `--agent` | The agent last selected in the GUI (`forge_app_state.json`), else `example-agent`. |
-| `--build` | The `buildName` in the agent's `forge_settings.json`; empty means the build named `V1`. |
+| `--preset` | The agent's preset last selected in the GUI (`forge_app_state.json`), else `main`; a selected preset whose file is gone counts as `main`. |
+| `--build` | The `buildName` in the resolved preset's settings file; empty means the build named `V1`. |
 | `--segment` | The build's active segment, for commands that need one. |
 | `--checkpoint` | The newest checkpoint. |
 
-Pass `--agent` explicitly in scripts, so a GUI selection can't change what they do.
+Pass `--agent` and `--preset` explicitly in scripts, so a GUI selection can't change what they do.
+
+A `--preset` value must name a preset that `list presets` shows.
+Anything else, including a path such as `../x` or a file name such as `main.json`, fails with a usage error that points at `list presets`.
+`settings-path`, and `sync-manifest` with `--file`, never open the preset file, so they check only that the value is a valid preset name.
 
 ### What every command prints
 
@@ -68,7 +74,11 @@ Before a command acts, it prints the values it resolved, for example:
 agent: example-agent  build: PreReleaseTesting  segment: v1.07
 ```
 
-Commands whose stdout is read by a program (`list --json`, `export-rlbot`, `export-submittal` and the four plumbing commands) print this line on stderr instead,
+Commands that read a preset's settings file (`train`, `reset-progress`, `build-info` and `merge-segment-ids`)
+also print `preset: <name>`, or `preset: (file)` when `--file` chose it.
+`sync-manifest` always prints `preset: <name>`, since the preset names the file it lists even when `--file` is read.
+
+Commands whose stdout is read by a program (`list --json`, `export-rlbot`, `export-submittal` and the five plumbing commands) print this line on stderr instead,
 and leave stdout untouched.
 
 ### Errors and exit codes
@@ -93,18 +103,20 @@ list: unknown agent 'exmple-agent'. Did you mean: example-agent? Run `ForgeConso
 Command-line flags are one-off.
 They never write to any JSON file, so a `--no-metrics` or `--stage` run leaves your saved setup alone.
 
-A normal queue run is different: it records its own progress in `forge_settings.json`,
+A normal queue run is different: it records its own progress in the preset's own settings file
+(`forge_settings.json` for `main`),
 namely the segment id each stage created, targets that a skip rewrote, and the reset on completion.
 Remote training depends on that record (see `merge-segment-ids` below).
-`train --stage`, `--new` and `--from-stage` never touch `forge_settings.json`.
+`train --stage`, `--new` and `--from-stage` never touch the settings file.
 
 ## Commands
 
 | Group | Command | What it does |
 |---|---|---|
 | Bots | `create-bot` | Creates a new bot from ExampleBot. |
-| Training | `train` | Runs the saved stage queue, or one stage forever. |
-| Inspect | `list` | Lists agents, stages, builds, segments, checkpoints, stage options, static opponents or imported models. |
+| Training | `train` | Runs a preset's stage queue, or one stage forever. |
+| Training | `reset-progress` | Clears a preset's recorded progress so the next run starts it over. |
+| Inspect | `list` | Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents or imported models. |
 | Models | `delete-segment`, `prune` | Deletes a segment, or all but the newest checkpoint of a segment or build. |
 | Models | `export-rlbot` | Exports a segment into an RLBot folder, or removes the export. |
 | Models | `export-submittal` | Packages a segment for Bob the Bot Builder. |
@@ -114,7 +126,7 @@ Remote training depends on that record (see `merge-segment-ids` below).
 | Debug & analysis | `action-trace` | Traces a policy's actions to CSV. |
 | Benchmarking | `training-benchmark` | Measures training speed with timing buckets. |
 | Benchmarking | `model-benchmark` | Plays models against each other and exports the GUI workbook. |
-| Script plumbing | `models-path`, `build-info`, `sync-manifest`, `merge-segment-ids` | Small commands the remote-training scripts call. |
+| Script plumbing | `models-path`, `settings-path`, `build-info`, `sync-manifest`, `merge-segment-ids` | Small commands the remote-training scripts call. |
 | Help | `help [command]`, `--help`, `<command> --help` | Prints help. |
 
 ## Stop and skip
@@ -127,7 +139,7 @@ While `train` runs:
 | Second Ctrl+C | Terminates immediately, without waiting for the save. |
 | `Q` | Saves and stops the queue (interactive terminal only). |
 | `S` | Saves and skips the current stage, then continues with the next queued stage (interactive terminal only). |
-| `kill -USR1 <pid>` | Skips the current stage, like `S`, for runs with no keyboard. Linux only. In Docker, use `docker kill -s USR1 CONTAINER`; the entrypoint forwards it to the trainer. |
+| `kill -USR1 <pid>` | Does the same as `S`, for runs with no keyboard. Linux only. In Docker, use `docker kill -s USR1 CONTAINER`; the entrypoint forwards it to the trainer. |
 
 The same first-signal stop works in Docker: `docker stop -t 60 CONTAINER` sends SIGTERM, which the entrypoint forwards.
 On Windows, closing the console window, logging off or shutting down requests the same stop and then waits up to about 4.5 seconds for the save,
@@ -164,21 +176,25 @@ Afterwards re-configure (cmake --preset forge) and rebuild before using the new 
 
 #### `train`
 
-Runs the saved stage queue, or one stage on its own.
-The queue is the `stages` list in the agent's `forge_settings.json` ([Settings files](SettingsFiles.md#forge_settingsjson)).
+Runs a preset's stage queue, or one stage on its own.
+The queue is the `stages` list in the preset's settings file ([Settings files](SettingsFiles.md#forge_settingsjson)).
+The same file names the build, so the default build is the resolved preset's `buildName`.
 Flags such as `--no-metrics` and `--performance-cores` apply to this run only.
 
 ```text
 Usage: ForgeConsoleTrainer [train] [options]
 
-Runs the agent's saved stage queue from forge_settings.json (created from the example template on first run).
-With --stage, trains that one stage forever instead of running the queue.
-A queue run records its own progress (created segment ids, completion) in forge_settings.json;
+Runs the preset's saved stage queue.
+The preset's settings file also names the build. Only the main preset (forge_settings.json)
+is created from the example template on first run.
+With --stage, trains that one stage forever instead.
+A queue run records its own progress (created segment ids, completion) in the preset's own file;
 one-off flags and --stage runs never write it.
 
 Options:
   --agent <name>        Agent to train (default: the GUI-selected agent, else example-agent)
-  --file <path>         forge_settings.json to use (relative paths resolve from the working directory)
+  --file <path>         Settings file to use instead of the preset's (relative paths resolve from the working directory)
+  --preset <name>       Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
   --stage <name>        Train this stage alone, ignoring the queue; continues the stage's newest segment in the build
                         (a new segment if the stage has none)
   --new                 With --stage: start a new segment from scratch instead of continuing
@@ -191,14 +207,14 @@ Options:
 
 Stopping: the first Ctrl+C saves and stops the whole queue; a second one terminates immediately.
 In an interactive terminal, Q saves and stops the queue and S saves and skips the current stage.
-On Linux, `kill -USR1 <pid>` skips the current stage.
+On Linux, `kill -USR1 <pid>` does the same as S.
 
 Run `ForgeConsoleTrainer list stages` for the stage names.
 ```
 
 `--preview` resolves everything and prints one line per queue entry, then exits without creating or changing anything in storage.
 A queue run starts from the saved setup, so edit the file (or the GUI queue) to change what it trains.
-`--stage S` is the quick-test path: it never reads the queue and never writes `forge_settings.json`.
+`--stage S` is the quick-test path: it never reads the queue and never writes the settings file.
 Its segment rules:
 
 | Flags | Segment trained |
@@ -209,6 +225,35 @@ Its segment rules:
 
 `--keep-run-id` is valid only with `--from-stage`.
 Stopping and skipping are covered under [Stop and skip](#stop-and-skip).
+
+#### `reset-progress`
+
+Clears the progress a preset has recorded in its settings file, so the next `train` starts it over.
+It prints the resolved values and what it will clear, then asks `Continue? [y/N]`.
+Trained segments stay in the build; only the preset file changes.
+
+```text
+Usage: ForgeConsoleTrainer reset-progress [--agent <name>] [--preset <name> | --file <path>] [--yes]
+
+Clears the progress a preset has recorded in its settings file, so the next `train` starts it over.
+Every entry's recorded segment is forgotten, and each entry goes back to the start, branch and target it had before the queue ran.
+Trained segments stay in the build, and the preset's other settings are untouched.
+Confirms first, and refuses without --yes when stdin is not a terminal.
+Refused while a trainer holds the build.
+
+Options:
+  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
+  --file <path>     Settings file to use instead of the preset's (relative paths resolve from the working directory)
+  --yes             Skip the confirmation
+```
+
+It lists each entry with a recorded segment (`<n>. <stage>  <segment id>`), clears every `createdSegmentId`,
+and puts back each entry's `requestedSetup` ([Settings files](SettingsFiles.md#stages)).
+An entry recorded before entries kept a `requestedSetup` goes back to branch `main`, and the first entry to starting from scratch.
+When nothing is recorded it prints `Nothing to reset.` and exits 0 without asking.
+Without a terminal on stdin and without `--yes`, it refuses and exits with code 2; declining exits 1.
+It also refuses while a trainer holds the build.
 
 ### Inspect
 
@@ -223,6 +268,8 @@ Usage: ForgeConsoleTrainer list <subject> [options]
 Subjects:
   agents            Registered agents; * marks the default for --agent
   stages            Registered training stages
+  presets           The agent's presets (main, then the files in presets/) with kind, build and progress;
+                    * marks the default for --preset
   builds            The agent's builds, with total timesteps
   segments          The build's segments; * marks the active segment and the ones exported to RLBot
   checkpoints       The segment's checkpoints and autosaves
@@ -233,10 +280,11 @@ Subjects:
 
 Options:
   --agent <name>    Agent to read (default: the GUI-selected agent, else example-agent)
-  --build <name>    Build to read (default: the build in forge_settings.json)
+  --build <name>    Build to read (default: the build in the preset's settings file)
   --segment <id>    Segment for `checkpoints` (default: the build's active segment)
   --stage <name>    Stage for `stage-options` (required); filters `segments`
   --file <path>     forge_settings.json that names the default build
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
   --json            Print JSON on stdout and the resolved values on stderr
 ```
 
@@ -252,6 +300,10 @@ v1.04  example-ball-chase  main      10006528   1            20260830-183635
 ```
 
 - `list agents` marks the default with `*`; `list builds` shows each build's total timesteps.
+- `list presets` shows `main` first, then each file in the agent's `presets/` folder, and marks the default for `--preset` with `*`.
+  `kind` is `queue`, and `build` is the build the file names (the default build when it names none).
+  `progress` is `<recorded>/<entries> entries`, counting the entries that have recorded a segment.
+  A file that fails to load shows `invalid` as its kind and the first error as its progress; `--json` rows add the file's `path`.
 - `list segments` marks the build's `active` segment and the ones that have an RLBot export on disk (`exported`).
 - `list stage-options --stage S` is the source of the values `debug --state-setter` and `--team-size` take.
   The state-setter index counts the active (non-zero-weight) state setters from 0 and is what `forceStateSetterIndex` stores.
@@ -276,8 +328,9 @@ Permanently deletes one segment, its checkpoints and its RLBot export. Asks to c
 Options:
   --segment <id>    Segment to delete (required; see `list segments`)
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
-  --build <name>    Build (default: the build in forge_settings.json)
+  --build <name>    Build (default: the build in the preset's settings file)
   --file <path>     forge_settings.json that names the default build
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
   --yes             Skip the confirmation (required when stdin is not a terminal)
 
 Refuses while a trainer holds the build.
@@ -300,8 +353,9 @@ Options:
   --segment <id>    Segment to prune
   --all             Prune every segment of the build
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
-  --build <name>    Build (default: the build in forge_settings.json)
+  --build <name>    Build (default: the build in the preset's settings file)
   --file <path>     forge_settings.json that names the default build
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
   --yes             Skip the confirmation (required when stdin is not a terminal)
 
 Refuses while a trainer holds the build.
@@ -324,8 +378,9 @@ Options:
   --segment <id>    Segment to export (default: the build's active segment)
   --remove          Remove the segment's RLBot export instead
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
-  --build <name>    Build (default: the build in forge_settings.json)
+  --build <name>    Build (default: the build in the preset's settings file)
   --file <path>     forge_settings.json that names the default build
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
 ```
 
 Both directions take the build lock, so they refuse while a trainer holds the build.
@@ -348,8 +403,9 @@ Options:
   --device <name>   cpu (default; the only device the RLBot bot pack builds) or gpu
   --segment <id>    Segment to package (default: the build's active segment)
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
-  --build <name>    Build (default: the build in forge_settings.json)
+  --build <name>    Build (default: the build in the preset's settings file)
   --file <path>     forge_settings.json that names the default build
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
 ```
 
 ### Debug and analysis
@@ -382,6 +438,7 @@ Options:
   --episode-seconds <f>    End each episode after this much game time
   --speed <f>              Game speed, e.g. 2 for double speed
   --file <path>            forge_settings.json that names the default build
+  --preset <name>          Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
 
 Press 'q' to quit (it works while the viewer has focus).
 ```
@@ -420,11 +477,12 @@ The result is saved in the segment folder, where the GUI loads it.
 
 Options:
   --agent <name>       Agent to analyse (default: the GUI-selected agent, else example-agent)
-  --build <name>       Build to analyse (default: the build named by forge_settings.json)
+  --build <name>       Build to analyse (default: the build named by the preset's settings file)
   --segment <id>       Segment to analyse (default: the build's active segment; see `list segments`)
   --stage <name>       Stage to analyse on (default: the segment's trained stage)
   --timesteps <n>      Timesteps per team size (default: the stage's batch size)
   --file <path>        forge_settings.json that names the default build
+  --preset <name>      Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
 ```
 
 #### `action-trace`
@@ -440,10 +498,11 @@ The setup and checkpoint come from the resolved segment unless --setup and --che
 
 Options:
   --agent <name>           Agent to trace (default: the GUI-selected agent, else example-agent)
-  --build <name>           Build to trace (default: the build named by forge_settings.json)
+  --build <name>           Build to trace (default: the build named by the preset's settings file)
   --segment <id>           Segment to trace (default: the build's active segment; see `list segments`)
   --checkpoint <ts>        Checkpoint timesteps within the segment (default: newest; see `list checkpoints`)
   --file <path>            forge_settings.json that names the default build
+  --preset <name>          Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
   --setup <path>           training_setup.json or agent_setup JSON source, instead of the segment's
   --checkpoint-path <path> Folder containing POLICY.lt, instead of the segment's checkpoint
   --out <path>             CSV output path (default: action_trace.csv)
@@ -549,6 +608,23 @@ Options:
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
 ```
 
+#### `settings-path`
+
+Prints a preset's settings file, relative to the repository root with forward slashes, as the only line on stdout.
+A script can ask for it before the file has been synced, so it needs no settings file to exist,
+and checks `--preset` only as a name.
+
+```text
+Usage: ForgeConsoleTrainer settings-path [--agent <name>] [--preset <name>]
+
+Prints the preset's settings file relative to the repo root, as the only line on stdout.
+Needs no settings file: --preset is checked as a name only, since the file may not have arrived yet.
+
+Options:
+  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
+```
+
 #### `build-info`
 
 Prints `KEY=VALUE` lines the push scripts read.
@@ -563,43 +639,58 @@ then one STATIC_OPPONENT_<i> line per opponent model folder outside the build.
 
 Options:
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
-  --build <name>    Build (default: the build in forge_settings.json)
-  --file <path>     forge_settings.json to read (default: the agent's; it must exist)
+  --build <name>    Build (default: the build in the preset's settings file)
+  --file <path>     Settings file to read instead of the preset's (it must exist)
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
 ```
 
 #### `sync-manifest`
 
 Prints the rclone filter list that push, pull and pod seeding copy.
+It lists the preset's own settings file in place of a fixed `forge_settings.json`.
 A queue's autosaves under `temp_checkpoints/` are left out of the default list and listed by `--temp-checkpoints`.
+
+`sync-manifest` is the one command that accepts `--file` together with `--preset`:
+`--file` is the copy to read, such as a pulled remote copy, and `--preset` names the file the list includes.
+That preset file is never opened, and may so far exist only on the remote, so `--preset` is then checked as a name only.
 
 ```text
 Usage: ForgeConsoleTrainer sync-manifest [options]
 
-Prints an rclone filter list on stdout of the files the build's stage queue needs (for push, pull and pod seed).
+Prints an rclone filter list on stdout of the files a preset's run needs (for push, pull and pod seed):
+the preset's own settings file, build and segment metadata, every segment of the stage queue,
+their pools, and the static opponents.
 
 Options:
   --agent <name>        Agent (default: the GUI-selected agent, else example-agent)
-  --build <name>        Build to list, taken as given (default: the build in forge_settings.json)
-  --file <path>         forge_settings.json to read (default: the agent's; it must exist)
+  --build <name>        Build to list, taken as given (default: the build in the settings file)
+  --preset <name>       Preset whose settings file the list names: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
+  --file <path>         Settings file to read instead of the preset's, such as a pulled remote copy (it must exist).
+                        Combines with --preset, unlike every other command: the list still names the preset's file,
+                        and --preset is checked as a name only, since that file is not read
   --metadata-only       List only build and segment metadata
   --temp-checkpoints    List only the queue segments' autosaves (temp_checkpoints/)
 ```
 
 #### `merge-segment-ids`
 
-After pulling a remote run's `forge_settings.json`, adopts the segment ids it recorded.
+After pulling a remote run's copy of a preset's settings file, adopts the segment ids it recorded into the local preset file named by `--preset`.
 Every other local edit to the queue stays.
+
+An entry adopts a recorded id when the remote entry at the same index runs the same stage.
+It prints `Adopted <n> recorded segment id(s) into <path>`.
 
 ```text
 Usage: ForgeConsoleTrainer merge-segment-ids --from <path> [options]
 
-Copies the segment ids recorded in another copy of the agent's settings (a remote run's)
-into the local forge_settings.json, keeping every other local edit.
+Copies the segment ids recorded in another copy of a preset's settings (a remote run's)
+into the local preset's settings file, keeping every other local edit.
 
 Options:
   --from <path>     Settings file whose recorded segment ids are adopted (required)
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
-  --file <path>     Local forge_settings.json to update (default: the agent's)
+  --file <path>     Local settings file to update instead of the preset's
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
 ```
 
 ### Help
@@ -618,10 +709,11 @@ Bots:
   create-bot          Creates a new bot from ExampleBot
 
 Training:
-  train               Runs the saved stage queue, or one stage forever
+  train               Runs a preset's stage queue, or one stage forever
+  reset-progress      Clears a preset's recorded progress so the next run starts it over
 
 Inspect:
-  list                Lists agents, stages, builds, segments, checkpoints, stage options, static opponents or imported models
+  list                Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents or imported models
 
 Models:
   delete-segment      Permanently deletes a segment and its checkpoints
@@ -641,9 +733,10 @@ Benchmarking:
 
 Script plumbing:
   models-path         Prints the agent's Models directory relative to the repo root
+  settings-path       Prints the preset's settings file relative to the repo root
   build-info          Prints KEY=VALUE lines describing the build (folder, Models path, start segment, image tag)
-  sync-manifest       Prints an rclone filter list of the files the build's stage queue needs (for push/pull/seed)
-  merge-segment-ids   Copies the segment ids recorded in another settings file (--from) into the local forge_settings.json
+  sync-manifest       Prints an rclone filter list of the files a preset's run needs (for push/pull/seed)
+  merge-segment-ids   Copies the segment ids recorded in another settings file (--from) into the local preset's file
 
 Help:
   help [command]      Lists the commands, or prints one command's options (also: <command> --help)
@@ -696,7 +789,7 @@ That file must already exist: only the agent's own `forge_settings.json` is crea
 ForgeConsoleTrainer train --agent example-agent --stage example-ball-chase --no-metrics
 ```
 
-`--stage` trains that stage forever, ignoring the queue, and never writes `forge_settings.json`.
+`--stage` trains that stage forever, ignoring the queue, and never writes the settings file.
 By default it continues the stage's newest segment in the build, or starts a new segment if the stage has none.
 
 ```text
@@ -834,9 +927,10 @@ Both print what they will remove and ask `Continue? [y/N]`.
 
 On a rented GPU the same commands run inside the Docker image.
 The pod's start command is the trainer's arguments,
-so `train --agent example-agent --stage example-ball-chase --no-metrics` is a valid start command, and no command at all runs the saved queue.
+so `train --agent example-agent --stage example-ball-chase --no-metrics` is a valid start command,
+and a start command that names no `--preset` trains the `main` preset.
 Skip a stage with `docker kill -s USR1 CONTAINER`, and stop with `docker stop -t 60 CONTAINER`.
-The sync scripts use `models-path`, `build-info`, `sync-manifest` and `merge-segment-ids` to decide what to copy.
+The sync scripts use `models-path`, `settings-path`, `build-info`, `sync-manifest` and `merge-segment-ids` to decide what to copy.
 See [Remote training](../RemoteTraining/RemoteTraining.md) for the full workflow.
 
 ## Related pages
