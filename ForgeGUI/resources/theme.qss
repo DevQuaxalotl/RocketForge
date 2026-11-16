@@ -46,6 +46,7 @@ TrainingSetupWindow,
 QWidget#centralwidget,
 QWidget#leftPane,
 QWidget#rightPane,
+QWidget#paramTestingRightPane,
 QWidget#metricsRowsWidget,
 QTabWidget#modelBenchmarkWorkflowTabs::pane,
 QWidget#modelBenchmarkRunPage,
@@ -214,6 +215,9 @@ QToolButton#rowSettingsButton,
 QPushButton#rowMoveUpButton,
 QPushButton#rowMoveDownButton,
 QPushButton#rowDeleteButton,
+QToolButton#rowMoveUpButton,
+QToolButton#rowMoveDownButton,
+QToolButton#rowDeleteButton,
 QToolButton#targetTimestepsStepUpButton,
 QToolButton#targetTimestepsStepDownButton {
     font-size: 10pt;
@@ -224,7 +228,10 @@ QToolButton#targetTimestepsStepDownButton {
 QToolButton#rowSettingsButton,
 QPushButton#rowMoveUpButton,
 QPushButton#rowMoveDownButton,
-QPushButton#rowDeleteButton {
+QPushButton#rowDeleteButton,
+QToolButton#rowMoveUpButton,
+QToolButton#rowMoveDownButton,
+QToolButton#rowDeleteButton {
     max-height: 24px;
     max-width: 24px;
     min-height: 24px;

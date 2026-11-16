@@ -33,12 +33,16 @@ int RunCreateBotCommand(
 /** The Training group: `train`. */
 std::vector<CliCommand> TrainingCommands();
 
-/** The Training group's preset commands: `reset-progress`. */
+/** The Training group's preset commands: `reset-progress` and `param-test`. */
 std::vector<CliCommand> PresetCommands();
 
 /** `reset-progress`: confirms, then clears a preset's recorded progress. Exit 2 when it refuses to ask, 1 when declined. */
 int RunResetProgressCommand(const CliArgs& args);
 int RunResetProgressCommand(const CliArgs& args, bool interactive, std::istream& in, std::ostream& out);
+
+/** `param-test benchmark-setup`: writes a finished param test's arms into the Model Benchmarking setup. */
+int RunParamTestCommand(const CliArgs& args);
+int RunParamTestCommand(const CliArgs& args, const std::filesystem::path& benchmarkSettingsPath, std::ostream& out);
 
 /** The Inspect group: `list`. */
 std::vector<CliCommand> InspectCommands();

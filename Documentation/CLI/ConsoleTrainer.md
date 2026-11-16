@@ -74,7 +74,7 @@ Before a command acts, it prints the values it resolved, for example:
 agent: example-agent  build: PreReleaseTesting  segment: v1.07
 ```
 
-Commands that read a preset's settings file (`train`, `reset-progress`, `build-info` and `merge-segment-ids`)
+Commands that read a preset's settings file (`train`, `reset-progress`, `param-test`, `build-info` and `merge-segment-ids`)
 also print `preset: <name>`, or `preset: (file)` when `--file` chose it.
 `sync-manifest` always prints `preset: <name>`, since the preset names the file it lists even when `--file` is read.
 
@@ -103,9 +103,11 @@ list: unknown agent 'exmple-agent'. Did you mean: example-agent? Run `ForgeConso
 Command-line flags are one-off.
 They never write to any JSON file, so a `--no-metrics` or `--stage` run leaves your saved setup alone.
 
-A normal queue run is different: it records its own progress in the preset's own settings file
-(`forge_settings.json` for `main`),
-namely the segment id each stage created, targets that a skip rewrote, and the reset on completion.
+A normal queue or param-test run is different: it records its own progress in the preset's own settings file
+(`forge_settings.json` for `main`).
+A queue records the segment id each stage created, targets that a skip rewrote, and the reset on completion.
+A param test records each arm's segment ids and whether the arm was abandoned, and keeps them when it finishes;
+it also writes its Model Benchmark setup to `forge_model_benchmark_settings.json`.
 Remote training depends on that record (see `merge-segment-ids` below).
 `train --stage`, `--new` and `--from-stage` never touch the settings file.
 
@@ -114,8 +116,9 @@ Remote training depends on that record (see `merge-segment-ids` below).
 | Group | Command | What it does |
 |---|---|---|
 | Bots | `create-bot` | Creates a new bot from ExampleBot. |
-| Training | `train` | Runs a preset's stage queue, or one stage forever. |
+| Training | `train` | Runs a preset's stage queue or param test, or one stage forever. |
 | Training | `reset-progress` | Clears a preset's recorded progress so the next run starts it over. |
+| Training | `param-test` | Writes a finished param test's arms into the Model Benchmarking setup (`benchmark-setup`). |
 | Inspect | `list` | Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents or imported models. |
 | Models | `delete-segment`, `prune` | Deletes a segment, or all but the newest checkpoint of a segment or build. |
 | Models | `export-rlbot` | Exports a segment into an RLBot folder, or removes the export. |
@@ -138,7 +141,7 @@ While `train` runs:
 | First Ctrl+C | Saves a checkpoint and stops the whole queue. On Linux this is SIGINT or SIGTERM. On Windows, Ctrl+C, Ctrl+Break and closing the console window all count. |
 | Second Ctrl+C | Terminates immediately, without waiting for the save. |
 | `Q` | Saves and stops the queue (interactive terminal only). |
-| `S` | Saves and skips the current stage, then continues with the next queued stage (interactive terminal only). |
+| `S` | Saves and skips the current stage, then continues with the next queued stage (interactive terminal only). In a param test it abandons the current arm instead: the arm is marked skipped and the run moves on to the next arm. |
 | `kill -USR1 <pid>` | Does the same as `S`, for runs with no keyboard. Linux only. In Docker, use `docker kill -s USR1 CONTAINER`; the entrypoint forwards it to the trainer. |
 
 The same first-signal stop works in Docker: `docker stop -t 60 CONTAINER` sends SIGTERM, which the entrypoint forwards.
@@ -176,45 +179,54 @@ Afterwards re-configure (cmake --preset forge) and rebuild before using the new 
 
 #### `train`
 
-Runs a preset's stage queue, or one stage on its own.
-The queue is the `stages` list in the preset's settings file ([Settings files](SettingsFiles.md#forge_settingsjson)).
+Runs a preset's stage queue or param test, or one stage on its own.
+The queue is the `stages` list in the preset's settings file ([Settings files](SettingsFiles.md#forge_settingsjson)),
+and a param test is its `paramTest` block, whose arms train one after another.
 The same file names the build, so the default build is the resolved preset's `buildName`.
 Flags such as `--no-metrics` and `--performance-cores` apply to this run only.
 
 ```text
 Usage: ForgeConsoleTrainer [train] [options]
 
-Runs the preset's saved stage queue.
+Runs the preset's saved stage queue, or its param test, which trains the arms one after another.
 The preset's settings file also names the build. Only the main preset (forge_settings.json)
 is created from the example template on first run.
 With --stage, trains that one stage forever instead.
-A queue run records its own progress (created segment ids, completion) in the preset's own file;
+A queue or param-test run records its own progress (created segment ids, completion) in the preset's own file;
 one-off flags and --stage runs never write it.
 
 Options:
   --agent <name>        Agent to train (default: the GUI-selected agent, else example-agent)
   --file <path>         Settings file to use instead of the preset's (relative paths resolve from the working directory)
   --preset <name>       Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
-  --stage <name>        Train this stage alone, ignoring the queue; continues the stage's newest segment in the build
+  --stage <name>        Train this stage alone, ignoring the queue or param test; continues the stage's newest segment in the build
                         (a new segment if the stage has none)
   --new                 With --stage: start a new segment from scratch instead of continuing
   --from-stage <name>   With --stage: start a new segment of the stage from that stage's newest segment in the build
   --keep-run-id         With --from-stage: keep the source run id instead of clearing it
   --prune-source        Delete the source checkpoints after copying them (stage bootstrap)
-  --preview             Print the resolved values and one line per queue entry, then exit without touching storage
+  --preview             Print the resolved values and one line per queue entry (for a param test, one block per arm),
+                        then exit without touching storage
   --no-metrics          Disable training metrics for this run
   --performance-cores   Windows hybrid CPUs: run on the performance cores only, with power throttling off
 
 Stopping: the first Ctrl+C saves and stops the whole queue; a second one terminates immediately.
-In an interactive terminal, Q saves and stops the queue and S saves and skips the current stage.
+In an interactive terminal, Q saves and stops the queue and S saves and skips the current stage;
+in a param test, S abandons the current arm instead and moves on to the next one.
 On Linux, `kill -USR1 <pid>` does the same as S.
 
 Run `ForgeConsoleTrainer list stages` for the stage names.
 ```
 
 `--preview` resolves everything and prints one line per queue entry, then exits without creating or changing anything in storage.
+For a param test it prints one block per arm, as [Param testing](../Features/ParamTesting.md#run-one-from-the-command-line) shows.
+Both the preview and the run first check the settings, and a param test also against the build.
+Every problem is listed together, with exit code 2.
+A param test with every arm finished or skipped prints `Nothing to run: every arm is finished or skipped.` and exits 0.
+When a param test completes, `train` prints each arm's final segment id (or `skipped` / `not finished`)
+and where it wrote the Model Benchmark setup, or `Model Benchmark setup not written: <reason>` when the write failed.
 A queue run starts from the saved setup, so edit the file (or the GUI queue) to change what it trains.
-`--stage S` is the quick-test path: it never reads the queue and never writes the settings file.
+`--stage S` is the quick-test path: it never reads the queue or param test and never writes the settings file.
 Its segment rules:
 
 | Flags | Segment trained |
@@ -233,10 +245,11 @@ It prints the resolved values and what it will clear, then asks `Continue? [y/N]
 Trained segments stay in the build; only the preset file changes.
 
 ```text
-Usage: ForgeConsoleTrainer reset-progress [--agent <name>] [--preset <name> | --file <path>] [--yes]
+Usage: ForgeConsoleTrainer reset-progress [--agent <name>] [--preset <name> | --file <path>] [--arm <name>] [--yes]
 
 Clears the progress a preset has recorded in its settings file, so the next `train` starts it over.
-Every entry's recorded segment is forgotten, and each entry goes back to the start, branch and target it had before the queue ran.
+For a queue, every entry's recorded segment is forgotten, and each entry goes back to the start, branch and target it had before the queue ran.
+For a param test, the recorded segments and skipped flag of every arm (or of --arm) are cleared.
 Trained segments stay in the build, and the preset's other settings are untouched.
 Confirms first, and refuses without --yes when stdin is not a terminal.
 Refused while a trainer holds the build.
@@ -245,15 +258,42 @@ Options:
   --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
   --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
   --file <path>     Settings file to use instead of the preset's (relative paths resolve from the working directory)
+  --arm <name>      Param test only: reset just this arm
   --yes             Skip the confirmation
 ```
 
-It lists each entry with a recorded segment (`<n>. <stage>  <segment id>`), clears every `createdSegmentId`,
+For a queue it lists each entry with a recorded segment (`<n>. <stage>  <segment id>`), clears every `createdSegmentId`,
 and puts back each entry's `requestedSetup` ([Settings files](SettingsFiles.md#stages)).
 An entry recorded before entries kept a `requestedSetup` goes back to branch `main`, and each chain start to starting from scratch.
+For a param test it lists each affected arm with its recorded ids and whether it was skipped, and clears them.
+`--arm` on a queue, or an unknown arm name, exits with code 2.
 When nothing is recorded it prints `Nothing to reset.` and exits 0 without asking.
 Without a terminal on stdin and without `--yes`, it refuses and exits with code 2; declining exits 1.
 It also refuses while a trainer holds the build.
+
+#### `param-test`
+
+Tools for a preset that is a param test.
+The one action today is `benchmark-setup`.
+
+```text
+Usage: ForgeConsoleTrainer param-test benchmark-setup [--agent <name>] [--preset <name> | --file <path>]
+
+benchmark-setup: writes a param test's finished arms into the shared Model Benchmarking setup
+(the file `model-benchmark` runs), labeled by arm name, plus the start segment as "start" when the test begins from one.
+Replaces the setup's model list and keeps its other settings.
+An arm is finished when its last chain stage reached the last chain target; the others are listed as excluded.
+Fails, writing nothing, when no arm is finished.
+
+Options:
+  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)
+  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)
+  --file <path>     Settings file to use instead of the preset's (relative paths resolve from the working directory)
+```
+
+It prints one line per model (`<label>  <segment id>  <timesteps>`), one per excluded arm, and the path it wrote.
+A queue preset is a usage error (exit 2); a param test with no finished arm exits 1 and writes nothing.
+`train` writes the same setup itself when a param test completes.
 
 ### Inspect
 
@@ -301,8 +341,10 @@ v1.04  example-ball-chase  main      10006528   1            20260830-183635
 
 - `list agents` marks the default with `*`; `list builds` shows each build's total timesteps.
 - `list presets` shows `main` first, then each file in the agent's `presets/` folder, and marks the default for `--preset` with `*`.
-  `kind` is `queue`, and `build` is the build the file names (the default build when it names none).
-  `progress` is `<recorded>/<entries> entries`, counting the entries that have recorded a segment.
+  `kind` is `queue` or `param test`, `build` is the build the file names (the default build when it names none),
+  and `arms` is a param test's arm count.
+  A queue's `progress` is `<recorded>/<entries> entries`, counting the entries that have recorded a segment.
+  A param test's `progress` is `<done> done, <skipped> skipped, <n> arms`, where an arm is done once its last chain stage has recorded a segment.
   A file that fails to load shows `invalid` as its kind and the first error as its progress; `--json` rows add the file's `path`.
 - `list segments` marks the build's `active` segment and the ones that have an RLBot export on disk (`exported`).
 - `list stage-options --stage S` is the source of the values `debug --state-setter` and `--team-size` take.
@@ -648,6 +690,8 @@ Options:
 
 Prints the rclone filter list that push, pull and pod seeding copy.
 It lists the preset's own settings file in place of a fixed `forge_settings.json`.
+For a param test it lists every arm's segments, recorded and predicted,
+and keeps the recorded segments of a skipped arm so an abandoned arm's checkpoints still leave the pod.
 A queue's autosaves under `temp_checkpoints/` are left out of the default list and listed by `--temp-checkpoints`.
 
 `sync-manifest` is the one command that accepts `--file` together with `--preset`:
@@ -658,8 +702,8 @@ That preset file is never opened, and may so far exist only on the remote, so `-
 Usage: ForgeConsoleTrainer sync-manifest [options]
 
 Prints an rclone filter list on stdout of the files a preset's run needs (for push, pull and pod seed):
-the preset's own settings file, build and segment metadata, every segment of the stage queue,
-their pools, and the static opponents.
+the preset's own settings file, build and segment metadata, every segment of the stage queue
+or of every param-test arm (skipped arms included), their pools, and the static opponents.
 
 Options:
   --agent <name>        Agent (default: the GUI-selected agent, else example-agent)
@@ -675,16 +719,18 @@ Options:
 #### `merge-segment-ids`
 
 After pulling a remote run's copy of a preset's settings file, adopts the segment ids it recorded into the local preset file named by `--preset`.
-Every other local edit to the queue stays.
-
-An entry adopts a recorded id when the remote entry at the same index runs the same stage.
-It prints `Adopted <n> recorded segment id(s) into <path>`.
+Every other local edit to the queue or param test stays.
+A param test matches arms by name, never by position, so an arm added, removed or renamed locally while the pod ran is left alone,
+and a local skip is never cleared.
+It prints `Adopted <n> recorded segment id(s) into <path>`, counting adopted entries, slots and skip flags.
 
 ```text
 Usage: ForgeConsoleTrainer merge-segment-ids --from <path> [options]
 
 Copies the segment ids recorded in another copy of a preset's settings (a remote run's)
 into the local preset's settings file, keeping every other local edit.
+A queue adopts ids entry by entry; a param test adopts each arm's ids and skipped flag by arm name.
+A queue and a param test adopt nothing from each other.
 
 Options:
   --from <path>     Settings file whose recorded segment ids are adopted (required)
@@ -709,8 +755,9 @@ Bots:
   create-bot          Creates a new bot from ExampleBot
 
 Training:
-  train               Runs a preset's stage queue, or one stage forever
+  train               Runs a preset's stage queue or param test, or one stage forever
   reset-progress      Clears a preset's recorded progress so the next run starts it over
+  param-test          Writes a finished param test's arms into the Model Benchmarking setup (`benchmark-setup`)
 
 Inspect:
   list                Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents or imported models
@@ -922,6 +969,10 @@ Both print what they will remove and ask `Continue? [y/N]`.
 - With no terminal on stdin (a pipe, a script, a pod), they refuse and exit with code 2 unless you pass `--yes`.
 - They refuse while a trainer holds the build lock, so stop the queue first.
 - `--yes` skips only the question; nothing checks whether another segment still refers to the one you delete.
+
+### Draft and run a param test
+
+The walkthrough is in [Param testing](../Features/ParamTesting.md#run-one-from-the-command-line).
 
 ### Remote training
 

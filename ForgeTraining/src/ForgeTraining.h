@@ -47,6 +47,10 @@ namespace RocketForgeTraining {
 
 		/** Set when the Error is a RocketSim::EngineUnavailableError; errorMessage is then its reason, unprefixed. */
 		std::optional<RocketSim::EngineId> unavailableEngine;
+
+		/** Set after a completed param test writes (or fails to write) its benchmark setup; a failed write never fails the run. */
+		bool benchmarkSetupWritten = false;
+		std::string benchmarkSetupError;
 	};
 
 	/** Optional hooks invoked by the runner during execution. */
@@ -69,11 +73,15 @@ namespace RocketForgeTraining {
 
 		/** Written in place of the run's globals, so per-run overrides never reach the file. Unset writes the run's own. */
 		std::optional<GlobalSettings> persistedGlobals;
+
+		/** Where a finished param test writes its Model Benchmark setup; empty writes none. */
+		std::filesystem::path paramTestBenchmarkSetupPath;
 	};
 
 	/**
 	 * Top-level training entry point. Walks settings.stages, dispatching as needed.
 	 * settings is mutated to write back createdSegmentId and skip-rewritten targets,
+	 * plus each arm's progress and skipped flag in a param test's paramTest,
 	 * and is saved through persistence after each mutation.
 	 */
 	RunResult RunTraining(ForgeSettings& settings, const RunPersistence& persistence, const StageEvents& events = {});

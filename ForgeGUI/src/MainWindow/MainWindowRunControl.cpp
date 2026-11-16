@@ -23,6 +23,8 @@
 
 #include <QLabel>
 #include <QMessageBox>
+#include <QStackedWidget>
+#include <QTabBar>
 #include <QTimer>
 
 #include <exception>
@@ -34,6 +36,7 @@ using namespace ForgeGUI;
 namespace
 {
     constexpr const char* BuildRequiredStatusText = "Create a build to start training";
+    constexpr const char* AbandonArmToolTip = "Saves the checkpoint and abandons the running arm; the param test moves on to the next arm.";
 }
 
 // ---------------------------------------------------------------------------
@@ -61,14 +64,6 @@ void MainWindow::OnStartTrainingClicked()
         return;
     }
 
-    if (m_paramTestingActive || (m_paramTestingWidget && m_paramTestingWidget->IsRunning())) {
-        QMessageBox::warning(
-            this,
-            "Cannot start training",
-            "Stop Param Testing before starting training.");
-        return;
-    }
-
     if (m_debugRenderActive) {
         QMessageBox::warning(
             this,
@@ -77,8 +72,34 @@ void MainWindow::OnStartTrainingClicked()
         return;
     }
 
-    ForgeSettings settings = BuildForgeSettingsFromUI();
-    const std::vector<std::string> errors = ValidateForgeSettings(settings);
+    const bool paramTest = m_loadedParamTest.has_value();
+    ForgeSettings settings;
+
+    if (paramTest) {
+        // The Param Testing tab owns this file, so flush its edits and run what is on disk; the load expands each entry's arm.
+        QString saveError;
+        if (m_paramTestingWidget && !m_paramTestingWidget->FlushPendingSave(&saveError)) {
+            QMessageBox::warning(this, "Cannot start training", "The param test could not be saved:\n" + saveError);
+            return;
+        }
+
+        // The run's dashboard and File Management context read the build this tab shows, so it must be the file's.
+        LoadOrCreateForgeSettings();
+
+        const ForgeSettingsLoadResult loaded = LoadForgeSettings(CurrentSettingsPath());
+        if (!loaded.ok || !loaded.value.paramTest.has_value()) {
+            QMessageBox::warning(this, "Cannot start training", "The param test preset could not be loaded. Select it again to reload it.");
+            return;
+        }
+
+        settings = loaded.value;
+        settings.agentName = m_currentAgent.toStdString();
+        settings.globals.render = false;
+    } else {
+        settings = BuildForgeSettingsFromUI();
+    }
+
+    const std::vector<std::string> errors = ValidateSettingsForStart(settings);
 
     if (!errors.empty()) {
         QString combined;
@@ -125,7 +146,7 @@ void MainWindow::OnStartTrainingClicked()
     const QString settingsPath = QString::fromStdString(CurrentSettingsPath().string());
     std::string saveError;
 
-    if (!GGL::JsonSaveToFile(settings, settingsPath.toStdString(), &saveError)) {
+    if (!paramTest && !GGL::JsonSaveToFile(settings, settingsPath.toStdString(), &saveError)) {
         QMessageBox::warning(this, "Cannot start training", QString::fromStdString(saveError));
         return;
     }
@@ -144,31 +165,65 @@ void MainWindow::OnStartTrainingClicked()
     m_skillRatings->SeedFromTrainingStart(settings);
 
     m_stopRequested = false;
+    m_runCompleted = false;
     m_lastTrainingError.clear();
+
+    if (paramTest)
+        m_runningParamTest = settings;
 
     m_activeRunMode = ActiveRunMode::Queue;
     SetTrainingActive(true);
 
-    m_closeAfterTraining = false;
-    m_worker->PrepareRun();
-    const bool dispatched = QMetaObject::invokeMethod(m_worker, "RunTraining",
-        Qt::QueuedConnection,
-        Q_ARG(RocketForgeTraining::ForgeSettings, settings),
-        Q_ARG(QString, settingsPath));
+    if (paramTest && m_paramTestingWidget)
+        m_paramTestingWidget->SetRunningPreset(m_currentAgent, m_currentPreset);
 
-    if (!dispatched) {
-        m_activeRunMode = ActiveRunMode::None;
-        SetTrainingActive(false);
+    m_closeAfterTraining = false;
+
+    if (!m_dispatchRun(settings, settingsPath)) {
+        EndTrainingRun();
         AppendLog("Error: Failed to dispatch training task — worker thread not running.", "#ff4444");
     }
 }
 
+void MainWindow::OnParamTestRunRequested(const QString& agentName, const QString& presetName)
+{
+    if (m_trainingActive)
+        return;
+
+    if (agentName != m_currentAgent) {
+        ui->agentCombo->SetCurrentAgent(agentName);
+        OnAgentChanged();
+    }
+
+    if (presetName != m_currentPreset)
+        SelectPreset(presetName);
+
+    if (m_modeSelector)
+        m_modeSelector->setCurrentIndex(0);
+
+    OnStartTrainingClicked();
+}
+
+void MainWindow::OnParamTestingBenchmarkRunRequested()
+{
+    if (!m_modelBenchmarkWidget)
+        return;
+
+    if (m_modeSelector && m_modeStack)
+        m_modeSelector->setCurrentIndex(m_modeStack->indexOf(m_modelBenchmarkWidget));
+    m_modelBenchmarkWidget->StartPersistedBenchmark();
+}
+
 void MainWindow::OnSaveAndSkipClicked()
 {
-    const QMessageBox::StandardButton answer = QMessageBox::question(this, "Skip Segment",
-        "Skipping will save the current checkpoint and advance to the next segment. "
-        "The target timestep count for this segment will be updated to its current progress. Continue?",
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    const QMessageBox::StandardButton answer = m_runningParamTest
+        ? QMessageBox::question(this, "Abandon Arm",
+            "Skipping will save the current checkpoint and abandon this arm; the param test moves on to the next arm. Continue?",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        : QMessageBox::question(this, "Skip Segment",
+            "Skipping will save the current checkpoint and advance to the next segment. "
+            "The target timestep count for this segment will be updated to its current progress. Continue?",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
 
     if (answer != QMessageBox::Yes)
         return;
@@ -198,9 +253,30 @@ void MainWindow::OnTrainingFinished()
     // (e.g. FlipBootstrapToContinueExisting, skip-rewritten targets, completion reset to New).
     LoadOrCreateForgeSettings();
     m_runOutcome = m_stopRequested ? "Stopped" : "Finished";
+    EndTrainingRun();
+    if (m_closeAfterTraining) QTimer::singleShot(0, this, &QWidget::close);
+}
+
+void MainWindow::OnRunCompleted(bool benchmarkSetupWritten, const QString& benchmarkSetupError)
+{
+    m_runCompleted = true;
+    m_runBenchmarkSetupWritten = benchmarkSetupWritten;
+    m_runBenchmarkSetupError = benchmarkSetupError;
+}
+
+void MainWindow::EndTrainingRun()
+{
+    const bool paramTestRan = m_runningParamTest.has_value();
+    m_runningParamTest.reset();
     m_activeRunMode = ActiveRunMode::None;
     SetTrainingActive(false);
-    if (m_closeAfterTraining) QTimer::singleShot(0, this, &QWidget::close);
+
+    if (!paramTestRan || !m_paramTestingWidget)
+        return;
+
+    m_paramTestingWidget->SetRunningPreset({}, {});
+    if (m_runCompleted)
+        m_paramTestingWidget->RunCompleted(m_runBenchmarkSetupWritten, m_runBenchmarkSetupError);
 }
 
 void MainWindow::OnTrainingError(const QString& message, bool simulatorUnavailable)
@@ -213,8 +289,7 @@ void MainWindow::OnTrainingError(const QString& message, bool simulatorUnavailab
     LoadOrCreateForgeSettings();
     m_runOutcome = "Error";
     m_lastTrainingError = message;
-    m_activeRunMode = ActiveRunMode::None;
-    SetTrainingActive(false);
+    EndTrainingRun();
     AppendLog("Error: " + message, "#ff4444");
     if (simulatorUnavailable)
         ShowSimulatorUnavailable(this, message);
@@ -232,7 +307,14 @@ void MainWindow::OnStageStarted(int index, QString stageName, QString versionId)
     // by OnSaveAndSkipClicked while a skip request is in flight to prevent double-clicks.
     if (m_trainingActive)
         ui->saveAndSkipButton->setEnabled(true);
-    AppendLog(QString("Segment %1 (%2) started [%3]").arg(index + 1).arg(stageName).arg(versionId));
+
+    // The runner takes the build's writer lock before its first stage starts and keeps it to the end of the run.
+    if (m_runningParamTest && m_paramTestingWidget)
+        m_paramTestingWidget->SetRunHoldsBuildLock();
+
+    const QString armText = ParamTestStageText(index);
+    const QString entryText = armText.isEmpty() ? QString("Segment %1").arg(index + 1) : armText;
+    AppendLog(QString("%1 (%2) started [%3]").arg(entryText, stageName, versionId));
     RefreshFileManagementRunContext(m_trainingActive, m_currentAgent);
 }
 
@@ -249,11 +331,41 @@ void MainWindow::OnStageCompleted(int index)
 void MainWindow::OnStageSkipped(int index, QString reason)
 {
     m_queueWidget->UpdateLiveEta(index, "");
+
+    const std::optional<size_t> abandonedArm = AbandonedParamTestArm(index);
+
+    if (abandonedArm) {
+        const std::vector<StageSettings>& stages = m_runningParamTest->stages;
+
+        for (int entry = 0; entry < (int)stages.size(); ++entry) {
+            if (stages[entry].paramTestOrigin && stages[entry].paramTestOrigin->armIndex == *abandonedArm)
+                m_queueWidget->UpdateLiveEta(entry, "Abandoned");
+        }
+    }
+
     if (index == m_activeStageIndex)
         EndActiveStage();
 
     AppendLog(QString("Segment %1 skipped: %2").arg(index + 1).arg(reason));
     RefreshFileManagementRunContext(m_trainingActive, m_currentAgent);
+}
+
+std::optional<size_t> MainWindow::AbandonedParamTestArm(int index) const
+{
+    if (!m_runningParamTest || index < 0 || index >= (int)m_runningParamTest->stages.size())
+        return std::nullopt;
+
+    const std::optional<ParamTestOrigin>& origin = m_runningParamTest->stages[index].paramTestOrigin;
+    if (!origin)
+        return std::nullopt;
+
+    // The runner records an abandoned arm as skipped in the preset before it reports the skip.
+    // Arms skipped before the run are never expanded, so a skipped arm here was abandoned by this run.
+    const ForgeSettingsLoadResult recorded = LoadForgeSettings(CurrentSettingsPath());
+    const bool armSkipped = recorded.ok && recorded.value.paramTest && origin->armIndex < recorded.value.paramTest->arms.size()
+        && recorded.value.paramTest->arms[origin->armIndex].skipped;
+
+    return armSkipped ? std::optional<size_t>(origin->armIndex) : std::nullopt;
 }
 
 void MainWindow::SetTrainingActive(bool active)
@@ -282,6 +394,7 @@ void MainWindow::SetTrainingActive(bool active)
     ui->performanceCoresCheck->setEnabled(!active);
     ui->saveAndStopBtn->setEnabled(active);
     ui->saveAndSkipButton->setEnabled(active);
+    ui->saveAndSkipButton->setToolTip(active && m_runningParamTest ? AbandonArmToolTip : "");
     if (m_debugTab)
         m_debugTab->SetExternalRunActive(active);
     if (m_modelBenchmarkWidget)
@@ -314,9 +427,7 @@ void MainWindow::RefreshFileManagementRunContext(bool runActive, const QString& 
 void MainWindow::OnStartDebugRequested(RocketForgeTraining::ForgeDebugSettings settings, QString agentName,
                                        QString stageName, QString checkpointFolder, bool isImported)
 {
-    if (m_trainingActive || m_debugRenderActive ||
-        (m_modelBenchmarkWidget && m_modelBenchmarkWidget->IsRunning()) ||
-        (m_paramTestingWidget && m_paramTestingWidget->IsRunning())) {
+    if (m_trainingActive || m_debugRenderActive || (m_modelBenchmarkWidget && m_modelBenchmarkWidget->IsRunning())) {
         QMessageBox::warning(this, "Cannot start debug render",
             "Another run is already active. Stop it first.");
         return;
@@ -420,22 +531,9 @@ void MainWindow::OnModelBenchmarkRunningChanged(bool running)
     m_modelBenchmarkActive = running;
     UpdateBuildPromptState();
     if (m_debugTab)
-        m_debugTab->SetExternalRunActive(running || m_trainingActive || m_paramTestingActive);
+        m_debugTab->SetExternalRunActive(running || m_trainingActive);
     if (m_paramTestingWidget)
         m_paramTestingWidget->SetExternalRunActive(running || m_trainingActive || m_debugRenderActive || m_remoteSyncActive);
-
-    if (!m_trainingActive)
-        UpdateStatusBarState();
-}
-
-void MainWindow::OnParamTestingRunningChanged(bool running)
-{
-    m_paramTestingActive = running;
-    UpdateBuildPromptState();
-    if (m_debugTab)
-        m_debugTab->SetExternalRunActive(running || m_trainingActive || m_modelBenchmarkActive);
-    if (m_modelBenchmarkWidget)
-        m_modelBenchmarkWidget->SetTrainingActive(running || m_trainingActive || m_debugRenderActive);
 
     if (!m_trainingActive)
         UpdateStatusBarState();
@@ -460,11 +558,10 @@ void MainWindow::OnRemoteSyncRunningChanged(bool running, RemoteSyncKind kind)
     ui->performanceCoresCheck->setEnabled(!running);
 
     if (m_debugTab)
-        m_debugTab->SetExternalRunActive(pullRunning || m_trainingActive || m_modelBenchmarkActive || m_paramTestingActive);
+        m_debugTab->SetExternalRunActive(pullRunning || m_trainingActive || m_modelBenchmarkActive);
     if (m_modelBenchmarkWidget)
-        m_modelBenchmarkWidget->SetTrainingActive(pullRunning || m_trainingActive || m_debugRenderActive || m_paramTestingActive);
+        m_modelBenchmarkWidget->SetTrainingActive(pullRunning || m_trainingActive || m_debugRenderActive);
 
-    // Param testing swaps a preview into the queue and re-enables the agent/build controls when it ends.
     if (m_paramTestingWidget)
         m_paramTestingWidget->SetExternalRunActive(running || m_trainingActive || m_debugRenderActive || m_modelBenchmarkActive);
 
@@ -489,6 +586,7 @@ void MainWindow::OnRemoteSyncFinished(RemoteSyncKind kind, RemoteSyncOutcome out
     // without a reload, the next auto-save would write the stale in-memory queue back over the pulled segment ids.
     if (kind == RemoteSyncKind::Pull) {
         LoadOrCreateForgeSettings();
+        m_paramTestingWidget->ReloadShownPreset();
         AppendLog("[sync] Reloaded settings from disk.");
     }
 }
@@ -505,11 +603,10 @@ void MainWindow::UpdateBuildPromptState()
     const bool needsBuild = CurrentBuildName().isEmpty();
     ui->newBuildBtn->setStyleSheet(QString());
 
-    const bool anyRunActive =
-        m_trainingActive || m_modelBenchmarkActive || m_paramTestingActive || m_debugRenderActive || m_remoteSyncActive;
+    const bool anyRunActive = m_trainingActive || m_modelBenchmarkActive || m_debugRenderActive || m_remoteSyncActive;
     if (ui->renameBuildBtn)
-        ui->renameBuildBtn->setEnabled(!needsBuild && !anyRunActive);
-    ui->continueTrainingBtn->setEnabled(!needsBuild && !anyRunActive);
+        ui->renameBuildBtn->setEnabled(!needsBuild && !anyRunActive && !m_loadedParamTest);
+    ui->continueTrainingBtn->setEnabled(!needsBuild && !anyRunActive && !m_loadedParamTest);
 
     UpdatePresetControls();
     UpdateRemoteSyncPanelState();
@@ -521,7 +618,7 @@ void MainWindow::UpdateRemoteSyncPanelState()
     if (!m_remoteSyncPanel)
         return;
 
-    const bool canPush = !m_trainingActive && !m_paramTestingActive;
+    const bool canPush = !m_trainingActive;
 
     // A pull may overwrite checkpoints a debug render or benchmark has loaded.
     const bool canPull = canPush && !m_debugRenderActive && !m_modelBenchmarkActive;
@@ -536,7 +633,7 @@ void MainWindow::UpdateStatusBarState()
         return;
 
     if (m_trainingActive) {
-        m_statusStateLabel->setText("Training: " + m_currentAgent);
+        m_statusStateLabel->setText((m_runningParamTest ? "Param test: " : "Training: ") + m_currentAgent);
         return;
     }
 
@@ -547,11 +644,6 @@ void MainWindow::UpdateStatusBarState()
 
     if (m_modelBenchmarkActive) {
         m_statusStateLabel->setText("Model benchmarking");
-        return;
-    }
-
-    if (m_paramTestingActive) {
-        m_statusStateLabel->setText("Param testing");
         return;
     }
 

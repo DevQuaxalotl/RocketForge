@@ -7,6 +7,7 @@
 #include "Cli/Confirm.h"
 #include "Cli/ConsoleControl.h"
 
+#include "ParamTesting/ParamTestExpansion.h"
 #include "Settings/ForgePresets.h"
 #include "StageRegistry.h"
 #include "TrainingSetup/VersionManagement.h"
@@ -41,9 +42,9 @@ namespace {
 		return text;
 	}
 
-	string FormatPlanEntry(const QueuePlanEntry& entry)
+	string FormatPlanEntry(const QueuePlanEntry& entry, size_t number)
 	{
-		const string prefix = to_string(entry.stageIndex + 1) + ". " + entry.stageName + "  ";
+		const string prefix = to_string(number) + ". " + entry.stageName + "  ";
 
 		switch (entry.kind) {
 		case ActionKind::Continue:
@@ -66,6 +67,29 @@ namespace {
 		}
 
 		return prefix + "skip: " + entry.skipReason;
+	}
+
+	string FormatOverride(const StageParameterOverride& override)
+	{
+		const string group = override.kind == StageParameterOverrideKind::RewardWeight ? "Reward" : override.group;
+		return group + " / " + override.name + " = " + override.value;
+	}
+
+	string FormatArmHeader(const ParamTestArm& arm)
+	{
+		string header = "Arm " + arm.name + "  (branch " + ParamTestBranchName(arm) + ")";
+		for (size_t i = 0; i < arm.parameterOverrides.size(); ++i)
+			header += (i == 0 ? "  overrides: " : ", ") + FormatOverride(arm.parameterOverrides[i]);
+
+		if (arm.skipped)
+			header += "  skipped";
+
+		return header;
+	}
+
+	bool PlanHasWork(const vector<QueuePlanEntry>& plan)
+	{
+		return any_of(plan.begin(), plan.end(), [](const QueuePlanEntry& entry) { return entry.kind != ActionKind::Skip; });
 	}
 
 	StageSettings MakeAdHocStage(const CliArgs& args, const string& stageName, const AdHocSegments& segments)
@@ -214,11 +238,15 @@ TrainRequest RocketForge::Cli::BuildTrainRequest(
 
 	if (stageName) {
 		request.settings.stages = { MakeAdHocStage(args, *stageName, segments) };
+		request.settings.paramTest.reset();
 		return request;
 	}
 
 	request.persistence.settingsPath = settingsPath;
 	request.persistence.persistedGlobals = loaded.globals;
+
+	if (request.settings.paramTest.has_value())
+		request.persistence.paramTestBenchmarkSetupPath = GetDefaultModelBenchmarkSettingsPath();
 
 	return request;
 }
@@ -227,7 +255,57 @@ string RocketForge::Cli::FormatQueuePlan(const vector<QueuePlanEntry>& plan)
 {
 	string text;
 	for (const QueuePlanEntry& entry : plan)
-		text += FormatPlanEntry(entry) + "\n";
+		text += FormatPlanEntry(entry, entry.stageIndex + 1) + "\n";
+
+	return text;
+}
+
+string RocketForge::Cli::FormatParamTestPlan(const ForgeSettings& settings, const vector<QueuePlanEntry>& plan)
+{
+	const ParamTestSettings& paramTest = *settings.paramTest;
+	const ParamTestStart& start = paramTest.start;
+	const string startText = start.mode == ParamTestStart::Mode::New ? "new" : start.sourceSegmentId + " (" + start.sourceStage + ")";
+
+	string text = "Param test: " + to_string(paramTest.arms.size()) + " arms x " + to_string(paramTest.chain.size())
+		+ " stages, start: " + startText + "\n";
+
+	for (size_t armIndex = 0; armIndex < paramTest.arms.size(); ++armIndex) {
+		text += FormatArmHeader(paramTest.arms[armIndex]) + "\n";
+
+		for (const QueuePlanEntry& entry : plan) {
+			const optional<ParamTestOrigin>& origin = settings.stages[entry.stageIndex].paramTestOrigin;
+			if (origin.has_value() && origin->armIndex == armIndex)
+				text += "  " + FormatPlanEntry(entry, origin->chainIndex + 1) + "\n";
+		}
+	}
+
+	return text;
+}
+
+string RocketForge::Cli::FormatParamTestResults(const ForgeSettings& settings, const RunResult& result, const filesystem::path& benchmarkSetupPath)
+{
+	// The runner records progress in the expanded stages; the arms' slots are only filled when it persists.
+	ForgeSettings recorded = settings;
+	RecordParamTestProgress(recorded);
+
+	const size_t chainLength = recorded.paramTest->chain.size();
+	string text;
+	for (const ParamTestArm& arm : recorded.paramTest->arms) {
+		const bool finished = chainLength > 0 && arm.segmentIds.size() == chainLength && !arm.segmentIds.back().empty();
+
+		string outcome = "not finished";
+		if (arm.skipped)
+			outcome = "skipped";
+		else if (finished)
+			outcome = arm.segmentIds.back();
+
+		text += arm.name + ": " + outcome + "\n";
+	}
+
+	if (result.benchmarkSetupWritten)
+		text += "Model Benchmark setup written to " + benchmarkSetupPath.string() + "\n";
+	else
+		text += "Model Benchmark setup not written: " + result.benchmarkSetupError + "\n";
 
 	return text;
 }
@@ -262,7 +340,14 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 
 	TrainRequest request = BuildTrainRequest(args, loaded, settingsPath, segments);
 
-	const vector<string> errors = ValidateForgeSettings(request.settings);
+	const SegmentInspector inspect = [&](const string& inspectedAgent, const string&, const string& segmentId) {
+		return InspectSegmentFromDisk(inspectedAgent, buildName, segmentId);
+	};
+
+	vector<string> errors = ValidateForgeSettings(request.settings);
+	const vector<string> buildErrors = ValidateParamTestAgainstBuild(request.settings, inspect);
+	errors.insert(errors.end(), buildErrors.begin(), buildErrors.end());
+
 	if (!errors.empty())
 		throw CliUsageError("invalid settings in " + settingsPath.string() + ":" + NumberedErrors(errors));
 
@@ -276,10 +361,18 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 
 	PrintResolved(cout, resolved);
 
-	if (request.preview) {
-		cout << FormatQueuePlan(PlanQueue(request.settings));
+	const bool paramTest = request.settings.paramTest.has_value();
+	const vector<QueuePlanEntry> plan = request.preview || paramTest ? PlanQueue(request.settings) : vector<QueuePlanEntry>();
+	const bool nothingToRun = paramTest && !PlanHasWork(plan);
+
+	if (request.preview)
+		cout << (paramTest ? FormatParamTestPlan(request.settings, plan) : FormatQueuePlan(plan));
+
+	if (nothingToRun)
+		cout << "Nothing to run: every arm is finished or skipped.\n";
+
+	if (request.preview || nothingToRun)
 		return 0;
-	}
 
 	if (!adHoc && !settingsFileExists && !CreateMissingSettingsFile(agentName, settingsPath))
 		return 0;
@@ -293,6 +386,9 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 	if (result.status == RunStatus::Error)
 		throw CliRuntimeError(result.errorMessage);
 
+	if (paramTest && result.status == RunStatus::Completed)
+		cout << FormatParamTestResults(request.settings, result, request.persistence.paramTestBenchmarkSetupPath);
+
 	return 0;
 }
 
@@ -301,33 +397,35 @@ vector<CliCommand> RocketForge::Cli::TrainingCommands()
 	CliCommand train;
 	train.name = "train";
 	train.group = "Training";
-	train.summary = "Runs a preset's stage queue, or one stage forever";
+	train.summary = "Runs a preset's stage queue or param test, or one stage forever";
 	train.usage =
 		"Usage: ForgeConsoleTrainer [train] [options]\n"
 		"\n"
-		"Runs the preset's saved stage queue.\n"
+		"Runs the preset's saved stage queue, or its param test, which trains the arms one after another.\n"
 		"The preset's settings file also names the build. Only the main preset (forge_settings.json)\n"
 		"is created from the example template on first run.\n"
 		"With --stage, trains that one stage forever instead.\n"
-		"A queue run records its own progress (created segment ids, completion) in the preset's own file;\n"
+		"A queue or param-test run records its own progress (created segment ids, completion) in the preset's own file;\n"
 		"one-off flags and --stage runs never write it.\n"
 		"\n"
 		"Options:\n"
 		"  --agent <name>        Agent to train (default: the GUI-selected agent, else example-agent)\n"
 		"  --file <path>         Settings file to use instead of the preset's (relative paths resolve from the working directory)\n"
 		"  --preset <name>       Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
-		"  --stage <name>        Train this stage alone, ignoring the queue; continues the stage's newest segment in the build\n"
+		"  --stage <name>        Train this stage alone, ignoring the queue or param test; continues the stage's newest segment in the build\n"
 		"                        (a new segment if the stage has none)\n"
 		"  --new                 With --stage: start a new segment from scratch instead of continuing\n"
 		"  --from-stage <name>   With --stage: start a new segment of the stage from that stage's newest segment in the build\n"
 		"  --keep-run-id         With --from-stage: keep the source run id instead of clearing it\n"
 		"  --prune-source        Delete the source checkpoints after copying them (stage bootstrap)\n"
-		"  --preview             Print the resolved values and one line per queue entry, then exit without touching storage\n"
+		"  --preview             Print the resolved values and one line per queue entry (for a param test, one block per arm),\n"
+		"                        then exit without touching storage\n"
 		"  --no-metrics          Disable training metrics for this run\n"
 		"  --performance-cores   Windows hybrid CPUs: run on the performance cores only, with power throttling off\n"
 		"\n"
 		"Stopping: the first Ctrl+C saves and stops the whole queue; a second one terminates immediately.\n"
-		"In an interactive terminal, Q saves and stops the queue and S saves and skips the current stage.\n"
+		"In an interactive terminal, Q saves and stops the queue and S saves and skips the current stage;\n"
+		"in a param test, S abandons the current arm instead and moves on to the next one.\n"
 		"On Linux, `kill -USR1 <pid>` does the same as S.\n"
 		"\n"
 		"Run `ForgeConsoleTrainer list stages` for the stage names.\n";

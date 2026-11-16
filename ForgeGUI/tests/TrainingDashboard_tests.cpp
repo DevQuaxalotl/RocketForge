@@ -4,6 +4,9 @@
 #include "ModelBenchmark/ModelBenchmarkWidget.h"
 #include "VersionManagementDialog.h"
 #include "ParamTesting/ParamTestingWidget.h"
+#include "ParamTesting/ParamTestOverrideEditor.h"
+#include "RemoteSync/RemoteSyncPanel.h"
+#include "TimestepSpinBox.h"
 #include "TrainingSetup/TrainingQueueWidget.h"
 #include "TrainingSetup/TrainingStageRowWidget.h"
 #include "Widgets/AgentComboBox.h"
@@ -16,6 +19,8 @@
 #include "ui_mainwindow.h"
 #include "Widgets/TrainingMonitorWindow.h"
 #include <Settings/ForgePresets.h>
+#include <TrainingStage.h>
+#include <TrainingSetup/HyperparameterOverrides.h>
 #include <Storage/BuildStorage.h>
 #include <Storage/TrainingBuildLock.h>
 #include <GigaLearnCPP/SegmentVersioning.h>
@@ -27,6 +32,7 @@
 #include <QFile>
 #include <QGroupBox>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
@@ -34,6 +40,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <fstream>
+#include <optional>
 #include <iostream>
 #include <sstream>
 
@@ -45,7 +52,7 @@ namespace {
 
     /**
      * Two agents whose settings folders live in a temp dir, each with a queue as its main preset,
-     * plus a queue preset "p" on the first.
+     * plus a queue preset "p" and a param-test preset "sweep" on the first.
      */
     struct PresetFixture {
         QTemporaryDir directory;
@@ -73,6 +80,7 @@ namespace {
 
             Save(agentA, MAIN_PRESET_NAME, MakeQueue(agentA, {1}));
             Save(agentA, "p", MakeQueue(agentA, {3, 7}));
+            Save(agentA, "sweep", MakeParamTest(agentA));
             Save(agentB, MAIN_PRESET_NAME, MakeQueue(agentB, {5}));
         }
 
@@ -92,6 +100,19 @@ namespace {
                 settings.stages.push_back(stage);
             }
 
+            return settings;
+        }
+
+        static ForgeSettings MakeParamTest(const std::string& agentName) {
+            ParamTestSettings paramTest;
+            paramTest.chain = {{"example-ball-chase", 2 * OneMillion}, {"example-basic-score", 4 * OneMillion}};
+            paramTest.arms.resize(2);
+            paramTest.arms[0].name = "baseline";
+            paramTest.arms[1].name = "wide";
+
+            ForgeSettings settings;
+            settings.agentName = agentName;
+            settings.paramTest = paramTest;
             return settings;
         }
 
@@ -118,12 +139,18 @@ namespace {
 
 class TrainingDashboardTests {
 public:
-    /** A window that reads and writes only the fixture's app state, showing the fixture's first agent. */
+    /** A window that reads and writes only the fixture's app state and benchmark setup, showing the fixture's first agent. */
     static std::unique_ptr<MainWindow> MakePresetWindow(const PresetFixture& fixture) {
         const bool loadSettings = false;
         std::unique_ptr<MainWindow> window(new MainWindow(nullptr, loadSettings));
         window->m_saveDebounceTimer->stop();
+
+        const fs::path benchmarkSettingsPath = fs::path(fixture.directory.path().toStdString()) / "forge_model_benchmark_settings.json";
         window->m_appStatePath = fixture.appStatePath;
+        window->m_modelBenchmarkWidget->m_appStatePath = fixture.appStatePath;
+        window->m_modelBenchmarkWidget->m_settingsPath = benchmarkSettingsPath;
+        window->m_paramTestingWidget->m_benchmarkSettingsPath = benchmarkSettingsPath;
+
         window->LoadTrainingAgent(QString::fromStdString(fixture.agentA));
         return window;
     }
@@ -217,6 +244,31 @@ public:
         ASSERT_TRUE(ReadBytes(mainPath) == mainBytes);
 
         std::cout << "Preset switch pending-save checks passed.\n";
+    }
+
+    static void ParamTestPresetIsReadOnly() {
+        PresetFixture fixture("ParamTest");
+        const fs::path sweepPath = GetPresetSettingsPath(fixture.agentA, "sweep");
+        const std::string sweepBytes = ReadBytes(sweepPath);
+
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        SelectPresetInPicker(*window, "sweep");
+        ASSERT_TRUE(window->ui->presetCombo->currentText().contains("param test"));
+        ASSERT_EQ(window->m_queueWidget->Stages().size(), size_t(4));
+        ASSERT_TRUE(window->m_queueWidget->IsReadOnly());
+        ASSERT_FALSE(window->ui->paramTestNoticeLabel->isHidden());
+        ASSERT_FALSE(window->ui->newBuildBtn->isEnabled());
+        ASSERT_FALSE(window->ui->renameBuildBtn->isEnabled());
+
+        window->SaveSettingsNow();
+        ASSERT_TRUE(ReadBytes(sweepPath) == sweepBytes);
+
+        SelectPresetInPicker(*window, "main");
+        ASSERT_FALSE(window->m_queueWidget->IsReadOnly());
+        ASSERT_TRUE(window->ui->paramTestNoticeLabel->isHidden());
+        ASSERT_TRUE(window->ui->newBuildBtn->isEnabled());
+
+        std::cout << "Param-test preset checks passed.\n";
     }
 
     static void QueueStartFreshRoundTripsThroughStages() {
@@ -352,6 +404,474 @@ public:
         std::cout << "Planned label checks passed.\n";
     }
 
+    /** A Param Testing tab showing presetName of the fixture's first agent, its benchmark setup kept inside the fixture. */
+    static std::unique_ptr<ParamTestingWidget> MakeParamTestingWidget(const PresetFixture& fixture, const QString& presetName) {
+        std::unique_ptr<ParamTestingWidget> widget = std::make_unique<ParamTestingWidget>();
+        widget->m_benchmarkSettingsPath = fs::path(fixture.directory.path().toStdString()) / "forge_model_benchmark_settings.json";
+        widget->SetPreset(QString::fromStdString(fixture.agentA), presetName);
+        return widget;
+    }
+
+    static void ParamTestEditorBuildsTheSettings() {
+        PresetFixture fixture("ParamEditor");
+        const fs::path mainPath = GetPresetSettingsPath(fixture.agentA, MAIN_PRESET_NAME);
+        const fs::path queuePresetPath = GetPresetSettingsPath(fixture.agentA, "p");
+        const std::string mainBytes = ReadBytes(mainPath);
+        const std::string queuePresetBytes = ReadBytes(queuePresetPath);
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+
+        QString error;
+        ASSERT_TRUE(widget->CreateParamTestPreset("grid", &error));
+        ASSERT_EQ(widget->m_presetName, QString("grid"));
+        ASSERT_EQ(widget->m_armRows.size(), size_t(1));
+        ASSERT_EQ(widget->m_armRows[0].nameEdit->text(), QString("baseline"));
+
+        widget->m_startSegmentRadio->setChecked(true);
+        ASSERT_TRUE(widget->CurrentSettings().paramTest->start.mode == ParamTestStart::Mode::Segment);
+        widget->m_startFreshRadio->setChecked(true);
+
+        widget->m_addChainButton->click();
+        widget->m_addChainButton->click();
+        ASSERT_EQ(widget->m_chainRows.size(), size_t(2));
+        widget->m_chainRows[0].stageCombo->setCurrentText("example-ball-chase");
+        widget->m_chainRows[0].targetSpin->setValue(2.0);
+        widget->m_chainRows[1].stageCombo->setCurrentText("example-basic-score");
+        widget->m_chainRows[1].targetSpin->setValue(4.0);
+
+        widget->m_addArmButton->click();
+        ASSERT_EQ(widget->m_armRows.size(), size_t(2));
+        widget->m_armRows[1].nameEdit->setText("wide");
+        widget->m_armRows[1].notesEdit->setText("wider policy");
+
+        const ForgeSettings settings = widget->CurrentSettings();
+        ASSERT_TRUE(settings.paramTest.has_value());
+        const ParamTestSettings& paramTest = *settings.paramTest;
+        ASSERT_TRUE(paramTest.start.mode == ParamTestStart::Mode::New);
+        ASSERT_EQ(paramTest.chain.size(), size_t(2));
+        ASSERT_EQ(paramTest.chain[0].stageName, std::string("example-ball-chase"));
+        ASSERT_EQ(paramTest.chain[0].targetTotalTimesteps, 2 * OneMillion);
+        ASSERT_EQ(paramTest.chain[1].stageName, std::string("example-basic-score"));
+        ASSERT_EQ(paramTest.chain[1].targetTotalTimesteps, 4 * OneMillion);
+        ASSERT_EQ(paramTest.arms.size(), size_t(2));
+        ASSERT_EQ(paramTest.arms[0].name, std::string("baseline"));
+        ASSERT_EQ(paramTest.arms[1].name, std::string("wide"));
+        ASSERT_EQ(paramTest.arms[1].notes, std::string("wider policy"));
+        ASSERT_EQ(settings.stages.size(), size_t(4));
+        ASSERT_TRUE(settings.stages[3].paramTestOrigin.has_value());
+        ASSERT_TRUE(widget->m_runButton->isEnabled());
+
+        ASSERT_TRUE(widget->FlushPendingSave(&error));
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "grid"));
+        ASSERT_TRUE(saved.ok);
+        ASSERT_TRUE(saved.value.paramTest.has_value());
+        ASSERT_EQ(saved.value.paramTest->chain.size(), size_t(2));
+        ASSERT_EQ(saved.value.paramTest->arms[1].name, std::string("wide"));
+        ASSERT_TRUE(ReadBytes(mainPath) == mainBytes);
+        ASSERT_TRUE(ReadBytes(queuePresetPath) == queuePresetBytes);
+
+        std::cout << "Param-test editor checks passed.\n";
+    }
+
+    static void ParamTestOverrideChoicesAreTheSharedTable() {
+        const std::vector<OverrideChoice> choices = BuildOverrideChoices("example-agent", {"example-ball-chase"});
+        std::vector<std::pair<QString, QString>> offered;
+        for (const OverrideChoice& choice : choices) {
+            if (choice.kind == StageParameterOverrideKind::Hyperparameter)
+                offered.emplace_back(choice.group, choice.name);
+        }
+
+        std::vector<std::pair<QString, QString>> table;
+        for (const RocketForge::HyperparameterOverrideSpec& spec : RocketForge::TrainingStage::HyperparameterOverrides())
+            table.emplace_back(QString::fromStdString(spec.group), QString::fromStdString(spec.name));
+
+        ASSERT_TRUE(offered == table);
+
+        const auto optimizer = std::find_if(choices.begin(), choices.end(), [](const OverrideChoice& choice) {
+            return choice.group == "Training" && choice.name == "Optimizer Type";
+        });
+        ASSERT_TRUE(optimizer != choices.end());
+        ASSERT_FALSE(optimizer->allowedValues.isEmpty());
+
+        std::cout << "Override choice checks passed.\n";
+    }
+
+    static void ParamTestInvalidOverrideDisablesRun() {
+        PresetFixture fixture("ParamInvalid");
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+        ASSERT_TRUE(widget->m_validationErrors.isEmpty());
+        ASSERT_TRUE(widget->m_runButton->isEnabled());
+
+        widget->m_armRows[1].detailsButton->click();
+        ParamTestOverrideEditor* editor = widget->m_armRows[1].overridesEditor;
+        ASSERT_TRUE(editor != nullptr);
+
+        editor->m_kindCombo->setCurrentIndex(editor->m_kindCombo->findData(static_cast<int>(StageParameterOverrideKind::Hyperparameter)));
+        ASSERT_TRUE(editor->SelectChoice("Training", "Epochs"));
+        editor->m_valueEdit->setText("many");
+        editor->m_addButton->click();
+
+        ASSERT_EQ(widget->CurrentSettings().paramTest->arms[1].parameterOverrides.size(), size_t(1));
+        ASSERT_FALSE(widget->m_validationErrors.isEmpty());
+        ASSERT_FALSE(widget->m_runButton->isEnabled());
+        ASSERT_TRUE(widget->m_validationLabel->text().contains("Epochs"));
+
+        std::cout << "Invalid-override checks passed.\n";
+    }
+
+    static void ParamTestResetClearsOnlyThatArm() {
+        PresetFixture fixture("ParamReset");
+        ForgeSettings recorded = PresetFixture::MakeParamTest(fixture.agentA);
+        recorded.paramTest->arms[0].segmentIds = {"v1.00", "v1.01"};
+        recorded.paramTest->arms[1].segmentIds = {"v2.00", ""};
+        recorded.paramTest->arms[1].skipped = true;
+        PresetFixture::Save(fixture.agentA, "sweep", recorded);
+
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+        QString error;
+        ASSERT_TRUE(widget->ResetProgressNow("wide", &error));
+
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "sweep"));
+        ASSERT_TRUE(saved.ok);
+        const std::vector<ParamTestArm>& arms = saved.value.paramTest->arms;
+        const std::vector<std::string> baselineIds = {"v1.00", "v1.01"};
+        ASSERT_TRUE(arms[0].segmentIds == baselineIds);
+        ASSERT_FALSE(arms[1].skipped);
+        for (const std::string& segmentId : arms[1].segmentIds)
+            ASSERT_TRUE(segmentId.empty());
+
+        ASSERT_FALSE(widget->ResetProgressNow("missing", &error));
+
+        std::cout << "Param-test reset checks passed.\n";
+    }
+
+    static void ParamTestChoiceOverrideUsesItsCombo() {
+        PresetFixture fixture("ParamChoice");
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+
+        widget->m_armRows[1].detailsButton->click();
+        ParamTestOverrideEditor* editor = widget->m_armRows[1].overridesEditor;
+        ASSERT_TRUE(editor != nullptr);
+
+        editor->m_kindCombo->setCurrentIndex(editor->m_kindCombo->findData(static_cast<int>(StageParameterOverrideKind::Hyperparameter)));
+        ASSERT_TRUE(editor->SelectChoice("Training", "Optimizer Type"));
+        ASSERT_TRUE(editor->m_valueEdit->isHidden());
+        ASSERT_FALSE(editor->m_valueChoiceCombo->isHidden());
+
+        const QString chosen = editor->m_valueChoiceCombo->itemText(editor->m_valueChoiceCombo->count() - 1);
+        editor->m_valueChoiceCombo->setCurrentText(chosen);
+        editor->m_addButton->click();
+
+        const std::vector<StageParameterOverride> overrides = widget->CurrentSettings().paramTest->arms[1].parameterOverrides;
+        ASSERT_EQ(overrides.size(), size_t(1));
+        ASSERT_EQ(overrides[0].group, std::string("Training"));
+        ASSERT_EQ(overrides[0].name, std::string("Optimizer Type"));
+        ASSERT_EQ(QString::fromStdString(overrides[0].value), chosen);
+        ASSERT_TRUE(widget->m_validationErrors.isEmpty());
+
+        std::cout << "Choice-override checks passed.\n";
+    }
+
+    /** Rewrites the sweep preset's arm bookkeeping on disk, as a run or a remote-sync merge would behind the widget. */
+    static void RecordSweepProgressBehindTheWidget(const PresetFixture& fixture) {
+        ForgeSettingsLoadResult onDisk = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "sweep"));
+        ASSERT_TRUE(onDisk.ok);
+        onDisk.value.paramTest->arms[0].segmentIds = {"v1.00", "v1.01"};
+        onDisk.value.paramTest->arms[1].segmentIds = {"v2.00", ""};
+        onDisk.value.paramTest->arms[1].skipped = true;
+        PresetFixture::Save(fixture.agentA, "sweep", onDisk.value);
+    }
+
+    static void ParamTestSaveKeepsProgressRecordedOnDisk() {
+        PresetFixture fixture("ParamKeep");
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+        RecordSweepProgressBehindTheWidget(fixture);
+
+        widget->m_armRows[0].notesEdit->setText("edited note");
+        QString error;
+        ASSERT_TRUE(widget->FlushPendingSave(&error));
+
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "sweep"));
+        ASSERT_TRUE(saved.ok);
+        const std::vector<ParamTestArm>& arms = saved.value.paramTest->arms;
+        const std::vector<std::string> baselineIds = {"v1.00", "v1.01"};
+        const std::vector<std::string> wideIds = {"v2.00", ""};
+        ASSERT_EQ(arms[0].notes, std::string("edited note"));
+        ASSERT_TRUE(arms[0].segmentIds == baselineIds);
+        ASSERT_TRUE(arms[1].segmentIds == wideIds);
+        ASSERT_TRUE(arms[1].skipped);
+        ASSERT_TRUE(widget->CurrentSettings().paramTest->arms[0].segmentIds == baselineIds);
+
+        std::cout << "Recorded-progress save checks passed.\n";
+    }
+
+    static void ParamTestArmResetKeepsOtherArmsFromDisk() {
+        PresetFixture fixture("ParamResetDisk");
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+        RecordSweepProgressBehindTheWidget(fixture);
+
+        QString error;
+        ASSERT_TRUE(widget->ResetProgressNow("wide", &error));
+
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "sweep"));
+        ASSERT_TRUE(saved.ok);
+        const std::vector<ParamTestArm>& arms = saved.value.paramTest->arms;
+        const std::vector<std::string> baselineIds = {"v1.00", "v1.01"};
+        ASSERT_TRUE(arms[0].segmentIds == baselineIds);
+        ASSERT_FALSE(arms[1].skipped);
+        for (const std::string& segmentId : arms[1].segmentIds)
+            ASSERT_TRUE(segmentId.empty());
+
+        std::cout << "Arm reset against recorded progress checks passed.\n";
+    }
+
+    /** Gives the fixture's sweep preset build B1 and a param-test preset "grid" on the same build. */
+    static void PutParamTestsOnOneBuild(const PresetFixture& fixture) {
+        fixture.AddBuild(fixture.agentA, "B1");
+
+        for (const std::string& presetName : {"sweep", "grid"}) {
+            ForgeSettings paramTest = PresetFixture::MakeParamTest(fixture.agentA);
+            paramTest.buildName = "B1";
+            PresetFixture::Save(fixture.agentA, presetName, paramTest);
+        }
+    }
+
+    static void ParamTestRunRequestStartsTheTrainingRun() {
+        PresetFixture fixture("ParamRun");
+        PutParamTestsOnOneBuild(fixture);
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+
+        std::optional<ForgeSettings> dispatchedSettings;
+        QString dispatchedPath;
+        window->m_dispatchRun = [&](const ForgeSettings& settings, const QString& settingsPath) {
+            dispatchedSettings = settings;
+            dispatchedPath = settingsPath;
+            return true;
+        };
+
+        emit window->m_paramTestingWidget->RunRequested(QString::fromStdString(fixture.agentA), "sweep");
+
+        ASSERT_EQ(window->CurrentPresetName(), QString("sweep"));
+        ASSERT_TRUE(dispatchedSettings.has_value());
+        ASSERT_TRUE(fs::path(dispatchedPath.toStdString()) == GetPresetSettingsPath(fixture.agentA, "sweep"));
+        ASSERT_TRUE(dispatchedSettings->paramTest.has_value());
+        ASSERT_EQ(dispatchedSettings->stages.size(), size_t(4));
+        ASSERT_TRUE(dispatchedSettings->stages[3].paramTestOrigin.has_value());
+        ASSERT_TRUE(window->m_trainingActive);
+        ASSERT_TRUE(window->m_queueWidget->IsReadOnly());
+        ASSERT_EQ(window->m_paramTestingWidget->m_runningPreset, QString("sweep"));
+        ASSERT_TRUE(window->ui->saveAndSkipButton->toolTip().contains("abandons"));
+
+        ASSERT_TRUE(window->m_paramTestingWidget->m_runningBuildRoot.empty());
+        ASSERT_EQ(window->ParamTestStageText(0), QString("Arm baseline — stage 1 of 2"));
+        window->OnStageStarted(3, "example-basic-score", "v2.01");
+        ASSERT_EQ(window->m_progressMetricsGroup->title(), QString("Progress: Arm wide — stage 2 of 2"));
+        ASSERT_FALSE(window->m_paramTestingWidget->m_runningBuildRoot.empty());
+
+        // A skip of an entry already at its target abandons nothing.
+        window->OnStageSkipped(0, "Already at target.");
+        ASSERT_TRUE(window->m_queueWidget->m_rows[1]->m_etaLabel->text().isEmpty());
+
+        ForgeSettingsLoadResult abandoned = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "sweep"));
+        ASSERT_TRUE(abandoned.ok);
+        abandoned.value.paramTest->arms[1].skipped = true;
+        PresetFixture::Save(fixture.agentA, "sweep", abandoned.value);
+
+        window->OnStageSkipped(3, "Arm 'wide' abandoned.");
+        ASSERT_EQ(window->m_progressMetricsGroup->title(), QString("Progress"));
+        ASSERT_EQ(window->m_queueWidget->m_rows[2]->m_etaLabel->text(), QString("Abandoned"));
+        ASSERT_EQ(window->m_queueWidget->m_rows[3]->m_etaLabel->text(), QString("Abandoned"));
+        ASSERT_TRUE(window->m_queueWidget->m_rows[1]->m_etaLabel->text().isEmpty());
+
+        const bool benchmarkSetupWritten = false;
+        window->OnRunCompleted(benchmarkSetupWritten, "no arm finished");
+        window->OnTrainingFinished();
+        ASSERT_FALSE(window->m_trainingActive);
+        ASSERT_TRUE(window->m_paramTestingWidget->m_runningPreset.isEmpty());
+        ASSERT_TRUE(window->ParamTestStageText(0).isEmpty());
+        ASSERT_TRUE(window->m_paramTestingWidget->m_statusLabel->text().contains("no arm finished"));
+
+        std::cout << "Param-test run request checks passed.\n";
+    }
+
+    static void ParamTestRunCompletionSetsUpTheBenchmark() {
+        PresetFixture fixture("ParamDone");
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+
+        std::string error;
+        ASSERT_TRUE(GGL::JsonSaveToFile(ModelBenchmarkSettings{}, widget->m_benchmarkSettingsPath, &error));
+
+        int setupReadyCount = 0;
+        int benchmarkRequestCount = 0;
+        QObject::connect(widget.get(), &ParamTestingWidget::BenchmarkSetupReady, [&] { ++setupReadyCount; });
+        QObject::connect(widget.get(), &ParamTestingWidget::BenchmarkRunRequested, [&] { ++benchmarkRequestCount; });
+
+        widget->m_runBenchmarkCheck->setChecked(true);
+        widget->m_benchmarkGamesSpin->setValue(7);
+        const bool benchmarkSetupWritten = true;
+        widget->RunCompleted(benchmarkSetupWritten, {});
+
+        ASSERT_EQ(setupReadyCount, 1);
+        ASSERT_EQ(benchmarkRequestCount, 1);
+        const ModelBenchmarkSettingsLoadResult saved = LoadModelBenchmarkSettings(widget->m_benchmarkSettingsPath);
+        ASSERT_TRUE(saved.ok);
+        ASSERT_EQ(saved.value.maxGamesPerMode, 7);
+
+        widget->m_runBenchmarkCheck->setChecked(false);
+        widget->RunCompleted(benchmarkSetupWritten, {});
+        ASSERT_EQ(setupReadyCount, 2);
+        ASSERT_EQ(benchmarkRequestCount, 1);
+
+        std::cout << "Param-test completion checks passed.\n";
+    }
+
+    static void ParamTestEditsOtherPresetsOfTheRunningBuild() {
+        PresetFixture fixture("ParamLock");
+        PutParamTestsOnOneBuild(fixture);
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "grid");
+
+        ForgeSettings grid = widget->CurrentSettings();
+        TrainingBuildLock runLock(ForgeGUI::TrainingBuildRoot(grid));
+        widget->SetRunningPreset(QString::fromStdString(fixture.agentA), "sweep");
+
+        // Until the run reports that it holds the lock, a held lock may be another trainer's.
+        QString error;
+        widget->m_armRows[0].notesEdit->setText("refused before the run starts");
+        ASSERT_FALSE(widget->FlushPendingSave(&error));
+
+        widget->SetRunHoldsBuildLock();
+        widget->m_armRows[0].notesEdit->setText("edited during the run");
+        ASSERT_TRUE(widget->FlushPendingSave(&error));
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "grid"));
+        ASSERT_TRUE(saved.ok);
+        ASSERT_EQ(saved.value.paramTest->arms[0].notes, std::string("edited during the run"));
+
+        // With no run of its own, a held lock belongs to another trainer, so the save is refused.
+        widget->SetRunningPreset({}, {});
+        widget->m_armRows[0].notesEdit->setText("refused edit");
+        ASSERT_FALSE(widget->FlushPendingSave(&error));
+
+        std::cout << "Running-build lock checks passed.\n";
+    }
+
+    static void ParamTestSaveRefusesADeletedPreset() {
+        PresetFixture fixture("ParamGone");
+        const fs::path sweepPath = GetPresetSettingsPath(fixture.agentA, "sweep");
+        std::unique_ptr<ParamTestingWidget> widget = MakeParamTestingWidget(fixture, "sweep");
+        fs::remove(sweepPath);
+
+        widget->m_armRows[0].notesEdit->setText("edit of a deleted preset");
+        QString error;
+        ASSERT_FALSE(widget->FlushPendingSave(&error));
+        ASSERT_TRUE(error.contains("renamed or deleted"));
+        ASSERT_FALSE(fs::exists(sweepPath));
+
+        std::cout << "Deleted-preset save checks passed.\n";
+    }
+
+    static void TrainingTabDeleteDropsTheParamTestingEdit() {
+        PresetFixture fixture("ParamDelete");
+        const fs::path sweepPath = GetPresetSettingsPath(fixture.agentA, "sweep");
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        ParamTestingWidget& paramTesting = *window->m_paramTestingWidget;
+        paramTesting.SetPreset(QString::fromStdString(fixture.agentA), "sweep");
+        SelectPresetInPicker(*window, "sweep");
+
+        paramTesting.m_armRows[0].notesEdit->setText("pending when the preset is deleted");
+        ASSERT_TRUE(paramTesting.m_saveDebounceTimer->isActive());
+
+        QString error;
+        ASSERT_TRUE(window->DeleteCurrentPresetNow(&error));
+        ASSERT_EQ(window->CurrentPresetName(), QString("main"));
+        ASSERT_FALSE(paramTesting.m_saveDebounceTimer->isActive());
+        ASSERT_TRUE(paramTesting.m_presetName.isEmpty());
+        ASSERT_EQ(paramTesting.m_presetCombo->findData(QString("sweep")), -1);
+
+        ASSERT_TRUE(paramTesting.FlushPendingSave(&error));
+        ASSERT_FALSE(fs::exists(sweepPath));
+
+        std::cout << "Training-tab delete checks passed.\n";
+    }
+
+    static void PullReloadsTheParamTestingPreset() {
+        PresetFixture fixture("ParamPull");
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        ParamTestingWidget& paramTesting = *window->m_paramTestingWidget;
+        paramTesting.SetPreset(QString::fromStdString(fixture.agentA), "sweep");
+        const QString notStarted = paramTesting.m_armRows[0].stateLabel->text();
+
+        paramTesting.m_armRows[1].notesEdit->setText("pending during the pull");
+        RecordSweepProgressBehindTheWidget(fixture);
+        window->OnRemoteSyncFinished(ForgeGUI::RemoteSyncKind::Pull, ForgeGUI::RemoteSyncOutcome::Succeeded, 0);
+
+        const std::vector<std::string> baselineIds = {"v1.00", "v1.01"};
+        const ForgeSettings shown = paramTesting.CurrentSettings();
+        ASSERT_FALSE(paramTesting.m_saveDebounceTimer->isActive());
+        ASSERT_TRUE(shown.paramTest->arms[0].segmentIds == baselineIds);
+        ASSERT_TRUE(shown.paramTest->arms[1].skipped);
+        ASSERT_EQ(shown.paramTest->arms[1].notes, std::string("pending during the pull"));
+        ASSERT_TRUE(paramTesting.m_armRows[0].stateLabel->text() != notStarted);
+
+        std::cout << "Pull reload checks passed.\n";
+    }
+
+    static void TrainingTabRenameKeepsTheParamTestingPreset() {
+        PresetFixture fixture("ParamRename");
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        ParamTestingWidget& paramTesting = *window->m_paramTestingWidget;
+        paramTesting.SetPreset(QString::fromStdString(fixture.agentA), "sweep");
+        SelectPresetInPicker(*window, "sweep");
+
+        paramTesting.m_armRows[0].notesEdit->setText("pending when the preset is renamed");
+        ASSERT_TRUE(paramTesting.m_saveDebounceTimer->isActive());
+
+        QString error;
+        ASSERT_TRUE(window->RenameCurrentPresetNow("grid", &error));
+        ASSERT_EQ(window->CurrentPresetName(), QString("grid"));
+        ASSERT_EQ(paramTesting.m_presetName, QString("grid"));
+        ASSERT_EQ(paramTesting.m_presetCombo->currentData().toString(), QString("grid"));
+        ASSERT_EQ(paramTesting.m_presetCombo->findData(QString("sweep")), -1);
+        ASSERT_EQ(paramTesting.m_armRows[0].notesEdit->text(), QString("pending when the preset is renamed"));
+        ASSERT_FALSE(fs::exists(GetPresetSettingsPath(fixture.agentA, "sweep")));
+
+        std::cout << "Training-tab rename checks passed.\n";
+    }
+
+    static void ParamTestSaveUpdatesTheTrainingTab() {
+        PresetFixture fixture("ParamShown");
+        PutParamTestsOnOneBuild(fixture);
+        fixture.AddBuild(fixture.agentA, "B2");
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        ParamTestingWidget& paramTesting = *window->m_paramTestingWidget;
+        paramTesting.SetPreset(QString::fromStdString(fixture.agentA), "sweep");
+        SelectPresetInPicker(*window, "sweep");
+        ASSERT_EQ(window->CurrentBuildName(), QString("B1"));
+
+        const auto pickBuild = [&paramTesting](const QString& buildName) {
+            if (paramTesting.m_buildCombo->findText(buildName) < 0)
+                paramTesting.m_buildCombo->addItem(buildName);
+
+            paramTesting.m_buildCombo->setCurrentIndex(paramTesting.m_buildCombo->findText(buildName));
+        };
+
+        pickBuild("B2");
+        QString error;
+        ASSERT_TRUE(paramTesting.FlushPendingSave(&error));
+        ASSERT_EQ(window->CurrentBuildName(), QString("B2"));
+
+        // Remote sync flushes both tabs before it reads the preset's file.
+        pickBuild("B1");
+        ASSERT_TRUE(paramTesting.m_saveDebounceTimer->isActive());
+        emit window->m_remoteSyncPanel->FlushSettingsRequested();
+        ASSERT_FALSE(paramTesting.m_saveDebounceTimer->isActive());
+        ASSERT_EQ(window->CurrentBuildName(), QString("B1"));
+
+        const ForgeSettingsLoadResult saved = LoadForgeSettings(GetPresetSettingsPath(fixture.agentA, "sweep"));
+        ASSERT_TRUE(saved.ok);
+        ASSERT_EQ(saved.value.buildName, std::string("B1"));
+
+        std::cout << "Param-test save reaches the Training tab checks passed.\n";
+    }
+
     static void CatalogReuse() {
         QTemporaryDir directory;
         ASSERT_TRUE(directory.isValid());
@@ -401,9 +921,9 @@ public:
         VersionManagementDialog versionDialog(agentName, "Learning", {}, trainingActive, {}, {}, {}, {});
         ParamTestingWidget paramTesting;
         paramTesting.FollowTrainingAgent(agentName);
-        waitUntil([&] { return versionDialog.m_versions.size() == 2 && paramTesting.m_baselineVersionCombo->count() == 1; });
+        waitUntil([&] { return versionDialog.m_versions.size() == 2 && paramTesting.m_startSegmentCombo->count() == 1; });
         ASSERT_EQ(versionDialog.CurrentBuildName(), QString("Learning"));
-        ASSERT_EQ(paramTesting.CurrentBaselineSegmentId(), QString("v1.00"));
+        ASSERT_EQ(paramTesting.CurrentStartSegmentId(), QString("v1.00"));
         ASSERT_TRUE(versionDialog.m_catalog == paramTesting.m_catalog);
         ASSERT_EQ(versionDialog.m_catalog->Versions("Learning").size(), size_t(1));
         ASSERT_EQ(versionDialog.m_catalog->TrainingStages("Learning"), std::vector<std::string>{"starter"});
@@ -442,8 +962,8 @@ public:
         ASSERT_EQ(versionDialog.SelectedVersionId(), selected);
         ASSERT_EQ(versionDialog.m_table->columnWidth(0), 180);
         ASSERT_TRUE(versionDialog.m_catalog == paramTesting.m_catalog);
-        ASSERT_TRUE(paramTesting.m_baselineVersionCombo->currentText().contains("200"));
-        ASSERT_EQ(paramTesting.CurrentBaselineSegmentId(), selected.c_str());
+        ASSERT_TRUE(paramTesting.m_startSegmentCombo->currentText().contains("200"));
+        ASSERT_EQ(paramTesting.CurrentStartSegmentId(), selected.c_str());
 
         // A confirmation dialog must not have its selected row replaced under it.
         QDialog modal;
@@ -460,6 +980,48 @@ public:
         QObject::disconnect(connection);
 
         std::cout << "Shared catalog, cold selection, warm zero-read refresh, live autosaves, and modal selection checks passed.\n";
+    }
+
+    /**
+     * Saves PNGs of the Training and Param Testing tabs at a narrow and a wide window size, for checking layout by eye.
+     * Runs only when the exe is given an output folder; it checks nothing itself.
+     */
+    static void Snapshots(const QString& output) {
+        PresetFixture fixture("Snapshot");
+
+        ForgeSettings snapshotTest = PresetFixture::MakeParamTest(fixture.agentA);
+        snapshotTest.paramTest->chain = {{"example-ball-chase", 250 * OneMillion}, {"example-basic-score", 500 * OneMillion},
+            {"example-ball-chase", 1500 * OneMillion}};
+        snapshotTest.paramTest->arms[1].notes = "wider policy";
+        PresetFixture::Save(fixture.agentA, "snapshot", snapshotTest);
+
+        std::unique_ptr<MainWindow> window = MakePresetWindow(fixture);
+        window->m_paramTestingWidget->SetPreset(QString::fromStdString(fixture.agentA), "snapshot");
+        window->show();
+        QDir().mkpath(output);
+
+        auto save = [&](const QString& name, const QSize& size) {
+            QApplication::processEvents();
+            ASSERT_TRUE(window->grab().save(output + QString("/%1-%2x%3.png").arg(name).arg(size.width()).arg(size.height())));
+        };
+
+        const int trainingTab = 0;
+        const int paramTestingTab = 3;
+        for (const QSize size : {QSize(1280, 800), QSize(1800, 1000)}) {
+            window->resize(size);
+
+            window->m_modeSelector->setCurrentIndex(trainingTab);
+            save("training", size);
+
+            window->m_modeSelector->setCurrentIndex(paramTestingTab);
+            save("param-testing", size);
+
+            window->m_paramTestingWidget->m_chainRows[0].detailsButton->setChecked(true);
+            save("param-testing-expanded", size);
+            window->m_paramTestingWidget->m_chainRows[0].detailsButton->setChecked(false);
+        }
+
+        std::cout << "Snapshots saved to " << output.toStdString() << ".\n";
     }
 
     static void Run(const QString& output) {
@@ -655,12 +1217,30 @@ int main(int argc, char** argv) {
         TrainingDashboardTests::PresetSelectionSurvivesAgentSwitch();
         TrainingDashboardTests::PresetSaveWritesOnlyThatPreset();
         TrainingDashboardTests::PresetSwitchSavesThePendingEdit();
+        TrainingDashboardTests::ParamTestPresetIsReadOnly();
         TrainingDashboardTests::QueueStartFreshRoundTripsThroughStages();
         TrainingDashboardTests::QueueFirstRowHasNoStartFresh();
         TrainingDashboardTests::QueueResetClearsRecordedProgress();
         TrainingDashboardTests::QueueResetKeepsTheQueueWhenTheSaveIsRefused();
         TrainingDashboardTests::QueueLabelsShowEachPlannedSegment();
+        TrainingDashboardTests::ParamTestEditorBuildsTheSettings();
+        TrainingDashboardTests::ParamTestOverrideChoicesAreTheSharedTable();
+        TrainingDashboardTests::ParamTestInvalidOverrideDisablesRun();
+        TrainingDashboardTests::ParamTestResetClearsOnlyThatArm();
+        TrainingDashboardTests::ParamTestChoiceOverrideUsesItsCombo();
+        TrainingDashboardTests::ParamTestSaveKeepsProgressRecordedOnDisk();
+        TrainingDashboardTests::ParamTestArmResetKeepsOtherArmsFromDisk();
+        TrainingDashboardTests::ParamTestRunRequestStartsTheTrainingRun();
+        TrainingDashboardTests::ParamTestRunCompletionSetsUpTheBenchmark();
+        TrainingDashboardTests::ParamTestEditsOtherPresetsOfTheRunningBuild();
+        TrainingDashboardTests::ParamTestSaveRefusesADeletedPreset();
+        TrainingDashboardTests::TrainingTabDeleteDropsTheParamTestingEdit();
+        TrainingDashboardTests::TrainingTabRenameKeepsTheParamTestingPreset();
+        TrainingDashboardTests::PullReloadsTheParamTestingPreset();
+        TrainingDashboardTests::ParamTestSaveUpdatesTheTrainingTab();
         TrainingDashboardTests::Run(output);
+        if (!output.isEmpty())
+            TrainingDashboardTests::Snapshots(output);
         std::cout.rdbuf(original);
         std::cout.clear();
         std::cout << "Training dashboard checks passed.\n";

@@ -2,6 +2,7 @@
 
 #include "AppStateFile.h"
 #include "ForgeSettings.h"
+#include "ParamTesting/ParamTestExpansion.h"
 #include "StageQueue/StageQueueRunner.h"
 
 #include <GigaLearnInfer/JsonArchive.h>
@@ -136,7 +137,10 @@ void RocketForgeTraining::SaveSelectedPreset(const string& agentName, const stri
 
 void RocketForgeTraining::ClearPresetProgress(ForgeSettings& settings)
 {
-	ResetQueueProgress(settings);
+	if (settings.paramTest.has_value())
+		ResetParamTestProgress(settings);
+	else
+		ResetQueueProgress(settings);
 }
 
 namespace {

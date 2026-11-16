@@ -384,7 +384,7 @@ When all of these checks pass, you're ready to train remotely.
 1. In the GUI, pick the agent, the preset, and the training settings.
 
    Selecting them writes the `forge_app_state.json` file (the selected agent and preset)
-   and the preset's settings file (its stage queue).
+   and the preset's settings file (the stage queue or param test).
    Both are baked into the image, but a pod trains `main` unless its start command names another preset;
    see [Run a preset on a pod](#run-a-preset-on-a-pod).
 
@@ -488,7 +488,7 @@ When all of these checks pass, you're ready to train remotely.
 
 ## Run a preset on a pod
 
-A training preset is a named stage queue stored in `presets/<name>.json`
+A training preset is a named stage queue or param test stored in `presets/<name>.json`
 beside the agent's `forge_settings.json` (the default `main` preset).
 The pod's entrypoint trains the preset that its start command names with `--preset`,
 the same way it reads `--agent`:
@@ -583,6 +583,7 @@ Every script gets `-Preset` with the selected preset, and the argument is left o
 Output streams into **Console Output**, and **Cancel** stops the script and everything that it launched.
 After any pull, the GUI reloads the selected preset's settings file,
 so the next auto-save doesn't overwrite the segment IDs that a remote run recorded.
+The **Param Testing** tab adopts the arm progress that a pull merged into a param-test preset in the same way.
 
 The GUI passes `-PlainProgress`, which every sync script accepts.
 It replaces rclone's in-place `-P` display with one-line statistics every two seconds,

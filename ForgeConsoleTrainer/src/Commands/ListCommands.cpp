@@ -103,9 +103,10 @@ namespace {
 		return output;
 	}
 
-	/** A loaded preset's kind and progress, as `list presets` shows them. */
+	/** A loaded preset's kind, arm count and progress, as `list presets` shows them. */
 	struct PresetSummary {
 		string kind;
+		optional<size_t> arms;
 		string progress;
 	};
 
@@ -115,7 +116,27 @@ namespace {
 			return !stage.createdSegmentId.empty();
 		});
 
-		return { "queue", to_string(recorded) + "/" + to_string(settings.stages.size()) + " entries" };
+		return { "queue", nullopt, to_string(recorded) + "/" + to_string(settings.stages.size()) + " entries" };
+	}
+
+	/** An arm counts as done once its last chain slot is recorded; a skipped arm counts only as skipped. */
+	PresetSummary SummarizeParamTest(const ParamTestSettings& paramTest)
+	{
+		const size_t chainLength = paramTest.chain.size();
+
+		size_t done = 0;
+		size_t skipped = 0;
+		for (const ParamTestArm& arm : paramTest.arms) {
+			if (arm.skipped)
+				skipped++;
+			else if (chainLength > 0 && arm.segmentIds.size() >= chainLength && !arm.segmentIds[chainLength - 1].empty())
+				done++;
+		}
+
+		const size_t arms = paramTest.arms.size();
+		const string progress = to_string(done) + " done, " + to_string(skipped) + " skipped, " + to_string(arms) + " arms";
+
+		return { "param test", arms, progress };
 	}
 
 	ListOutput ListPresets(const CliArgs& args)
@@ -124,7 +145,7 @@ namespace {
 		const string defaultPreset = LoadSelectedPreset(agentName);
 
 		ListOutput output;
-		output.headers = { "preset", "kind", "build", "progress", "default" };
+		output.headers = { "preset", "kind", "build", "arms", "progress", "default" };
 		output.resolved = { { "agent", agentName } };
 
 		for (const string& name : ListPresetNames(agentName)) {
@@ -134,19 +155,22 @@ namespace {
 			string buildName;
 			PresetSummary summary;
 			if (!loaded.ok) {
-				summary = { "invalid", loaded.errors.empty() ? string() : loaded.errors.front() };
+				summary = { "invalid", nullopt, loaded.errors.empty() ? string() : loaded.errors.front() };
 			} else {
 				buildName = BuildNameOrDefault(loaded.value);
-				summary = SummarizeQueue(loaded.value);
+				summary = loaded.value.paramTest.has_value() ? SummarizeParamTest(*loaded.value.paramTest) : SummarizeQueue(loaded.value);
 			}
 
 			const bool isDefault = name == defaultPreset;
+			const string armsText = summary.arms.has_value() ? to_string(*summary.arms) : string();
+			const nlohmann::json armsJson = summary.arms.has_value() ? nlohmann::json(*summary.arms) : nlohmann::json();
 
-			output.rows.push_back({ name, summary.kind, buildName, summary.progress, Mark(isDefault) });
+			output.rows.push_back({ name, summary.kind, buildName, armsText, summary.progress, Mark(isDefault) });
 			output.json.push_back({
 				{ "name", name },
 				{ "kind", summary.kind },
 				{ "build", buildName },
+				{ "arms", armsJson },
 				{ "progress", summary.progress },
 				{ "default", isDefault },
 				{ "path", path.string() },

@@ -6,11 +6,11 @@
 #include <QSet>
 #include <QString>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
 
-#include <ParamTesting/ParamTesting.h>
 #include "RemoteSync/RemoteSyncCommand.h"
 #include "RewardVisualizer/TrainingLogParser.h"
 #include "Settings/ForgePresets.h"
@@ -74,8 +74,7 @@ class QTimer;
  * The member functions are defined across several files, one per section below:
  *   mainwindow.cpp                    window construction, theme, window events, training monitor, log panel
  *   MainWindowSettings.cpp            agent/build/preset selection and settings persistence
- *   MainWindowRunControl.cpp          queue training and debug render runs, and locking other tabs while one is active
- *   MainWindowParamTestingPreview.cpp showing a Param Testing run in the Training tab
+ *   MainWindowRunControl.cpp          queue and param-test runs, debug render runs, and locking other tabs while one is active
  *   MainWindowDashboard.cpp           the live stats cards, log event routing, and ETA tracking
  */
 class MainWindow : public QMainWindow
@@ -131,16 +130,14 @@ private slots:
     void OnDebugRenderFinished();
     void OnDebugRenderFailed(const QString& error, bool simulatorUnavailable);
     void OnModelBenchmarkRunningChanged(bool running);
-    void OnParamTestingRunningChanged(bool running);
     void OnRemoteSyncRunningChanged(bool running, ForgeGUI::RemoteSyncKind kind);
     void OnRemoteSyncFinished(ForgeGUI::RemoteSyncKind kind, ForgeGUI::RemoteSyncOutcome outcome, int exitCode);
     void UpdateRemoteSyncPanelState();
 
-    /**************** Param Testing preview (MainWindowParamTestingPreview.cpp) ****************/
-    void OnParamTestingTrainingPreviewRequested(RocketForgeTraining::ParamTestingConfig config);
-    void OnParamTestingPreviewStageStarted(int index, QString stageName, QString versionId);
-    void OnParamTestingPreviewStageCompleted(int index, QString versionId);
-    void OnParamTestingPreviewFinished();
+    /** Shows the agent's preset on the Training tab, reloaded from its file, and starts it as the Start button does. */
+    void OnParamTestRunRequested(const QString& agentName, const QString& presetName);
+
+    void OnRunCompleted(bool benchmarkSetupWritten, const QString& benchmarkSetupError);
     void OnParamTestingBenchmarkRunRequested();
 
     /**************** Dashboard (MainWindowDashboard.cpp) ****************/
@@ -185,6 +182,9 @@ private:
 
     void RefreshPresetCombo();
 
+    /** Saves the pending edits of the Training and Param Testing tabs, so the preset files hold what both tabs show. */
+    void FlushPresetEdits();
+
     /** Enables the preset picker and queue editing for the active run state and the preset's kind. */
     void UpdatePresetControls();
 
@@ -193,6 +193,12 @@ private:
      * False with error set, and the queue untouched, when the preset could not be written.
      */
     bool ResetQueueProgressNow(QString* error);
+
+    /** Deletes the current preset's file and shows main. OnDeletePresetClicked confirms first. False with error set on failure. */
+    bool DeleteCurrentPresetNow(QString* error);
+
+    /** Renames the current preset's file to newName and shows it. OnRenamePresetClicked asks for the name. False with error set on failure. */
+    bool RenameCurrentPresetNow(const QString& newName, QString* error);
 
     /** Writes settings to the current preset under the build's writer lock. False with error set when it could not. */
     bool WriteSettingsToPreset(const RocketForgeTraining::ForgeSettings& settings, QString* error);
@@ -208,18 +214,24 @@ private:
     /**************** Run control (MainWindowRunControl.cpp) ****************/
     void SetTrainingActive(bool active);
 
+    /** Ends the run on the Training and Param Testing tabs once the worker reports it finished or failed. */
+    void EndTrainingRun();
+
+    /** The arm of the running param test's entry at index when that arm has been abandoned, read from the preset's file. */
+    std::optional<size_t> AbandonedParamTestArm(int index) const;
+
     /** Tells the File Management tab which segment is training, so it can mark that row, then refreshes the tab. */
     void RefreshFileManagementRunContext(bool runActive, const QString& agentName);
 
     void UpdateBuildPromptState();
     void UpdateStatusBarState();
 
-    /**************** Param Testing preview (MainWindowParamTestingPreview.cpp) ****************/
-    void SetTrainingTabLockedForParamTesting(bool locked);
-
     /**************** Dashboard (MainWindowDashboard.cpp) ****************/
     void ConfigureDashboardBlocks();
     void UpdateProgressBlock(const QString& etaText = {});
+
+    /** "Arm <name> — stage <n> of <chain>" for an entry of the running param test, or empty for a queue run. */
+    QString ParamTestStageText(int index) const;
     void LoadActiveTrainingDurationBaselines(const QString& segmentId);
 
     /** Resets the cards and clocks for a run that is about to start. */
@@ -276,10 +288,8 @@ private:
 
     bool    m_trainingActive = false;
     bool    m_modelBenchmarkActive = false;
-    bool    m_paramTestingActive = false;
     bool    m_remoteSyncActive = false;
     ForgeGUI::RemoteSyncPanel* m_remoteSyncPanel = nullptr;
-    bool    m_paramTestingPreviewActive = false;
     bool    m_colorsEnabled = true;
 
     // NOTE: Always equals (m_activeRunMode == ActiveRunMode::Debug); the bool is a convenience for guard expressions.
@@ -288,14 +298,17 @@ private:
     /** Agent that owns the in-flight debug render, which the Debug tab selects independently of the Training tab. */
     QString m_debugRenderAgent;
 
-    QString m_savedParamTestingQueueAgent;
-    QString m_savedParamTestingQueueBuild;
-    QString m_paramTestingPreviewAgent;
-    QString m_paramTestingPreviewBuild;
-    std::vector<RocketForgeTraining::StageSettings> m_savedParamTestingQueueStages;
+    /** Set while a param test runs: the expanded settings it was dispatched with, whose entries name their arm. */
+    std::optional<RocketForgeTraining::ForgeSettings> m_runningParamTest;
+
+    /** Hands a prepared run and its settings path to the training worker; false when it could not be dispatched. */
+    std::function<bool(const RocketForgeTraining::ForgeSettings&, const QString&)> m_dispatchRun;
 
     QString m_currentAgent;
     QString m_currentPreset = QString::fromStdString(RocketForgeTraining::MAIN_PRESET_NAME);
+
+    /** Set when the current preset is a param test: the Training tab shows its expanded stages and never saves it. */
+    std::optional<RocketForgeTraining::ParamTestSettings> m_loadedParamTest;
 
     /** forge_app_state.json, which holds the selected agent and each agent's selected preset. */
     std::filesystem::path m_appStatePath = RocketForgeTraining::GetAppStatePath();
@@ -304,6 +317,12 @@ private:
     QAction* m_deletePresetAction = nullptr;
 
     bool    m_stopRequested = false;
+
+    /** Set by the worker's Completed signal for the run that is ending, with its benchmark setup outcome. */
+    bool    m_runCompleted = false;
+    bool    m_runBenchmarkSetupWritten = false;
+    QString m_runBenchmarkSetupError;
+
     bool    m_closeAfterTraining = false;
     QString m_runOutcome = "Idle";
     QString m_lastTrainingError;

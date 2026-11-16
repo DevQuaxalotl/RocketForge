@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TrainingStageTypes.h"
+#include "TrainingSetup/HyperparameterOverrides.h"
 #include "TrainingSetup/TrainingParameterOverride.h"
 #include "Rewards/RewardSpec.h"
 #include "Rewards/RewardCache.h"
@@ -87,6 +88,9 @@ namespace RocketForge
 
 		/** Reapplies hyperparameter overrides after config refreshes such as ApplySegmentId(). */
 		void ApplyParameterOverrides();
+
+		/** Every hyperparameter a StageParameterOverride can replace, in one table shared by validation and application. */
+		static const std::vector<HyperparameterOverrideSpec>& HyperparameterOverrides();
 
 		/** Returns rewards with any configured reward-weight overrides applied. */
 		std::vector<RLGC::WeightedReward> GetConfiguredRewards() const;

@@ -1,6 +1,8 @@
 #include "TimestepSpinBox.h"
 #include "FormatUtils.h"
 
+#include <algorithm>
+
 #include <QColor>
 #include <QIcon>
 #include <QLineEdit>
@@ -19,6 +21,8 @@ namespace
 	constexpr int StepButtonGap = 2;
 	constexpr int StepButtonRightMargin = 3;
 	constexpr int StepButtonTextMargin = 18;
+	constexpr int FramePadding = 24;
+	constexpr const char* WidestValueText = "999.99M";
 
 	QIcon MakeStepChevronIcon(bool up)
 	{
@@ -103,6 +107,22 @@ void TimestepSpinBox::stepBy(int steps)
 	}
 
 	setValue(v + steps * step);
+}
+
+QSize TimestepSpinBox::sizeHint() const
+{
+	QSize hint = QDoubleSpinBox::sizeHint();
+	hint.setWidth(std::max(hint.width(), minimumSizeHint().width()));
+	return hint;
+}
+
+QSize TimestepSpinBox::minimumSizeHint() const
+{
+	// The base hint is sized for the text alone, but the step buttons sit over the line edit's right side.
+	QSize hint = QDoubleSpinBox::minimumSizeHint();
+	const int valueWidth = fontMetrics().horizontalAdvance(WidestValueText) + lineEdit()->textMargins().right() + FramePadding;
+	hint.setWidth(std::max(hint.width(), valueWidth));
+	return hint;
 }
 
 void TimestepSpinBox::resizeEvent(QResizeEvent* event)

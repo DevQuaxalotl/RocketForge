@@ -257,14 +257,10 @@ void MainWindow::LoadActiveTrainingDurationBaselines(const QString& segmentId)
     m_activeLineageTrainingSecondsBase = 0.0;
     m_activeSegmentStartTimesteps = 0;
 
-    const QString agentName = m_paramTestingPreviewActive && !m_paramTestingPreviewAgent.isEmpty()
-        ? m_paramTestingPreviewAgent
-        : m_currentAgent;
-
-    if (agentName.isEmpty() || m_activeBuildName.isEmpty() || segmentId.isEmpty())
+    if (m_currentAgent.isEmpty() || m_activeBuildName.isEmpty() || segmentId.isEmpty())
         return;
 
-    BuildStorage storage(ResolveAgentModelsFolder(agentName.toStdString()), m_activeBuildName.toStdString());
+    BuildStorage storage(ResolveAgentModelsFolder(m_currentAgent.toStdString()), m_activeBuildName.toStdString());
     const std::string segmentIdStd = segmentId.toStdString();
     std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(segmentIdStd);
 
@@ -311,6 +307,10 @@ void MainWindow::UpdateProgressBlock(const QString& etaText)
         !m_progressRemainingValueLabel || !m_progressEtaValueLabel || !m_progressSegmentTimeValueLabel)
         return;
 
+    const QString armText = ParamTestStageText(m_activeStageIndex);
+    if (m_progressMetricsGroup)
+        m_progressMetricsGroup->setTitle(armText.isEmpty() ? QString("Progress") : "Progress: " + armText);
+
     const bool hasActiveStage = m_activeStageIndex >= 0 && m_queueWidget;
     const std::vector<StageSettings> stages = hasActiveStage ? m_queueWidget->Stages() : std::vector<StageSettings>{};
 
@@ -343,6 +343,24 @@ void MainWindow::UpdateProgressBlock(const QString& etaText)
         m_progressEtaValueLabel->setText(EtaValueText(etaText));
 
     UpdateTrainingDurationDisplays();
+}
+
+QString MainWindow::ParamTestStageText(int index) const
+{
+    if (!m_runningParamTest || index < 0 || index >= (int)m_runningParamTest->stages.size())
+        return {};
+
+    const std::optional<ParamTestOrigin>& origin = m_runningParamTest->stages[index].paramTestOrigin;
+    if (!origin)
+        return {};
+
+    const ParamTestSettings& paramTest = *m_runningParamTest->paramTest;
+    const QString armName = QString::fromStdString(paramTest.arms[origin->armIndex].name);
+
+    return QString("Arm %1 \u2014 stage %2 of %3")
+        .arg(armName)
+        .arg(origin->chainIndex + 1)
+        .arg(paramTest.chain.size());
 }
 
 void MainWindow::UpdateTrainingDurationDisplays()
@@ -399,10 +417,9 @@ void MainWindow::SeedSkillRatingsFromActiveSegment()
     m_hasLastSkillTest = false;
     ResetSkillRatings();
 
-    const QString agent = m_paramTestingPreviewActive ? m_paramTestingPreviewAgent : m_currentAgent;
-    if (!m_skillRatings || agent.isEmpty() || m_activeBuildName.isEmpty() || m_activeVersionId.isEmpty()) return;
+    if (!m_skillRatings || m_currentAgent.isEmpty() || m_activeBuildName.isEmpty() || m_activeVersionId.isEmpty()) return;
 
-    BuildStorage storage(ResolveAgentModelsFolder(agent.toStdString()), m_activeBuildName.toStdString());
+    BuildStorage storage(ResolveAgentModelsFolder(m_currentAgent.toStdString()), m_activeBuildName.toStdString());
     if (const std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(m_activeVersionId.toStdString()))
         m_skillRatings->SeedFromSegment(storage, *segment);
 }
@@ -697,13 +714,13 @@ TrainingMonitorSnapshot MainWindow::BuildTrainingMonitorSnapshot() const
 {
     TrainingMonitorSnapshot snapshot;
 
-    if (m_trainingActive || m_paramTestingPreviewActive) {
+    if (m_trainingActive) {
         if (m_stopRequested)
             snapshot.status = "Stopping...";
         else if (m_skillTestInProgress)
             snapshot.status = "Skill test running";
         else
-            snapshot.status = "Training: " + (m_paramTestingPreviewActive ? m_paramTestingPreviewAgent : m_currentAgent);
+            snapshot.status = "Training: " + m_currentAgent;
     } else {
         snapshot.status = m_runOutcome;
     }

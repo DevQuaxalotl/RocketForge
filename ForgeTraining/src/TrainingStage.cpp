@@ -13,6 +13,7 @@
 
 #include "AgentModelPaths.h"
 #include "StaticOpponents/StaticOpponentSelection.h"
+#include "TrainingSetup/HyperparameterOverrides.h"
 
 #include <cctype>
 #ifdef __GNUG__
@@ -48,141 +49,13 @@ namespace RocketForge
 			return path;
 		}
 
-		std::string Trim(const std::string& text)
-		{
-			const size_t first = text.find_first_not_of(" \t\r\n");
-			if (first == std::string::npos)
-				return {};
-
-			const size_t last = text.find_last_not_of(" \t\r\n");
-			return text.substr(first, last - first + 1);
-		}
-
-		std::string CleanNumberText(const std::string& text)
-		{
-			std::string result;
-			result.reserve(text.size());
-
-			for (char ch : Trim(text)) {
-				if (ch == ',' || ch == '\'' || ch == '_')
-					continue;
-				result.push_back(ch);
-			}
-
-			return result;
-		}
-
-		std::string Lower(const std::string& text)
-		{
-			std::string result = Trim(text);
-			for (char& ch : result)
-				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-
-			return result;
-		}
-
 		float ParseFloatOverride(const RocketForgeTraining::StageParameterOverride& override)
 		{
-			const std::string text = CleanNumberText(override.value);
-			try {
-				size_t consumed = 0;
-				const float value = std::stof(text, &consumed);
-				if (consumed == text.size())
-					return value;
-			} catch (...) {}
+			float value = 0.f;
+			if (!TryParseOverrideFloat(override.value, value))
+				RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" requires a float value, got \"" << override.value << "\"");
 
-			RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" requires a float value, got \"" << override.value << "\"");
-			return 0.f;
-		}
-
-		int64_t ParseInt64Override(const RocketForgeTraining::StageParameterOverride& override)
-		{
-			const std::string text = CleanNumberText(override.value);
-			try {
-				size_t consumed = 0;
-				const int64_t value = std::stoll(text, &consumed);
-				if (consumed == text.size())
-					return value;
-			} catch (...) {}
-
-			RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" requires an integer value, got \"" << override.value << "\"");
-			return 0;
-		}
-
-		uint64_t ParseUint64Override(const RocketForgeTraining::StageParameterOverride& override)
-		{
-			const std::string text = CleanNumberText(override.value);
-			try {
-				size_t consumed = 0;
-				const uint64_t value = std::stoull(text, &consumed);
-				if (consumed == text.size())
-					return value;
-			} catch (...) {}
-
-			RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" requires an unsigned integer value, got \"" << override.value << "\"");
-			return 0;
-		}
-
-		bool ParseBoolOverride(const RocketForgeTraining::StageParameterOverride& override)
-		{
-			const std::string text = Lower(override.value);
-			if (text == "true" || text == "1" || text == "yes" || text == "on")
-				return true;
-
-			if (text == "false" || text == "0" || text == "no" || text == "off")
-				return false;
-
-			RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" requires a bool value, got \"" << override.value << "\"");
-			return false;
-		}
-
-		GGL::CriticHeadLossWeighting ParseCriticHeadLossWeightingOverride(const RocketForgeTraining::StageParameterOverride& override)
-		{
-			GGL::CriticHeadLossWeighting weighting = GGL::CriticHeadLossWeighting::Equal;
-			if (GGL::CRITIC_HEAD_LOSS_WEIGHTING_NAMES.ValueOf(Trim(override.value), weighting))
-				return weighting;
-
-			RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" must be Equal or Contribution, got \""
-				<< override.value << "\"");
-			return weighting;
-		}
-
-		GGL::ScheduleShape ParseScheduleShapeOverride(const RocketForgeTraining::StageParameterOverride& override)
-		{
-			GGL::ScheduleShape shape = GGL::ScheduleShape::SINE;
-			if (GGL::SCHEDULE_SHAPE_NAMES.ValueOf(Trim(override.value), shape))
-				return shape;
-
-			RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" must be sine, linear, cosine or exponential, got \""
-				<< override.value << "\"");
-			return shape;
-		}
-
-		// Applies a "Schedules" override named "<scheduleName> <field>"; returns false when the name is not one of its fields.
-		bool ApplyScheduleOverride(
-			GGL::ScheduledFloat& scheduled,
-			const std::string& scheduleName,
-			const RocketForgeTraining::StageParameterOverride& override)
-		{
-			const std::string namePrefix = scheduleName + " ";
-			if (override.name.rfind(namePrefix, 0) != 0)
-				return false;
-
-			const std::string field = override.name.substr(namePrefix.size());
-			if (field == "Shape")
-				scheduled.shape = ParseScheduleShapeOverride(override);
-			else if (field == "Target")
-				scheduled.target = ParseFloatOverride(override);
-			else if (field == "Amplitude")
-				scheduled.amplitude = ParseFloatOverride(override);
-			else if (field == "Period Timesteps")
-				scheduled.period = ParseUint64Override(override);
-			else if (field == "Start Timestep")
-				scheduled.startTimestep = ParseUint64Override(override);
-			else
-				return false;
-
-			return true;
+			return value;
 		}
 
 		std::string MakePlayerMetricPrefix(const GameState& state)
@@ -553,189 +426,15 @@ namespace RocketForge
 			if (override.kind != RocketForgeTraining::StageParameterOverrideKind::Hyperparameter)
 				continue;
 
-			const std::string& group = override.group;
-			const std::string& name = override.name;
+			const HyperparameterOverrideSpec* spec = FindHyperparameterOverride(override.group, override.name);
+			if (!spec)
+				RG_ERR_CLOSE("Unsupported Param Testing hyperparameter override: " << override.group << " / " << override.name);
 
-			if (group == "Environment") {
-				if (name == "Games") {
-					learnerConfig.numGames = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Tick Skip") {
-					learnerConfig.tickSkip = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Action Delay") {
-					learnerConfig.actionDelay = static_cast<int>(ParseInt64Override(override));
-				} else {
-					RG_ERR_CLOSE("Unsupported Param Testing environment override: " << name);
-				}
-			} else if (group == "Training") {
-				if (name == "Timesteps / Iteration") {
-					timestepsPerIteration = static_cast<int>(ParseInt64Override(override));
-					learnerConfig.ppo.tsPerItr = timestepsPerIteration;
-					learnerConfig.ppo.batchSize = timestepsPerIteration;
-				} else if (name == "Batch Size") {
-					learnerConfig.ppo.batchSize = ParseInt64Override(override);
-				} else if (name == "Micro Batch Size") {
-					learnerConfig.ppo.microBatchSize = ParseInt64Override(override);
-				} else if (name == "Epochs") {
-					learnerConfig.ppo.epochs = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Random Seed") {
-					learnerConfig.randomSeed = ParseInt64Override(override);
-				} else if (name == "Learning Rate") {
-					learningRate = ParseFloatOverride(override);
-					learnerConfig.ppo.policyLR = learningRate;
-					learnerConfig.ppo.criticLR = learningRate;
-				} else if (name == "Policy LR") {
-					learnerConfig.ppo.policyLR = ParseFloatOverride(override);
-				} else if (name == "Critic LR") {
-					learnerConfig.ppo.criticLR = ParseFloatOverride(override);
-				} else if (name == "Entropy Scale") {
-					learnerConfig.ppo.entropyScale = ParseFloatOverride(override);
-				} else if (name == "GAE Gamma") {
-					learnerConfig.ppo.gaeGamma = ParseFloatOverride(override);
-				} else if (name == "GAE Lambda") {
-					learnerConfig.ppo.gaeLambda = ParseFloatOverride(override);
-				} else if (name == "Clip Range") {
-					learnerConfig.ppo.clipRange = ParseFloatOverride(override);
-				} else if (name == "Normalize Advantages") {
-					learnerConfig.ppo.normalizeAdvantages = ParseBoolOverride(override);
-				} else if (name == "Policy Grad Clip Norm") {
-					learnerConfig.ppo.policyGradClipNorm = ParseFloatOverride(override);
-				} else if (name == "Critic Head Loss Weighting") {
-					learnerConfig.ppo.decomposedCritic.lossWeighting = ParseCriticHeadLossWeightingOverride(override);
-				} else if (name == "Reward Clip Range") {
-					learnerConfig.ppo.rewardClipRange = ParseFloatOverride(override);
-				} else if (name == "Policy Temperature") {
-					learnerConfig.ppo.policyTemperature = ParseFloatOverride(override);
-				} else if (name == "Min Action Probability") {
-					learnerConfig.ppo.minActionProbability = ParseFloatOverride(override);
-				} else if (name == "Mask Entropy") {
-					learnerConfig.ppo.maskEntropy = ParseBoolOverride(override);
-				} else if (name == "Deterministic") {
-					learnerConfig.ppo.deterministic = ParseBoolOverride(override);
-				} else if (name == "Use Half Precision") {
-					learnerConfig.ppo.useHalfPrecision = ParseBoolOverride(override);
-				} else if (name == "Use TF32 Matmul") {
-					learnerConfig.ppo.useTF32Matmul = ParseBoolOverride(override);
-				} else if (name == "Use Half Precision Training") {
-					learnerConfig.ppo.useHalfPrecisionTraining = ParseBoolOverride(override);
-				} else if (name == "Adam Epsilon") {
-					learnerConfig.ppo.optimizer.adamEpsilon = ParseFloatOverride(override);
-				} else if (name == "Muon Momentum") {
-					learnerConfig.ppo.optimizer.muon.momentum = ParseFloatOverride(override);
-				} else if (name == "Muon Nesterov") {
-					learnerConfig.ppo.optimizer.muon.nesterov = ParseBoolOverride(override);
-				} else if (name == "Muon Newton-Schulz Steps") {
-					learnerConfig.ppo.optimizer.muon.newtonSchulzSteps = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Muon Weight Decay") {
-					learnerConfig.ppo.optimizer.muon.weightDecay = ParseFloatOverride(override);
-				} else if (name == "Overbatching") {
-					learnerConfig.ppo.overbatching = ParseBoolOverride(override);
-				} else if (name == "Max Episode Duration") {
-					learnerConfig.ppo.maxEpisodeDuration = ParseFloatOverride(override);
-				} else {
-					RG_ERR_CLOSE("Unsupported Param Testing training override: " << name);
-				}
-			} else if (group == "Schedules") {
-				const bool applied = ApplyScheduleOverride(learnerConfig.ppo.entropyScale, "PPO/Entropy Scale", override)
-					|| ApplyScheduleOverride(learnerConfig.ppo.policyLR, "PPO/Policy LR", override)
-					|| ApplyScheduleOverride(learnerConfig.ppo.criticLR, "PPO/Critic LR", override);
+			const std::string valueError = DescribeOverrideValueError(*spec, override.value);
+			if (!valueError.empty())
+				RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" " << valueError);
 
-				if (!applied)
-					RG_ERR_CLOSE("Unsupported Param Testing schedule override: " << name);
-			} else if (group == "PPG") {
-				if (name == "Policy Epochs") {
-					learnerConfig.ppg.policyEpochs = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Critic Epochs") {
-					learnerConfig.ppg.criticEpochs = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Aux Phase Interval") {
-					learnerConfig.ppg.auxPhaseInterval = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Aux Epochs") {
-					learnerConfig.ppg.auxEpochs = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Aux Batch Size") {
-					learnerConfig.ppg.auxBatchSize = ParseInt64Override(override);
-				} else if (name == "Aux Policy LR") {
-					learnerConfig.ppg.auxPolicyLR = ParseFloatOverride(override);
-				} else if (name == "Aux Critic LR") {
-					learnerConfig.ppg.auxCriticLR = ParseFloatOverride(override);
-				} else if (name == "Aux Value Loss Scale") {
-					learnerConfig.ppg.auxValueLossScale = ParseFloatOverride(override);
-				} else if (name == "Aux Policy Clone Loss Scale") {
-					learnerConfig.ppg.auxPolicyCloneLossScale = ParseFloatOverride(override);
-				} else if (name == "Aux True Critic Loss Scale") {
-					learnerConfig.ppg.auxTrueCriticLossScale = ParseFloatOverride(override);
-				} else if (name == "Aux Grad Clip") {
-					learnerConfig.ppg.auxGradClip = ParseFloatOverride(override);
-				} else {
-					RG_ERR_CLOSE("Unsupported Param Testing PPG override: " << name);
-				}
-			} else if (group == "Saving") {
-				if (name == "Timesteps / Save") {
-					learnerConfig.tsPerSave = ParseInt64Override(override);
-				} else if (name == "Timesteps / Version") {
-					learnerConfig.tsPerVersion = ParseInt64Override(override);
-				} else if (name == "Checkpoints To Keep") {
-					learnerConfig.checkpointsToKeep = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Save Policy Versions") {
-					learnerConfig.savePolicyVersions = ParseBoolOverride(override);
-				} else if (name == "Max Recent Versions") {
-					learnerConfig.maxRecentVersions = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Train Against Recent Versions") {
-					learnerConfig.trainAgainstRecentVersions = ParseBoolOverride(override);
-				} else if (name == "Train Against Recent Percent") {
-					learnerConfig.trainAgainstRecentPercent = ParseFloatOverride(override);
-				} else if (name == "Recent Opponent Cohort Size") {
-					learnerConfig.recentOpponentCohortSize = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Recent Opponent Rotation Timesteps") {
-					learnerConfig.recentOpponentRotationTimesteps = ParseUint64Override(override);
-				} else if (name == "Train Against Static Opponents") {
-					learnerConfig.trainAgainstStaticOpponents = ParseBoolOverride(override);
-				} else if (name == "Train Against Static Percent") {
-					learnerConfig.trainAgainstStaticPercent = ParseFloatOverride(override);
-				} else if (name == "Static Opponent Cohort Size") {
-					learnerConfig.staticOpponentCohortSize = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Static Opponent Rotation Timesteps") {
-					learnerConfig.staticOpponentRotationTimesteps = ParseUint64Override(override);
-				} else if (name == "Warm Start Policy") {
-					learnerConfig.warmStartPolicy = ParseBoolOverride(override);
-				} else if (name == "Warm Start Iterations") {
-					learnerConfig.warmStartIterations = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Warm Start Policy LR Multiplier") {
-					learnerConfig.warmStartPolicyLRMult = ParseFloatOverride(override);
-				} else {
-					RG_ERR_CLOSE("Unsupported Param Testing saving override: " << name);
-				}
-			} else if (group == "Normalization") {
-				if (name == "Standardize Obs") {
-					learnerConfig.standardizeObs = ParseBoolOverride(override);
-				} else if (name == "Standardize Returns") {
-					learnerConfig.standardizeReturns = ParseBoolOverride(override);
-				} else if (name == "Min Obs STD") {
-					learnerConfig.minObsSTD = ParseFloatOverride(override);
-				} else if (name == "Max Obs Mean Range") {
-					learnerConfig.maxObsMeanRange = ParseFloatOverride(override);
-				} else if (name == "Max Obs Samples") {
-					learnerConfig.maxObsSamples = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Max Return Samples") {
-					learnerConfig.maxReturnSamples = static_cast<int>(ParseInt64Override(override));
-				} else {
-					RG_ERR_CLOSE("Unsupported Param Testing normalization override: " << name);
-				}
-			} else if (group == "Skill Test") {
-				if (name == "Target Confidence") {
-					learnerConfig.skillTracker.targetConfidence = ParseFloatOverride(override);
-				} else if (name == "Reference Games") {
-					learnerConfig.skillTracker.referenceGamesPerOpponent = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Reference Calibration Games") {
-					learnerConfig.skillTracker.referenceCalibrationGames = static_cast<int>(ParseInt64Override(override));
-				} else if (name == "Rating Drift Per 100M") {
-					learnerConfig.skillTracker.ratingDriftSigmaPer100MTimesteps = ParseFloatOverride(override);
-				} else if (name == "Anchor Retire Win Prob") {
-					learnerConfig.skillTracker.anchorRetireExpectedWinProb = ParseFloatOverride(override);
-				} else {
-					RG_ERR_CLOSE("Unsupported Param Testing skill test override: " << name);
-				}
-			} else {
-				RG_ERR_CLOSE("Unsupported Param Testing hyperparameter override group: " << group << " / " << name);
-			}
+			spec->apply(*this, override.value);
 		}
 	}
 

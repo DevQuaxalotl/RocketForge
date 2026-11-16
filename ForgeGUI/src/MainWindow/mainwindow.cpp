@@ -234,21 +234,22 @@ void MainWindow::SetupModeTabs()
     });
 
     connect(m_modelBenchmarkWidget, &ModelBenchmarkWidget::RunningChanged, this, &MainWindow::OnModelBenchmarkRunningChanged);
-    connect(m_paramTestingWidget, &ParamTestingWidget::RunningChanged, this, &MainWindow::OnParamTestingRunningChanged);
 
     connect(m_paramTestingWidget,   &ParamTestingWidget::BenchmarkSetupReady,
             m_modelBenchmarkWidget, &ModelBenchmarkWidget::ReloadPersistedSetup);
     connect(m_paramTestingWidget, &ParamTestingWidget::BenchmarkRunRequested,
             this,                 &MainWindow::OnParamTestingBenchmarkRunRequested);
+    connect(m_paramTestingWidget, &ParamTestingWidget::RunRequested, this, &MainWindow::OnParamTestRunRequested);
+    connect(m_paramTestingWidget, &ParamTestingWidget::PresetsChanged, this, [this](const QString& agentName) {
+        if (agentName == m_currentAgent)
+            RefreshPresetCombo();
+    });
 
-    connect(m_paramTestingWidget, &ParamTestingWidget::TrainingPreviewRequested,
-            this,                 &MainWindow::OnParamTestingTrainingPreviewRequested);
-    connect(m_paramTestingWidget, &ParamTestingWidget::TrainingPreviewStageStarted,
-            this,                 &MainWindow::OnParamTestingPreviewStageStarted);
-    connect(m_paramTestingWidget, &ParamTestingWidget::TrainingPreviewStageCompleted,
-            this,                 &MainWindow::OnParamTestingPreviewStageCompleted);
-    connect(m_paramTestingWidget, &ParamTestingWidget::TrainingPreviewFinished,
-            this,                 &MainWindow::OnParamTestingPreviewFinished);
+    // The Training tab only displays a param-test preset, so it reads each save back; its build feeds runs and remote sync.
+    connect(m_paramTestingWidget, &ParamTestingWidget::PresetSaved, this, [this](const QString& agentName, const QString& presetName) {
+        if (agentName == m_currentAgent && presetName == m_currentPreset)
+            LoadOrCreateForgeSettings();
+    });
 }
 
 void MainWindow::SetupTrainingPane()
@@ -261,7 +262,7 @@ void MainWindow::SetupTrainingPane()
     m_remoteSyncPanel = new ForgeGUI::RemoteSyncPanel(QString::fromUtf8(PROJECT_ROOT), this);
     ui->leftPaneLayout->addWidget(m_remoteSyncPanel);
 
-    connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::FlushSettingsRequested, this, &MainWindow::FlushPendingSettingsSave);
+    connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::FlushSettingsRequested, this, &MainWindow::FlushPresetEdits);
     connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::RunningChanged,         this, &MainWindow::OnRemoteSyncRunningChanged);
     connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::Finished,               this, &MainWindow::OnRemoteSyncFinished);
     connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::LineReceived,           this, [this](const QString& line) {
@@ -287,6 +288,7 @@ void MainWindow::SetupWorkerThreads()
     m_worker->moveToThread(m_thread);
 
     connect(m_worker, &TrainingWorker::Finished,         this, &MainWindow::OnTrainingFinished);
+    connect(m_worker, &TrainingWorker::Completed,        this, &MainWindow::OnRunCompleted);
     connect(m_worker, &TrainingWorker::ErrorOccurred,    this, &MainWindow::OnTrainingError);
     connect(m_worker, &TrainingWorker::StageStarted,     this, &MainWindow::OnStageStarted);
     connect(m_worker, &TrainingWorker::StageCompleted,   this, &MainWindow::OnStageCompleted);
@@ -297,6 +299,13 @@ void MainWindow::SetupWorkerThreads()
     });
 
     m_thread->start();
+
+    m_dispatchRun = [this](const ForgeSettings& settings, const QString& settingsPath) {
+        m_worker->PrepareRun();
+        return QMetaObject::invokeMethod(m_worker, "RunTraining", Qt::QueuedConnection,
+            Q_ARG(RocketForgeTraining::ForgeSettings, settings),
+            Q_ARG(QString, settingsPath));
+    };
 
     m_bridge    = new DebugBridge(this);
     m_vizWindow = new RewardVisualizerWindow(m_bridge);
@@ -540,10 +549,9 @@ void MainWindow::changeEvent(QEvent* event)
         return;
 
     if (isMinimized()) {
-        const bool runActive = m_trainingActive || m_paramTestingPreviewActive;
         const bool autoShowEnabled = m_monitorAutoShowCheck && m_monitorAutoShowCheck->isChecked();
 
-        if (runActive && autoShowEnabled && !m_monitorDismissedWhileMinimized && !m_monitorWindow->isVisible()) {
+        if (m_trainingActive && autoShowEnabled && !m_monitorDismissedWhileMinimized && !m_monitorWindow->isVisible()) {
             SetTrainingMonitorVisible(true);
             m_monitorAutoShown = true;
         }

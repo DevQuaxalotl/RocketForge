@@ -21,6 +21,8 @@ add_executable(ForgeTrainingTests
     SkillBenchmarkRegistry_tests.cpp
     DebugSettings_tests.cpp
     StageQueueRunner_tests.cpp
+    ParamTestExpansion_tests.cpp
+    ParamTestBenchmarkSetup_tests.cpp
     SyncManifest_tests.cpp
     StageRegistry_tests.cpp
     BallPredBuffer_tests.cpp
@@ -68,6 +70,7 @@ add_executable(ForgeTrainingTests
     AdaptiveWeightConfig_tests.cpp
     PersistedAdaptiveWeights_tests.cpp
     TrainingStage_tests.cpp
+    HyperparameterOverrides_tests.cpp
     RewardAnalysis_tests.cpp
     DebugRenderFocus_tests.cpp
     JsonArchive_tests.cpp
@@ -172,7 +175,6 @@ if(Qt6_FOUND)
     target_sources(ForgeTrainingTests PRIVATE ${CMAKE_SOURCE_DIR}/ForgeGUI/src/RemoteSync/RemoteSyncRunner.cpp)
     target_sources(ForgeTrainingTests PRIVATE ${CMAKE_SOURCE_DIR}/ForgeGUI/src/TrainingSetup/TrainingWorker.cpp)
     target_sources(ForgeTrainingTests PRIVATE ${CMAKE_SOURCE_DIR}/ForgeGUI/src/ModelBenchmark/ModelBenchmarkWorker.cpp)
-    target_sources(ForgeTrainingTests PRIVATE ${CMAKE_SOURCE_DIR}/ForgeGUI/src/ParamTesting/ParamTestingWorker.cpp)
     target_sources(ForgeTrainingTests PRIVATE ${CMAKE_SOURCE_DIR}/ForgeGUI/src/DebugBridge.cpp)
     set_target_properties(ForgeTrainingTests PROPERTIES AUTOMOC ON)
     target_link_libraries(ForgeTrainingTests PRIVATE Qt6::Core Qt6::Sql)

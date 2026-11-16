@@ -4,6 +4,7 @@
 #include <ForgeTraining.h>
 #include <TrainingStage.h>
 #include <GigaLearnCPP/TrainingStorage.h>
+#include <ParamTesting/ParamTestExpansion.h>
 #include <StaticOpponents/StaticOpponentSelection.h>
 #include <Storage/BuildStorage.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
@@ -345,6 +346,20 @@ namespace ForgeGUI
         }
 
         return {};
+    }
+
+    std::vector<std::string> ValidateSettingsForStart(const ForgeSettings& settings)
+    {
+        const std::string buildName = BuildNameOrDefault(settings);
+        const SegmentInspector inspect = [&buildName](const std::string& agentName, const std::string&, const std::string& segmentId) {
+            return InspectSegmentFromDisk(agentName, buildName, segmentId);
+        };
+
+        std::vector<std::string> errors = ValidateForgeSettings(settings);
+        const std::vector<std::string> buildErrors = ValidateParamTestAgainstBuild(settings, inspect);
+        errors.insert(errors.end(), buildErrors.begin(), buildErrors.end());
+
+        return errors;
     }
 
     void PrepareSettingsForQueuePreflight(ForgeSettings& settings, BuildStorage& storage)

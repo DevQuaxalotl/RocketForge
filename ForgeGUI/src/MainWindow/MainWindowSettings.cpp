@@ -119,6 +119,7 @@ void MainWindow::LoadOrCreateForgeSettings()
 
     // Populating the UI fires its change signals, which must not schedule a save of what was just loaded.
     m_autoSaveSuspended = true;
+    m_loadedParamTest = settings.paramTest;
 
     RefreshBuildCombo(QString::fromStdString(settings.buildName));
     m_queueWidget->SetAgentName(QString::fromStdString(settings.agentName));
@@ -147,6 +148,7 @@ ForgeSettings MainWindow::BuildForgeSettingsFromUI() const
     settings.globals.persistSegmentSnapshotsDuringTraining = ui->persistSnapshotsCheck->isChecked();
     settings.globals.performanceCoresOnly   = ui->performanceCoresCheck->isChecked();
     settings.stages                         = m_queueWidget->Stages();
+    settings.paramTest                      = m_loadedParamTest;
 
     return settings;
 }
@@ -178,8 +180,8 @@ void MainWindow::OnResetProgressRequested()
 
 bool MainWindow::ResetQueueProgressNow(QString* error)
 {
-    if (m_trainingActive) {
-        *error = "The queue is locked while it trains.";
+    if (m_trainingActive || m_loadedParamTest) {
+        *error = "The queue is locked while it trains or shows a param test.";
         return false;
     }
 
@@ -221,7 +223,8 @@ bool MainWindow::WriteSettingsToPreset(const ForgeSettings& settings, QString* e
 
 void MainWindow::SaveSettingsNow()
 {
-    if (m_autoSaveSuspended || m_trainingActive)
+    // The Param Testing tab owns a param-test preset; the Training tab only displays it.
+    if (m_autoSaveSuspended || m_trainingActive || m_loadedParamTest)
         return;
 
     const ForgeSettings settings = BuildForgeSettingsFromUI();
@@ -243,6 +246,15 @@ void MainWindow::FlushPendingSettingsSave()
 
     m_saveDebounceTimer->stop();
     SaveSettingsNow();
+}
+
+void MainWindow::FlushPresetEdits()
+{
+    FlushPendingSettingsSave();
+
+    QString error;
+    if (m_paramTestingWidget && !m_paramTestingWidget->FlushPendingSave(&error))
+        AppendLog("The param test was not saved: " + error, "#cc6666");
 }
 
 void MainWindow::OnPruneToggleClicked(bool checked)
@@ -421,11 +433,11 @@ void MainWindow::OnRenameBuildClicked()
         return;
     }
 
-    if (m_trainingActive || m_modelBenchmarkActive || m_paramTestingActive || m_debugRenderActive) {
+    if (m_trainingActive || m_modelBenchmarkActive || m_debugRenderActive) {
         QMessageBox::warning(
             this,
             "Cannot rename build",
-            "Stop training, Param Testing, or model benchmarking before renaming a build.");
+            "Stop training or model benchmarking before renaming a build.");
         UpdateBuildPromptState();
         return;
     }
@@ -539,7 +551,10 @@ void MainWindow::RefreshPresetCombo()
 
     for (const std::string& name : ListPresetNames(agent)) {
         const QString presetName = QString::fromStdString(name);
-        ui->presetCombo->addItem(presetName, presetName);
+        const ForgeSettingsLoadResult loaded = LoadForgeSettings(GetPresetSettingsPath(agent, name));
+        const bool isParamTest = loaded.ok && loaded.value.paramTest.has_value();
+
+        ui->presetCombo->addItem(isParamTest ? presetName + " (param test)" : presetName, presetName);
     }
 
     ui->presetCombo->setCurrentIndex(ui->presetCombo->findData(m_currentPreset));
@@ -550,7 +565,8 @@ void MainWindow::UpdatePresetControls()
     if (!ui || !m_renamePresetAction)
         return;
 
-    const bool runLocked = m_trainingActive || m_remoteSyncActive || m_paramTestingPreviewActive;
+    const bool runLocked = m_trainingActive || m_remoteSyncActive;
+    const bool isParamTest = m_loadedParamTest.has_value();
     const bool isMain = m_currentPreset.toStdString() == MAIN_PRESET_NAME;
 
     ui->presetCombo->setEnabled(!runLocked);
@@ -558,8 +574,17 @@ void MainWindow::UpdatePresetControls()
     m_renamePresetAction->setEnabled(!isMain);
     m_deletePresetAction->setEnabled(!isMain);
 
+    // A param test's build and globals are edited with it in the Param Testing tab.
+    // The Training tab never saves it, so a build change here would leave the preset naming a build that is not shown or no longer exists.
+    ui->paramTestNoticeLabel->setVisible(isParamTest);
+    ui->buildSelectorGroup->setEnabled(!isParamTest);
+    ui->newBuildBtn->setEnabled(!runLocked && !isParamTest);
+    if (isParamTest)
+        ui->renameBuildBtn->setEnabled(false);
+    ui->optionsGroup->setEnabled(!isParamTest);
+
     if (m_queueWidget)
-        m_queueWidget->SetReadOnly(runLocked);
+        m_queueWidget->SetReadOnly(runLocked || isParamTest);
 }
 
 void MainWindow::OnPresetChanged()
@@ -587,7 +612,7 @@ void MainWindow::OnNewPresetClicked()
     if (!AskPresetName("New Preset", QString(), &presetName))
         return;
 
-    FlushPendingSettingsSave();
+    FlushPresetEdits();
 
     ForgeSettings content = BuildForgeSettingsFromUI();
     ClearPresetProgress(content);
@@ -599,6 +624,7 @@ void MainWindow::OnNewPresetClicked()
         return;
     }
 
+    m_paramTestingWidget->RefreshPresets(m_currentAgent);
     ShowPreset(presetName);
 }
 
@@ -610,7 +636,7 @@ void MainWindow::OnDuplicatePresetClicked()
         return;
 
     // The copy is made from the file, so it must hold the edits on screen.
-    FlushPendingSettingsSave();
+    FlushPresetEdits();
 
     std::string error;
 
@@ -619,6 +645,7 @@ void MainWindow::OnDuplicatePresetClicked()
         return;
     }
 
+    m_paramTestingWidget->RefreshPresets(m_currentAgent);
     ShowPreset(presetName);
 }
 
@@ -629,16 +656,26 @@ void MainWindow::OnRenamePresetClicked()
     if (!AskPresetName("Rename Preset", m_currentPreset, &presetName) || presetName == m_currentPreset)
         return;
 
-    FlushPendingSettingsSave();
+    QString error;
+    if (!RenameCurrentPresetNow(presetName, &error))
+        QMessageBox::warning(this, "Cannot rename preset", error);
+}
 
-    std::string error;
+bool MainWindow::RenameCurrentPresetNow(const QString& newName, QString* error)
+{
+    FlushPresetEdits();
 
-    if (!RenamePreset(m_currentAgent.toStdString(), m_currentPreset.toStdString(), presetName.toStdString(), &error)) {
-        QMessageBox::warning(this, "Cannot rename preset", QString::fromStdString(error));
-        return;
+    const QString oldName = m_currentPreset;
+    std::string renameError;
+
+    if (!RenamePreset(m_currentAgent.toStdString(), oldName.toStdString(), newName.toStdString(), &renameError)) {
+        *error = QString::fromStdString(renameError);
+        return false;
     }
 
-    ShowPreset(presetName);
+    m_paramTestingWidget->PresetRenamed(m_currentAgent, oldName, newName);
+    ShowPreset(newName);
+    return true;
 }
 
 void MainWindow::OnDeletePresetClicked()
@@ -647,20 +684,27 @@ void MainWindow::OnDeletePresetClicked()
         QString("Delete the preset \"%1\"? Its settings file is removed; its training segments stay in the build.").arg(m_currentPreset),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
 
-    if (answer != QMessageBox::Yes)
-        return;
+    QString error;
+    if (answer == QMessageBox::Yes && !DeleteCurrentPresetNow(&error))
+        QMessageBox::warning(this, "Cannot delete preset", error);
+}
 
+bool MainWindow::DeleteCurrentPresetNow(QString* error)
+{
     // A pending save would write the deleted preset's file back.
     m_saveDebounceTimer->stop();
 
-    std::string error;
+    std::string deleteError;
 
-    if (!DeletePreset(m_currentAgent.toStdString(), m_currentPreset.toStdString(), &error)) {
-        QMessageBox::warning(this, "Cannot delete preset", QString::fromStdString(error));
-        return;
+    if (!DeletePreset(m_currentAgent.toStdString(), m_currentPreset.toStdString(), &deleteError)) {
+        *error = QString::fromStdString(deleteError);
+        return false;
     }
 
+    m_paramTestingWidget->RefreshPresets(m_currentAgent);
     ShowPreset(QString::fromStdString(MAIN_PRESET_NAME));
+
+    return true;
 }
 
 // ---------------------------------------------------------------------------

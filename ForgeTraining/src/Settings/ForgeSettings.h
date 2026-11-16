@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ModelBenchmark/ModelBenchmark.h"
+#include "ParamTesting/ParamTestSettings.h"
 #include "TrainingSetup/TrainingParameterOverride.h"
 #include <GigaLearnInfer/AgentSetupSnapshot.h>
 #include <GigaLearnInfer/JsonArchive.h>
@@ -120,6 +121,9 @@ namespace RocketForgeTraining {
 		 */
 		bool startsNewChain = false;
 
+		/** Transient only: set on entries produced by expanding a param test, never serialized. */
+		std::optional<ParamTestOrigin> paramTestOrigin;
+
 		/** Transient only: restored per-segment Agent setup selected by the GUI preflight. **/
 		std::optional<RocketForge::AgentSetupSnapshot> agentSetupOverride;
 
@@ -213,6 +217,9 @@ namespace RocketForgeTraining {
 		GlobalSettings             globals;
 		std::vector<StageSettings> stages;
 
+		/** A param-test file holds this instead of a stage queue. */
+		std::optional<ParamTestSettings> paramTest;
+
 		/** Serializes all fields to/from JSON via the shared JsonArchive. */
 		void Serialize(GGL::JsonArchive& ar);
 	};
@@ -235,7 +242,7 @@ namespace RocketForgeTraining {
 		return settings.buildName.empty() ? std::string(GGL::DEFAULT_BUILD_NAME) : settings.buildName;
 	}
 
-	/** Returns 2 when the settings use a schema 2 feature (a stage that starts a new chain), otherwise 1. */
+	/** Returns 2 when the settings use a schema 2 feature (a param test or a stage that starts a new chain), otherwise 1. */
 	int RequiredSchemaVersion(const ForgeSettings& settings);
 
 	/** Loads ForgeSettings from a JSON file. Missing file returns ok=false with a single descriptive error. */
@@ -258,8 +265,13 @@ namespace RocketForgeTraining {
 	/** Returns a default ForgeSettings populated with one new-from-scratch stage. */
 	ForgeSettings MakeDefaultForgeSettings(const std::string& agentName, const std::string& stageName);
 
-	/** Validates the ForgeSettings against agent/stage registries and structural rules.
-	    Returns an empty vector when valid; otherwise a list of human-readable error strings. */
+	/**
+	 * Validates the ForgeSettings against the agent/stage registries, the queue or param-test structure rules,
+	 * and every entry's parameter overrides (each reward-weight override is checked against its stage's reward table).
+	 * Expanded param-test entries are named by arm and chain stage.
+	 * Returns an empty vector when valid; otherwise a list of human-readable error strings.
+	 * Needs no build on disk: ValidateParamTestAgainstBuild checks a param test against saved segments.
+	 */
 	std::vector<std::string> ValidateForgeSettings(const ForgeSettings& settings);
 
 	/** The repo's forge_app_state.json, shared by the GUI and the console. */

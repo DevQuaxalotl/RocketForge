@@ -11,11 +11,13 @@ The left side of the tab sets up a run:
 
 - **Agent & Build:** the agent and build to train. **New Bot**, **New Build**, and **Rename Build** live here.
 - **Preset:** the settings file the tab edits and runs. `main` is the agent's `forge_settings.json`;
-  every other preset is a file in its `presets/` folder.
+  every other preset is a file in its `presets/` folder, and a param test is marked `(param test)`.
   The **Preset Actions** menu has **New**, **Duplicate**, **Rename**, and **Delete**; `main` can't be renamed or deleted.
   Deleting a preset removes its settings file only, and its segments stay in the build.
   The selection is saved for each agent in `forge_app_state.json`.
   The picker is disabled while training or a Remote Sync runs.
+  A param-test preset is read-only here: the build and global controls are locked,
+  and the Param Testing tab edits it (see [Param testing](ParamTesting.md)).
 - **Global Settings:** switches for the whole queue, such as **Metrics** (send metrics to Weights & Biases)
   and **Performance Cores Only**. Each one matches a `globals` field in [`forge_settings.json`](../CLI/SettingsFiles.md#globals).
 - **Training Queue:** the stages to train, in order, each with its timestep target and the segment version it will create.
@@ -28,6 +30,8 @@ The left side of the tab sets up a run:
   the frozen opponents to train against, and the models that the skill rating is measured against.
 - **Start Training**, **Stop and Save**, and **Save & Skip Segment:** start the queue, save and stop it,
   or save and move on to the next stage.
+  During a param test, the progress card is titled with the arm and stage (`Arm NAME — stage N of M`),
+  and **Save & Skip Segment** abandons the current arm and moves on to the next one.
   For how stopping works, see [Training sessions](TrainingSessions.md).
 
 The right side holds the dashboard cards and **Console Output**, the trainer's log.

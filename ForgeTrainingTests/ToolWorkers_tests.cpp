@@ -5,7 +5,6 @@
 #ifdef ROCKETFORGE_TESTS_HAVE_QT
 
 #include "ModelBenchmark/ModelBenchmarkWorker.h"
-#include "ParamTesting/ParamTestingWorker.h"
 
 #include <ForgeTraining.h>
 #include <GigaLearnInfer/AgentRegistry.h>
@@ -18,11 +17,8 @@
 #include <QCoreApplication>
 #include <torch/cuda.h>
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <optional>
 #include <set>
 #include <string>
@@ -97,22 +93,15 @@ namespace {
 		return segments.empty() ? std::string() : segments.front().segmentId;
 	}
 
-	/** Durable checkpoints (<segment>/checkpoints/<timesteps>) under root whose path contains the filter, ignoring temp autosaves. */
-	std::vector<fs::path> DurableCheckpoints(const fs::path& root, const std::string& pathFilter = {}) {
+	/** Durable checkpoints (<segment>/checkpoints/<timesteps>) under root, ignoring temp autosaves. */
+	std::vector<fs::path> DurableCheckpoints(const fs::path& root) {
 		std::vector<fs::path> checkpoints;
 		for (const fs::directory_entry& entry : fs::recursive_directory_iterator(root)) {
 			const fs::path folder = entry.path().parent_path();
-			if (entry.path().filename() == "RUNNING_STATS.json" && folder.parent_path().filename() == "checkpoints"
-				&& folder.string().find(pathFilter) != std::string::npos)
+			if (entry.path().filename() == "RUNNING_STATS.json" && folder.parent_path().filename() == "checkpoints")
 				checkpoints.push_back(folder);
 		}
 		return checkpoints;
-	}
-
-	uint64_t CheckpointTimesteps(const fs::path& checkpoint) {
-		nlohmann::json stats;
-		std::ifstream(checkpoint / "RUNNING_STATS.json") >> stats;
-		return stats.at("total_timesteps").get<uint64_t>();
 	}
 
 	ModelBenchmarkModel MakeBenchmarkModel(const std::string& displayName, const fs::path& checkpoint) {
@@ -202,60 +191,6 @@ TEST(ModelBenchmarkWorker, ReportsUnavailableSimulatorBeforeStarting) {
 
 	worker.RunBenchmark(config);
 	EXPECT_EQ(received, (std::vector<std::string>{ "Failed: test reason (simulator unavailable)" }));
-}
-
-TEST(ParamTestingWorker, CancelDuringSegmentSetupStopsAndKeepsCheckpoint) {
-	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
-
-	constexpr uint64_t segmentTimesteps = TIMESTEPS_PER_ITERATION * 20;
-	const fs::path root = RocketForgeTests::TestTempDir();
-	RegisterToolFixtures(root / "Models");
-
-	const std::string baselineSegmentId = TrainBaselineSegment(root);
-	ASSERT_FALSE(baselineSegmentId.empty());
-	const uint64_t baselineTimesteps = CheckpointTimesteps(DurableCheckpoints(root / "Models").front());
-
-	ParamTestingSegmentConfig trial;
-	trial.label = "Trial";
-	trial.stageName = TOOL_STAGE;
-
-	ParamTestingConfig config;
-	config.agentName = TOOL_AGENT;
-	config.buildName = TOOL_BUILD;
-	config.baselineStageName = TOOL_STAGE;
-	config.baselineSegmentId = baselineSegmentId;
-	config.metricsEnabled = false;
-	config.segmentTimesteps = segmentTimesteps;
-	config.segments = { trial };
-
-	ParamTestingWorker worker;
-	std::vector<std::string> received;
-	std::string trialSegmentId;
-
-	// Cancelling before the segment's queue starts lands in the window where the queue resets its stop signals.
-	QObject::connect(&worker, &ParamTestingWorker::ProgressUpdated, [&](ParamTestingProgress progress) {
-		if (progress.stageStarted)
-			trialSegmentId = progress.versionId;
-		else if (progress.label == "Starting test segment")
-			worker.Cancel();
-
-		received.push_back(progress.stageStarted ? "StageStarted" : "Progress");
-	});
-	QObject::connect(&worker, &ParamTestingWorker::Completed, [&](ParamTestingResult) { received.push_back("Completed"); });
-	QObject::connect(&worker, &ParamTestingWorker::Cancelled, [&] { received.push_back("Cancelled"); });
-	QObject::connect(&worker, &ParamTestingWorker::Failed, [&](QString message) { received.push_back("Failed: " + message.toStdString()); });
-
-	worker.RunParamTesting(config);
-
-	EXPECT_EQ(received, (std::vector<std::string>{ "Progress", "Progress", "StageStarted", "Cancelled" }));
-	ASSERT_FALSE(trialSegmentId.empty());
-
-	const std::vector<fs::path> trialCheckpoints = DurableCheckpoints(root / "Models", trialSegmentId);
-	ASSERT_FALSE(trialCheckpoints.empty());
-
-	const uint64_t savedTimesteps = CheckpointTimesteps(trialCheckpoints.back());
-	EXPECT_GT(savedTimesteps, baselineTimesteps);
-	EXPECT_LT(savedTimesteps, baselineTimesteps + segmentTimesteps);
 }
 
 #else

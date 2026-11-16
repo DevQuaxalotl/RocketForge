@@ -17,6 +17,8 @@ public:
 	double  valueFromText(const QString& text) const override;
 	QValidator::State validate(QString& input, int& pos) const override;
 	void stepBy(int steps) override;
+	QSize sizeHint() const override;
+	QSize minimumSizeHint() const override;
 
 protected:
 	void resizeEvent(QResizeEvent* event) override;

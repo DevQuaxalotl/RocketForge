@@ -2,6 +2,8 @@
 #include <GigaLearnInfer/AgentRegistry.h>
 #include <RocketSim/Engine.h>
 #include "StageQueueSignals.h"
+#include "ParamTesting/ParamTestBenchmarkSetup.h"
+#include "ParamTesting/ParamTestExpansion.h"
 #include "ForgeTrainingInternal.h"
 #include "AgentModelPaths.h"
 #include "Storage/BuildStorage.h"
@@ -30,6 +32,35 @@ namespace fs = std::filesystem;
 namespace RocketForgeTraining {
 
 	namespace {
+		/**
+		 * A finished run's result stands even when the benchmark setup cannot be written, so a failure is only reported:
+		 * warned on stderr and returned for the caller to show. Returns empty on success.
+		 */
+		std::string WriteParamTestBenchmarkSetupOrWarn(const ForgeSettings& settings, const fs::path& benchmarkSettingsPath)
+		{
+			std::string error;
+			try {
+				// The arms' slots are filled from the expanded stages only when progress is persisted.
+				ForgeSettings recorded = settings;
+				RecordParamTestProgress(recorded);
+
+				const ParamTestBenchmarkSetup setup = BuildParamTestBenchmarkSetup(recorded);
+				for (const std::string& excluded : setup.excludedArms)
+					std::cout << "[Queue] Benchmark setup leaves out arm " << excluded << "\n";
+
+				std::string writeError;
+				if (!WriteParamTestBenchmarkSetup(setup, benchmarkSettingsPath, &writeError))
+					error = writeError;
+			} catch (const std::exception& buildError) {
+				error = std::string("could not build it: ") + buildError.what();
+			}
+
+			if (!error.empty())
+				std::cerr << "[Queue] Warning: the param-test benchmark setup was not written: " << error << "\n";
+
+			return error;
+		}
+
 		std::string NormalizeBranchName(const std::string& branchName)
 		{
 			const size_t first = branchName.find_first_not_of(" \t\r\n");
@@ -689,6 +720,14 @@ namespace RocketForgeTraining {
 			addId(entry.bootstrap.sourceVersionId);
 		}
 
+		// A skipped arm expands to no entries, but its recorded segments still belong to the run.
+		if (settings.paramTest.has_value()) {
+			for (const ParamTestArm& arm : settings.paramTest->arms) {
+				for (const std::string& id : arm.segmentIds)
+					addId(id);
+			}
+		}
+
 		for (const QueuePlanEntry& planEntry : PlanQueue(settings, storage, inspect)) {
 			addId(planEntry.sourceSegmentId);
 			addId(planEntry.segmentId);
@@ -917,13 +956,31 @@ namespace RocketForgeTraining {
 			if (persistence.settingsPath.empty())
 				return true;
 
-			if (!persistence.persistedGlobals.has_value())
-				return GGL::JsonSaveToFile(settings, persistence.settingsPath, error);
-
+			// A param-test file never stores its expanded stages, so progress reaches it only through the arms.
 			ForgeSettings persisted = settings;
-			persisted.globals = *persistence.persistedGlobals;
+			RecordParamTestProgress(persisted);
+
+			if (persistence.persistedGlobals.has_value())
+				persisted.globals = *persistence.persistedGlobals;
 
 			return GGL::JsonSaveToFile(persisted, persistence.settingsPath, error);
+		}
+
+		/** The index of the last expanded entry of the param-test arm that stages[stageIndex] belongs to. */
+		size_t LastParamTestArmEntry(const ForgeSettings& settings, size_t stageIndex)
+		{
+			const size_t armIndex = settings.stages[stageIndex].paramTestOrigin->armIndex;
+
+			size_t lastIndex = stageIndex;
+			while (lastIndex + 1 < settings.stages.size()) {
+				const std::optional<ParamTestOrigin>& nextOrigin = settings.stages[lastIndex + 1].paramTestOrigin;
+				if (!nextOrigin.has_value() || nextOrigin->armIndex != armIndex)
+					break;
+
+				++lastIndex;
+			}
+
+			return lastIndex;
 		}
 	}
 
@@ -1043,6 +1100,24 @@ namespace RocketForgeTraining {
 				std::cerr << "[Queue] Warning: failed to persist queue-lineage prep: " << saveErr << "\n";
 		}
 
+		// A skip in a param test gives up on the whole arm and leaves the chain's targets as they are.
+		// Returns the index of the arm's last entry, so the loop continues at the next arm's chain start.
+		const auto abandonParamTestArm = [&](size_t stageIndex) {
+			ParamTestArm& arm = settings.paramTest->arms[settings.stages[stageIndex].paramTestOrigin->armIndex];
+			arm.skipped = true;
+
+			std::string saveErr;
+			if (!PersistQueueSettings(settings, persistence, &saveErr))
+				std::cerr << "[Queue] Warning: failed to persist abandoned param-test arm: " << saveErr << "\n";
+
+			const std::string message = "Arm '" + arm.name + "' abandoned.";
+			std::cout << "[Queue] " << message << "\n";
+			if (events.onStageSkipped)
+				events.onStageSkipped((int)stageIndex, message);
+
+			return LastParamTestArmEntry(settings, stageIndex);
+		};
+
 		for (size_t i = 0; i < settings.stages.size(); ++i) {
 			StageSettings& entry = settings.stages[i];
 
@@ -1053,6 +1128,11 @@ namespace RocketForgeTraining {
 			}
 			// Skip raised between stages: still advance, but log it.
 			if (StageQueueSignalState::ConsumeSkip()) {
+				if (entry.paramTestOrigin.has_value()) {
+					i = abandonParamTestArm(i);
+					continue;
+				}
+
 				// An uncreated skipped entry aliases the previous queue output. Recording that
 				// alias keeps the following entry from accidentally bootstrapping from scratch.
 				if (entry.createdSegmentId.empty() && !IsChainStart(settings, i) &&
@@ -1300,7 +1380,16 @@ namespace RocketForgeTraining {
 			}
 
 			const bool skipFired = StageQueueSignalState::ConsumeSkip();
-			if (skipFired) {
+			if (skipFired && entry.paramTestOrigin.has_value()) {
+				const CheckpointInfo info = inspector(settings.agentName, entry.stageName, entry.createdSegmentId);
+				const bool armFinished = LastParamTestArmEntry(settings, i) == i && info.latestTimesteps >= entry.targetTotalTimesteps;
+
+				// A skip that lands after the arm's final stage reached its target leaves nothing to abandon.
+				if (!armFinished) {
+					i = abandonParamTestArm(i);
+					continue;
+				}
+			} else if (skipFired) {
 				CheckpointInfo info = inspector(settings.agentName, entry.stageName, entry.createdSegmentId);
 				if (info.hasCheckpoints && info.latestTimesteps > 0)
 					entry.targetTotalTimesteps = info.latestTimesteps;
@@ -1319,13 +1408,18 @@ namespace RocketForgeTraining {
 				events.onStageCompleted((int)i);
 		}
 
-		// A finished queue starts over on its next launch.
-		if (!settings.stages.empty()) {
+		// A finished queue starts over on its next launch; a param test's recorded segments are its result and stay.
+		if (!settings.paramTest.has_value() && !settings.stages.empty()) {
 			ResetQueueProgress(settings);
 
 			std::string saveErr;
 			if (!PersistQueueSettings(settings, persistence, &saveErr))
 				std::cerr << "[Queue] Warning: failed to reset state after completion: " << saveErr << "\n";
+		}
+
+		if (settings.paramTest.has_value() && !persistence.paramTestBenchmarkSetupPath.empty()) {
+			result.benchmarkSetupError = WriteParamTestBenchmarkSetupOrWarn(settings, persistence.paramTestBenchmarkSetupPath);
+			result.benchmarkSetupWritten = result.benchmarkSetupError.empty();
 		}
 
 		result.status = RunStatus::Completed;

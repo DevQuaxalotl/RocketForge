@@ -112,6 +112,38 @@ namespace {
 		return settings;
 	}
 
+	/** A two-stage chain with three arms on build Sweep: one finished, one skipped, one part-way. */
+	ForgeSettings MakeParamTestPreset()
+	{
+		ParamTestChainStage first;
+		first.stageName = "example-ball-chase";
+		first.targetTotalTimesteps = 1000;
+		ParamTestChainStage second = first;
+		second.targetTotalTimesteps = 2000;
+
+		ParamTestArm finished;
+		finished.name = "finished";
+		finished.segmentIds = { "v1.00", "v1.01" };
+		ParamTestArm skipped;
+		skipped.name = "skipped";
+		skipped.segmentIds = { "v2.00", "" };
+		skipped.skipped = true;
+		ParamTestArm partWay;
+		partWay.name = "part-way";
+		partWay.segmentIds = { "v3.00", "" };
+
+		ParamTestSettings paramTest;
+		paramTest.chain = { first, second };
+		paramTest.arms = { finished, skipped, partWay };
+
+		ForgeSettings settings;
+		settings.agentName = LIST_AGENT;
+		settings.buildName = "Sweep";
+		settings.paramTest = paramTest;
+
+		return settings;
+	}
+
 }
 
 TEST(ListCommands, SegmentsMarkTheActiveSegment)
@@ -239,29 +271,28 @@ TEST(ListCommands, PresetsShowsKindBuildAndProgress)
 	RegisterListFixtureAgent();
 	fs::create_directories(GetPresetsFolder(LIST_AGENT));
 	ASSERT_TRUE(GGL::JsonSaveToFile(MakeQueuePreset(), GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
-	ForgeSettings sweep = MakeQueuePreset();
-	sweep.buildName = "Sweep";
-	sweep.stages[0].createdSegmentId.clear();
-	ASSERT_TRUE(GGL::JsonSaveToFile(sweep, GetPresetSettingsPath(LIST_AGENT, "lr sweep")));
+	ASSERT_TRUE(GGL::JsonSaveToFile(MakeParamTestPreset(), GetPresetSettingsPath(LIST_AGENT, "lr sweep")));
 
 	const ListOutput output = ListSubject("presets", ParseListArgs({ "presets", "--agent", LIST_AGENT }));
 
-	const std::vector<std::string> expectedHeaders = { "preset", "kind", "build", "progress", "default" };
+	const std::vector<std::string> expectedHeaders = { "preset", "kind", "build", "arms", "progress", "default" };
 	ASSERT_EQ(output.headers, expectedHeaders);
 	ASSERT_EQ(output.rows.size(), 2u);
 	EXPECT_EQ(output.rows[0][0], MAIN_PRESET_NAME);
 
-	const std::vector<std::string> expectedMain = { MAIN_PRESET_NAME, "queue", LIST_BUILD, "1/2 entries", "*" };
+	const std::vector<std::string> expectedMain = { MAIN_PRESET_NAME, "queue", LIST_BUILD, "", "1/2 entries", "*" };
 	EXPECT_EQ(FindPresetRow(output, MAIN_PRESET_NAME), expectedMain);
 
-	const std::vector<std::string> expectedSweep = { "lr sweep", "queue", "Sweep", "0/2 entries", "" };
+	const std::vector<std::string> expectedSweep = { "lr sweep", "param test", "Sweep", "3", "1 done, 1 skipped, 3 arms", "" };
 	EXPECT_EQ(FindPresetRow(output, "lr sweep"), expectedSweep);
 
 	ASSERT_EQ(output.json.size(), 2u);
 	EXPECT_EQ(output.json[1]["name"].get<std::string>(), "lr sweep");
-	EXPECT_EQ(output.json[1]["kind"].get<std::string>(), "queue");
+	EXPECT_EQ(output.json[1]["kind"].get<std::string>(), "param test");
+	EXPECT_EQ(output.json[1]["arms"].get<int>(), 3);
 	EXPECT_EQ(output.json[1]["path"].get<std::string>(), GetPresetSettingsPath(LIST_AGENT, "lr sweep").string());
 	EXPECT_TRUE(output.json[0]["default"].get<bool>());
+	EXPECT_TRUE(output.json[0]["arms"].is_null());
 }
 
 TEST(ListCommands, PresetsShowsTheDefaultBuildWhenTheFileNamesNone)
@@ -292,6 +323,6 @@ TEST(ListCommands, PresetsReportsAnInvalidFileWithoutFailing)
 
 	const std::vector<std::string>& broken = FindPresetRow(output, "broken");
 	EXPECT_EQ(broken[1], "invalid");
-	EXPECT_FALSE(broken[3].empty());
+	EXPECT_FALSE(broken[4].empty());
 	EXPECT_EQ(FindPresetRow(output, MAIN_PRESET_NAME)[1], "queue");
 }

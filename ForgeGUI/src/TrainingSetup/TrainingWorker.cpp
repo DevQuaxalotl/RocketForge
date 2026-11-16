@@ -1,5 +1,7 @@
 #include "TrainingWorker.h"
 
+#include <Settings/ForgeSettings.h>
+
 TrainingWorker::TrainingWorker(QObject* parent) : QObject(parent) {}
 
 void TrainingWorker::PrepareRun()
@@ -25,7 +27,12 @@ void TrainingWorker::RunTraining(RocketForgeTraining::ForgeSettings settings, QS
             emit StageSkipped(index, QString::fromStdString(reason));
         };
 
-        const RocketForgeTraining::RunResult result = RocketForgeTraining::RunTraining(settings, settingsPath.toStdString(), events);
+        RocketForgeTraining::RunPersistence persistence;
+        persistence.settingsPath = settingsPath.toStdString();
+        if (settings.paramTest.has_value())
+            persistence.paramTestBenchmarkSetupPath = RocketForgeTraining::GetDefaultModelBenchmarkSettingsPath();
+
+        const RocketForgeTraining::RunResult result = RocketForgeTraining::RunTraining(settings, persistence, events);
 
         if (result.status == RocketForgeTraining::RunStatus::Error) {
             emit ErrorOccurred(QString::fromStdString(result.errorMessage), result.unavailableEngine.has_value());
@@ -34,6 +41,9 @@ void TrainingWorker::RunTraining(RocketForgeTraining::ForgeSettings settings, QS
 
         if (result.status == RocketForgeTraining::RunStatus::Stopped)
             emit StopAcknowledged();
+
+        if (result.status == RocketForgeTraining::RunStatus::Completed)
+            emit Completed(result.benchmarkSetupWritten, QString::fromStdString(result.benchmarkSetupError));
 
         emit Finished();
     } catch (const RocketSim::EngineUnavailableError& error) {

@@ -565,6 +565,83 @@ TEST(AgentSetupSnapshot, CreateTrainingStageAppliesOverrideBeforeLearnerConfig)
 	ASSERT_EQ(stage->learnerConfig.ppo.policy.layerSizes[0], 64);
 }
 
+namespace {
+	class OptimizerOverrideStage : public TrainingStage {
+	public:
+		OptimizerOverrideStage() : TrainingStage(MakeAgent()) {
+			AgentRegistry::Register(AGENT_NAME, MakeAgent);
+		}
+
+	private:
+		static constexpr const char* AGENT_NAME = "test-optimizer-snapshot-agent";
+
+		static std::unique_ptr<Agent> MakeAgent() {
+			auto agent = std::make_unique<Agent>();
+			agent->agentName = AGENT_NAME;
+			return agent;
+		}
+	};
+
+	StageParameterOverride MakeOptimizerOverride(const std::string& value) {
+		StageParameterOverride override;
+		override.group = "Training";
+		override.name = "Optimizer Type";
+		override.value = value;
+		return override;
+	}
+}
+
+TEST(OptimizerTypeOverride, SnapshotRecordsItAndTheHashDiffers)
+{
+	OptimizerOverrideStage plainStage;
+	OptimizerOverrideStage overriddenStage;
+	overriddenStage.SetParameterOverrides({ MakeOptimizerOverride("MUON") });
+
+	TrainingSetupSnapshot plain = MakeTrainingSetupSnapshot(&plainStage);
+	TrainingSetupSnapshot overridden = MakeTrainingSetupSnapshot(&overriddenStage);
+
+	ASSERT_TRUE(overridden.agentSetup.has_value());
+	ASSERT_EQ(overridden.agentSetup->optimType, GGL::ModelOptimType::MUON);
+	ASSERT_FALSE(BuildStorage::MakeSetupHash(overridden) == BuildStorage::MakeSetupHash(plain));
+}
+
+TEST(OptimizerTypeOverride, ReappliesAfterASavedAgentSetupIsRestored)
+{
+	AgentRegistry::Register("test-optimizer-override-agent", []() {
+		auto agent = std::make_unique<Agent>();
+		agent->agentName = "test-optimizer-override-agent";
+		return agent;
+	});
+
+	RocketForge::StageRegistry::Register(
+		"test-optimizer-override-stage",
+		[](std::unique_ptr<Agent> agent) {
+			return TrainingStage::Create<TrainingStage>(std::move(agent));
+		},
+		RocketForge::StageCompatInfo{});
+
+	Agent savedAgent;
+	savedAgent.agentName = "test-optimizer-override-agent";
+	savedAgent.otimType = GGL::ModelOptimType::ADAM;
+
+	StageSettings settings = {};
+	settings.stageName = "test-optimizer-override-stage";
+	settings.agentSetupOverride = CaptureAgentSetupSnapshot(savedAgent);
+	settings.parameterOverrides = { MakeOptimizerOverride("MUON") };
+
+	std::unique_ptr<TrainingStage> stage = CreateTrainingStage(
+		"test-optimizer-override-agent",
+		"test-optimizer-override-stage",
+		GlobalSettings{},
+		settings);
+
+	ASSERT_TRUE(stage != nullptr);
+	ASSERT_EQ(stage->agent->otimType, GGL::ModelOptimType::MUON);
+	ASSERT_EQ(stage->learnerConfig.ppo.policy.optimType, GGL::ModelOptimType::MUON);
+	ASSERT_EQ(stage->learnerConfig.ppo.critic.optimType, GGL::ModelOptimType::MUON);
+	ASSERT_EQ(stage->learnerConfig.ppo.sharedHead.optimType, GGL::ModelOptimType::MUON);
+}
+
 TEST(AgentSetupSnapshot, RLBotExportWritesSavedSetupOverride)
 {
 	fs::path root = TempAgentRoot("rlbot_export");

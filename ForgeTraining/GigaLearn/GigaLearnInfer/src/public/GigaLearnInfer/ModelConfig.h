@@ -1,6 +1,7 @@
 #pragma once
 
 #include <GigaLearnInfer/Framework.h>
+#include <GigaLearnInfer/JsonArchive.h>
 
 namespace GGL {
 	enum class ModelOptimType {
@@ -22,6 +23,15 @@ namespace GGL {
 		/** Muon on the hidden weight matrices, AdamW on every other parameter. */
 		MUON
 	};
+
+	inline const EnumNames<ModelOptimType> MODEL_OPTIM_TYPE_NAMES = { {
+		{ ModelOptimType::ADAM, "ADAM" },
+		{ ModelOptimType::ADAMW, "ADAMW" },
+		{ ModelOptimType::ADAGRAD, "ADAGRAD" },
+		{ ModelOptimType::RMSPROP, "RMSPROP" },
+		{ ModelOptimType::MAGSGD, "MAGSGD" },
+		{ ModelOptimType::MUON, "MUON" },
+	} };
 
 	enum class ModelActivationType {
 		RELU,

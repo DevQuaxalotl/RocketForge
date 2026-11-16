@@ -1,36 +1,35 @@
 #include "ParamTestingWidget.h"
 
-#include "ParamTestingWorker.h"
 #include "../FormatUtils.h"
-#include "../SimulatorUnavailableDialog.h"
+#include "../MainWindow/TrainingStartPreflight.h"
 #include "../ThemeUtils.h"
 #include "../TimestepSpinBox.h"
 #include "../Widgets/AgentComboBox.h"
 
-#include <AgentModelPaths.h>
-#include <ForgeTraining.h>
+#include <ParamTesting/ParamTestBenchmarkSetup.h>
+#include <ParamTesting/ParamTestExpansion.h>
+#include <Settings/ForgePresets.h>
+#include <StageQueue/StageQueueRunner.h>
 #include <StageRegistry.h>
-#include <Storage/BuildStorage.h>
-#include <TrainingSetup/TrainingSetupSnapshot.h>
-#include <TrainingSetup/VersionManagement.h>
+#include <Storage/TrainingBuildLock.h>
 
 #include <GigaLearnInfer/AgentRegistry.h>
 
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
-#include <QDoubleSpinBox>
 #include <QGridLayout>
 #include <QGroupBox>
-#include <QHeaderView>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPen>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -38,41 +37,36 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStyle>
-#include <QTableWidget>
-#include <QTableWidgetItem>
-#include <QTextEdit>
+#include <QTimer>
 #include <QToolButton>
 #include <QVariant>
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <filesystem>
-#include <functional>
+#include <cmath>
+#include <exception>
 #include <memory>
-#include <set>
 #include <utility>
 
-using RocketForgeTraining::ParamTestingConfig;
-using RocketForgeTraining::ParamTestingProgress;
-using RocketForgeTraining::ParamTestingResult;
-using RocketForgeTraining::StageParameterOverride;
-using RocketForgeTraining::StageParameterOverrideKind;
+using namespace RocketForgeTraining;
 
 namespace
 {
-	constexpr const char* AllBuildsLabel = "All Builds";
 	constexpr const char* AllStagesLabel = "All Stages";
 	constexpr int RowActionButtonSize = 24;
 	constexpr int RowActionButtonSpacing = 6;
-	constexpr int OverrideValueEditWidth = 150;
+	constexpr int SaveDebounceMilliseconds = 500;
+	constexpr double TimestepsPerMillion = 1'000'000.0;
 	constexpr const char* NeutralBorderColor = "#d8c990";
-	constexpr const char* BaselineModelColor = "#73c88f";
-	constexpr const char* GlobalSettingsColor = "#b9cf45";
-	constexpr const char* TestSegmentsColor = "#5aa9c4";
+	constexpr const char* PresetColor = "#73c88f";
+	constexpr const char* StartColor = "#b9cf45";
+	constexpr const char* ChainColor = "#5aa9c4";
+	constexpr const char* ArmsColor = "#e2a84b";
+	constexpr const char* ErrorColor = "#e47777";
 	constexpr const char* ParamTestingBorderColorProperty = "paramTestingBorderColor";
 	constexpr const char* ParamTestingAccentColorProperty = "paramTestingAccentColor";
 
-	const QStringList SegmentGroupColors = {
+	const QStringList RowColors = {
 		"#e2a84b",
 		"#e47777",
 		"#d98bbd",
@@ -82,46 +76,6 @@ namespace
 		"#62c6cc",
 		"#5aa9c4"
 	};
-
-	struct ParameterChoice {
-		StageParameterOverrideKind kind = StageParameterOverrideKind::Hyperparameter;
-		QString group;
-		QString name;
-		QString currentValue;
-		QString displayName;
-	};
-
-	QString OverrideKindLabel(StageParameterOverrideKind kind)
-	{
-		return kind == StageParameterOverrideKind::RewardWeight ? "Reward Weight" : "Hyperparameter";
-	}
-
-	QString OverrideDisplayName(const StageParameterOverride& override)
-	{
-		if (override.kind == StageParameterOverrideKind::RewardWeight)
-			return QString::fromStdString(override.name);
-
-		return QString::fromStdString(override.group + " / " + override.name);
-	}
-
-	QLabel* SettingsLabel(const QString& text, QWidget* parent)
-	{
-		auto* label = new QLabel(text, parent);
-		label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-		return label;
-	}
-
-	bool SameOverride(const StageParameterOverride& a, const StageParameterOverride& b)
-	{
-		return a.kind == b.kind && a.group == b.group && a.name == b.name;
-	}
-
-	QTableWidgetItem* ReadOnlyItem(const QString& text)
-	{
-		auto* item = new QTableWidgetItem(text);
-		item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-		return item;
-	}
 
 	QIcon MakeChevronIcon(bool up)
 	{
@@ -143,52 +97,6 @@ namespace
 		return QIcon(pixmap);
 	}
 
-	void AddVersionIncrementItems(QComboBox* combo)
-	{
-		combo->addItem("No Increment", static_cast<int>(RocketForgeTraining::VersionIncrement::None));
-		combo->addItem("Next Minor", static_cast<int>(RocketForgeTraining::VersionIncrement::Minor));
-		combo->addItem("Next Major", static_cast<int>(RocketForgeTraining::VersionIncrement::Major));
-	}
-
-	int VersionIncrementIndex(QComboBox* combo, RocketForgeTraining::VersionIncrement increment)
-	{
-		return combo->findData(static_cast<int>(increment));
-	}
-
-	bool RevisionAfterOrEqual(const GGL::SegmentVersionNumber& a, const GGL::SegmentVersionNumber& b)
-	{
-		return a.major > b.major || (a.major == b.major && a.minor >= b.minor);
-	}
-
-	QString SegmentRevisionLabel(const GGL::SegmentVersionNumber& version)
-	{
-		return QString::fromStdString(RocketForgeTraining::BuildStorage::MakeSegmentId(version.major, version.minor));
-	}
-
-	std::optional<GGL::SegmentVersionNumber> LatestRevision(const std::vector<GGL::SegmentVersionNumber>& revisions)
-	{
-		std::optional<GGL::SegmentVersionNumber> latest;
-		for (const GGL::SegmentVersionNumber& revision : revisions) {
-			if (!latest.has_value() || RevisionAfterOrEqual(revision, latest.value()))
-				latest = revision;
-		}
-		return latest;
-	}
-
-	std::optional<GGL::SegmentVersionNumber> LatestRevisionInMajor(
-		const std::vector<GGL::SegmentVersionNumber>& revisions,
-		int major)
-	{
-		std::optional<GGL::SegmentVersionNumber> latest;
-		for (const GGL::SegmentVersionNumber& revision : revisions) {
-			if (revision.major != major)
-				continue;
-			if (!latest.has_value() || RevisionAfterOrEqual(revision, latest.value()))
-				latest = revision;
-		}
-		return latest;
-	}
-
 	class InlineStepSpinBox : public QSpinBox
 	{
 	public:
@@ -198,25 +106,8 @@ namespace
 			setButtonSymbols(QAbstractSpinBox::NoButtons);
 			lineEdit()->setTextMargins(0, 0, (StepButtonSize * 2) + StepButtonGap + StepButtonTextMargin, 0);
 
-			m_stepUpButton = new QToolButton(this);
-			m_stepUpButton->setObjectName("targetTimestepsStepUpButton");
-			m_stepUpButton->setFixedSize(StepButtonSize, StepButtonSize);
-			m_stepUpButton->setIcon(MakeChevronIcon(true));
-			m_stepUpButton->setIconSize(QSize(15, 15));
-			m_stepUpButton->setAutoRepeat(true);
-			m_stepUpButton->setFocusPolicy(Qt::NoFocus);
-			m_stepUpButton->setToolTip("Increase value");
-			connect(m_stepUpButton, &QToolButton::clicked, this, [this]() { stepBy(1); });
-
-			m_stepDownButton = new QToolButton(this);
-			m_stepDownButton->setObjectName("targetTimestepsStepDownButton");
-			m_stepDownButton->setFixedSize(StepButtonSize, StepButtonSize);
-			m_stepDownButton->setIcon(MakeChevronIcon(false));
-			m_stepDownButton->setIconSize(QSize(15, 15));
-			m_stepDownButton->setAutoRepeat(true);
-			m_stepDownButton->setFocusPolicy(Qt::NoFocus);
-			m_stepDownButton->setToolTip("Decrease value");
-			connect(m_stepDownButton, &QToolButton::clicked, this, [this]() { stepBy(-1); });
+			m_stepUpButton = MakeStepButton(true);
+			m_stepDownButton = MakeStepButton(false);
 		}
 
 	protected:
@@ -228,10 +119,8 @@ namespace
 			const int downX = width() - StepButtonRightMargin - StepButtonSize;
 			const int upX = downX - StepButtonGap - StepButtonSize;
 
-			if (m_stepUpButton)
-				m_stepUpButton->setGeometry(upX, y, StepButtonSize, StepButtonSize);
-			if (m_stepDownButton)
-				m_stepDownButton->setGeometry(downX, y, StepButtonSize, StepButtonSize);
+			m_stepUpButton->setGeometry(upX, y, StepButtonSize, StepButtonSize);
+			m_stepDownButton->setGeometry(downX, y, StepButtonSize, StepButtonSize);
 		}
 
 	private:
@@ -239,6 +128,20 @@ namespace
 		static constexpr int StepButtonGap = 2;
 		static constexpr int StepButtonRightMargin = 3;
 		static constexpr int StepButtonTextMargin = 18;
+
+		QToolButton* MakeStepButton(bool up)
+		{
+			auto* button = new QToolButton(this);
+			button->setObjectName(up ? "targetTimestepsStepUpButton" : "targetTimestepsStepDownButton");
+			button->setFixedSize(StepButtonSize, StepButtonSize);
+			button->setIcon(MakeChevronIcon(up));
+			button->setIconSize(QSize(15, 15));
+			button->setAutoRepeat(true);
+			button->setFocusPolicy(Qt::NoFocus);
+			button->setToolTip(up ? "Increase value" : "Decrease value");
+			connect(button, &QToolButton::clicked, this, [this, up]() { stepBy(up ? 1 : -1); });
+			return button;
+		}
 
 		QToolButton* m_stepUpButton = nullptr;
 		QToolButton* m_stepDownButton = nullptr;
@@ -259,10 +162,7 @@ namespace
 			.arg(borderColor, accentColor);
 	}
 
-	void SetParamTestingGroupStyle(
-		QGroupBox* group,
-		const QString& borderColor,
-		const QString& accentColor)
+	void SetParamTestingGroupStyle(QGroupBox* group, const QString& borderColor, const QString& accentColor)
 	{
 		group->setProperty(ParamTestingBorderColorProperty, borderColor);
 		group->setProperty(ParamTestingAccentColorProperty, accentColor);
@@ -271,187 +171,80 @@ namespace
 			ForgeGUI::ApplicationColorsEnabled()));
 	}
 
-	bool IsSupportedHyperparameter(const QString& group, const QString& name)
+	QToolButton* MakeRowButton(const QString& objectName, const QString& toolTip, QWidget* parent)
 	{
-		if (group == "Environment")
-			return name == "Games" || name == "Tick Skip" || name == "Action Delay";
-
-		if (group == "Training") {
-			static const std::set<QString> supported = {
-				"Timesteps / Iteration",
-				"Batch Size",
-				"Micro Batch Size",
-				"Epochs",
-				"Random Seed",
-				"Learning Rate",
-				"Policy LR",
-				"Critic LR",
-				"Entropy Scale",
-				"GAE Gamma",
-				"GAE Lambda",
-				"Clip Range",
-				"Normalize Advantages",
-				"Policy Grad Clip Norm",
-				"Critic Head Loss Weighting",
-				"Reward Clip Range",
-				"Policy Temperature",
-				"Min Action Probability",
-				"Mask Entropy",
-				"Deterministic",
-				"Use Half Precision",
-				"Use TF32 Matmul",
-				"Use Half Precision Training",
-				"Adam Epsilon",
-				"Muon Momentum",
-				"Muon Nesterov",
-				"Muon Newton-Schulz Steps",
-				"Muon Weight Decay",
-				"Overbatching",
-				"Max Episode Duration",
-			};
-			return supported.contains(name);
-		}
-
-		if (group == "Schedules") {
-			static const std::set<QString> supported = {
-				"PPO/Entropy Scale Shape",
-				"PPO/Entropy Scale Target",
-				"PPO/Entropy Scale Amplitude",
-				"PPO/Entropy Scale Period Timesteps",
-				"PPO/Entropy Scale Start Timestep",
-				"PPO/Policy LR Shape",
-				"PPO/Policy LR Target",
-				"PPO/Policy LR Amplitude",
-				"PPO/Policy LR Period Timesteps",
-				"PPO/Policy LR Start Timestep",
-				"PPO/Critic LR Shape",
-				"PPO/Critic LR Target",
-				"PPO/Critic LR Amplitude",
-				"PPO/Critic LR Period Timesteps",
-				"PPO/Critic LR Start Timestep",
-			};
-			return supported.contains(name);
-		}
-
-		if (group == "PPG") {
-			static const std::set<QString> supported = {
-				"Policy Epochs",
-				"Critic Epochs",
-				"Aux Phase Interval",
-				"Aux Epochs",
-				"Aux Batch Size",
-				"Aux Policy LR",
-				"Aux Critic LR",
-				"Aux Value Loss Scale",
-				"Aux Policy Clone Loss Scale",
-				"Aux True Critic Loss Scale",
-				"Aux Grad Clip",
-			};
-			return supported.contains(name);
-		}
-
-		if (group == "Saving") {
-			static const std::set<QString> supported = {
-				"Timesteps / Save",
-				"Timesteps / Version",
-				"Checkpoints To Keep",
-				"Save Policy Versions",
-				"Max Recent Versions",
-				"Train Against Recent Versions",
-				"Train Against Recent Percent",
-				"Recent Opponent Cohort Size",
-				"Recent Opponent Rotation Timesteps",
-				"Train Against Static Opponents",
-				"Train Against Static Percent",
-				"Static Opponent Cohort Size",
-				"Static Opponent Rotation Timesteps",
-				"Warm Start Policy",
-				"Warm Start Iterations",
-				"Warm Start Policy LR Multiplier",
-			};
-			return supported.contains(name);
-		}
-
-		if (group == "Normalization") {
-			static const std::set<QString> supported = {
-				"Standardize Obs",
-				"Standardize Returns",
-				"Min Obs STD",
-				"Max Obs Mean Range",
-				"Max Obs Samples",
-				"Max Return Samples",
-			};
-			return supported.contains(name);
-		}
-
-		return false;
+		auto* button = new QToolButton(parent);
+		button->setObjectName(objectName);
+		button->setFixedSize(RowActionButtonSize, RowActionButtonSize);
+		button->setToolTip(toolTip);
+		return button;
 	}
 
-	StageParameterOverride MakeOverride(const ParameterChoice& choice, const QString& value)
+	/** Hides every item's widget and schedules it for deletion: a row's own buttons rebuild the list from their click handlers. */
+	void ClearLayout(QVBoxLayout* layout)
 	{
-		StageParameterOverride override = {};
-		override.kind = choice.kind;
-		override.group = choice.group.toStdString();
-		override.name = choice.name.toStdString();
-		override.value = value.trimmed().toStdString();
-		return override;
+		while (QLayoutItem* item = layout->takeAt(0)) {
+			if (QWidget* widget = item->widget()) {
+				widget->hide();
+				widget->deleteLater();
+			}
+
+			delete item;
+		}
 	}
 
-	std::vector<ParameterChoice> BuildParameterChoices(const QString& agentName, const QString& stageName)
+	QString ModsSummary(const std::vector<StageParameterOverride>& overrides)
 	{
-		RocketForgeTraining::StageSettings settings = {};
-		settings.stageName = stageName.toStdString();
+		return QString("%1 Mod%2").arg(static_cast<int>(overrides.size())).arg(overrides.size() == 1 ? "" : "s");
+	}
 
-		std::unique_ptr<RocketForge::TrainingStage> stage =
-			RocketForgeTraining::CreateTrainingStage(agentName.toStdString(), stageName.toStdString(), {}, settings);
-		if (!stage)
-			return {};
+	uint64_t MillionsToTimesteps(double millions)
+	{
+		return static_cast<uint64_t>(std::llround(millions * TimestepsPerMillion));
+	}
 
-		RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(stage.get());
+	bool ArmHasProgress(const ParamTestArm& arm)
+	{
+		return arm.skipped || !LatestArmSegmentId(arm).empty();
+	}
 
-		std::vector<ParameterChoice> choices;
-		for (const RocketForge::RewardTableEntry& reward : snapshot.rewards) {
-			ParameterChoice choice = {};
-			choice.kind = StageParameterOverrideKind::RewardWeight;
-			choice.name = QString::fromStdString(reward.name);
-			choice.currentValue = QString::number(reward.weight, 'g', 7);
-			choice.displayName = QString("%1 (current %2)").arg(choice.name, choice.currentValue);
-			choices.push_back(choice);
+	QString ArmStateText(const ParamTestArmStatus& status, size_t chainLength)
+	{
+		switch (status.state) {
+		case ParamTestArmStatus::State::NotStarted:
+			return "Not started";
+		case ParamTestArmStatus::State::InProgress:
+			return QString("Stage %1 of %2").arg(status.nextChainIndex + 1).arg(chainLength);
+		case ParamTestArmStatus::State::Finished:
+			return "Finished";
+		case ParamTestArmStatus::State::Skipped:
+			return "Skipped";
 		}
 
-		for (const RocketForge::TrainingSetupParameter& parameter : snapshot.hyperparameters) {
-			const QString group = QString::fromStdString(parameter.group);
-			const QString name = QString::fromStdString(parameter.name);
-			if (!RocketForge::TrainingSetupParameterAffectsIdentity(parameter))
-				continue;
-			if (!IsSupportedHyperparameter(group, name))
-				continue;
+		return {};
+	}
 
-			ParameterChoice choice = {};
-			choice.kind = StageParameterOverrideKind::Hyperparameter;
-			choice.group = group;
-			choice.name = name;
-			choice.currentValue = QString::fromStdString(parameter.value);
-			choice.displayName = QString("%1 / %2 (current %3)").arg(group, name, choice.currentValue);
-			choices.push_back(choice);
+	/** Recorded ids plain, planned ids in parentheses, slots with neither as a dash. */
+	QString ArmSegmentsText(const ParamTestArm& arm, const ParamTestArmStatus& status)
+	{
+		QStringList parts;
+		for (size_t slot = 0; slot < status.segmentIds.size(); ++slot) {
+			const QString segmentId = QString::fromStdString(status.segmentIds[slot]);
+			const bool recorded = slot < arm.segmentIds.size() && !arm.segmentIds[slot].empty();
+
+			if (segmentId.isEmpty())
+				parts << QString::fromUtf8("—");
+			else
+				parts << (recorded ? segmentId : "(" + segmentId + ")");
 		}
 
-		std::sort(choices.begin(), choices.end(), [](const ParameterChoice& a, const ParameterChoice& b) {
-			if (a.kind != b.kind)
-				return a.kind == StageParameterOverrideKind::RewardWeight;
-			return a.displayName < b.displayName;
-		});
-		return choices;
+		return parts.join(QString::fromUtf8(" → "));
 	}
 }
 
 ParamTestingWidget::ParamTestingWidget(QWidget* parent)
-	: QWidget(parent)
+	: QWidget(parent), m_benchmarkSettingsPath(GetDefaultModelBenchmarkSettingsPath())
 {
-	qRegisterMetaType<ParamTestingConfig>("RocketForgeTraining::ParamTestingConfig");
-	qRegisterMetaType<ParamTestingProgress>("RocketForgeTraining::ParamTestingProgress");
-	qRegisterMetaType<ParamTestingResult>("RocketForgeTraining::ParamTestingResult");
-
 	auto* root = new QVBoxLayout(this);
 	auto* splitter = new QSplitter(Qt::Horizontal, this);
 	root->addWidget(splitter, 1);
@@ -460,176 +253,1186 @@ ParamTestingWidget::ParamTestingWidget(QWidget* parent)
 	auto* leftLayout = new QVBoxLayout(leftPane);
 	leftLayout->setContentsMargins(0, 0, 6, 0);
 
-	auto* rightPane = new QWidget(splitter);
+	auto* rightScroll = new QScrollArea(splitter);
+	rightScroll->setWidgetResizable(true);
+	auto* rightPane = new QWidget(rightScroll);
+	rightPane->setObjectName("paramTestingRightPane");
 	auto* rightLayout = new QVBoxLayout(rightPane);
 	rightLayout->setContentsMargins(6, 0, 0, 0);
+	rightScroll->setWidget(rightPane);
 
 	splitter->addWidget(leftPane);
-	splitter->addWidget(rightPane);
+	splitter->addWidget(rightScroll);
 	splitter->setStretchFactor(0, 1);
 	splitter->setStretchFactor(1, 1);
 	splitter->setSizes({ 600, 700 });
 
-	auto* baselineGroup = new QGroupBox("Baseline Model", this);
-	SetParamTestingGroupStyle(baselineGroup, NeutralBorderColor, BaselineModelColor);
-	auto* baselineLayout = new QGridLayout(baselineGroup);
+	// Preset
+	auto* presetGroup = new QGroupBox("Param Test", this);
+	SetParamTestingGroupStyle(presetGroup, NeutralBorderColor, PresetColor);
+	auto* presetLayout = new QGridLayout(presetGroup);
 
-	m_agentCombo = new AgentComboBox(baselineGroup);
-	m_buildCombo = new QComboBox(baselineGroup);
-	m_baselineStageCombo = new QComboBox(baselineGroup);
-	m_baselineVersionCombo = new QComboBox(baselineGroup);
+	m_agentCombo = new AgentComboBox(presetGroup);
+	m_presetCombo = new QComboBox(presetGroup);
+	m_newPresetButton = new QPushButton("New Param Test", presetGroup);
+	m_noticeLabel = new QLabel(presetGroup);
+	m_noticeLabel->setWordWrap(true);
 
-	baselineLayout->addWidget(new QLabel("Agent Filter:", baselineGroup), 0, 0);
-	baselineLayout->addWidget(m_agentCombo, 0, 1);
-	baselineLayout->addWidget(new QLabel("Build Filter:", baselineGroup), 0, 2);
-	baselineLayout->addWidget(m_buildCombo, 0, 3);
-	baselineLayout->addWidget(new QLabel("Stage Filter:", baselineGroup), 0, 4);
-	baselineLayout->addWidget(m_baselineStageCombo, 0, 5);
-	baselineLayout->addWidget(new QLabel("Baseline Model:", baselineGroup), 1, 0);
-	baselineLayout->addWidget(m_baselineVersionCombo, 1, 1, 1, 5);
-	baselineLayout->setColumnStretch(1, 1);
-	baselineLayout->setColumnStretch(3, 1);
-	baselineLayout->setColumnStretch(5, 1);
-	leftLayout->addWidget(baselineGroup);
+	presetLayout->addWidget(new QLabel("Agent:", presetGroup), 0, 0);
+	presetLayout->addWidget(m_agentCombo, 0, 1);
+	presetLayout->addWidget(new QLabel("Preset:", presetGroup), 0, 2);
+	presetLayout->addWidget(m_presetCombo, 0, 3);
+	presetLayout->addWidget(m_newPresetButton, 0, 4);
+	presetLayout->addWidget(m_noticeLabel, 1, 0, 1, 5);
+	presetLayout->setColumnStretch(1, 1);
+	presetLayout->setColumnStretch(3, 1);
+	leftLayout->addWidget(presetGroup);
 
-	auto* settingsGroup = new QGroupBox("Global Settings", this);
-	SetParamTestingGroupStyle(settingsGroup, NeutralBorderColor, GlobalSettingsColor);
-	auto* settingsLayout = new QGridLayout(settingsGroup);
+	// Start
+	m_startGroup = new QGroupBox("Start", this);
+	SetParamTestingGroupStyle(m_startGroup, NeutralBorderColor, StartColor);
+	auto* startLayout = new QGridLayout(m_startGroup);
 
-	m_segmentTimestepsSpin = new TimestepSpinBox(settingsGroup);
-	m_segmentTimestepsSpin->setDecimals(3);
-	m_segmentTimestepsSpin->setRange(0.001, 1'000'000.0);
-	m_segmentTimestepsSpin->setValue(250.0);
-	m_segmentTimestepsSpin->setMinimumWidth(180);
+	m_startFreshRadio = new QRadioButton("Fresh model", m_startGroup);
+	m_startSegmentRadio = new QRadioButton("From a saved segment", m_startGroup);
+	m_startFreshRadio->setChecked(true);
+	m_buildCombo = new QComboBox(m_startGroup);
+	m_buildCombo->setToolTip("The build every arm trains in; a start segment must be in it.");
+	m_startStageCombo = new QComboBox(m_startGroup);
+	m_startSegmentCombo = new QComboBox(m_startGroup);
 
-	m_branchEdit = new QLineEdit("param-test", settingsGroup);
+	auto* modeLayout = new QHBoxLayout();
+	modeLayout->addWidget(m_startFreshRadio);
+	modeLayout->addWidget(m_startSegmentRadio);
+	modeLayout->addStretch();
 
-	m_metricsCheck = new QCheckBox("Metrics", settingsGroup);
-	m_metricsCheck->setChecked(true);
+	startLayout->addLayout(modeLayout, 0, 0, 1, 4);
+	startLayout->addWidget(new QLabel("Build:", m_startGroup), 1, 0);
+	startLayout->addWidget(m_buildCombo, 1, 1);
+	startLayout->addWidget(new QLabel("Stage Filter:", m_startGroup), 1, 2);
+	startLayout->addWidget(m_startStageCombo, 1, 3);
+	startLayout->addWidget(new QLabel("Start Segment:", m_startGroup), 2, 0);
+	startLayout->addWidget(m_startSegmentCombo, 2, 1, 1, 3);
+	startLayout->setColumnStretch(1, 1);
+	startLayout->setColumnStretch(3, 1);
+	leftLayout->addWidget(m_startGroup);
 
-	m_skillTestingCheck = new QCheckBox("Enable Skill Testing during Training", settingsGroup);
-	m_skillTestingCheck->setChecked(false);
+	// Benchmarking
+	auto* benchmarkGroup = new QGroupBox("Benchmarking", this);
+	SetParamTestingGroupStyle(benchmarkGroup, NeutralBorderColor, StartColor);
+	auto* benchmarkLayout = new QHBoxLayout(benchmarkGroup);
 
-	m_runBenchmarkCheck = new QCheckBox("Run Model Benchmark After All Segments", settingsGroup);
+	m_runBenchmarkCheck = new QCheckBox("Run Model Benchmark After the Test", benchmarkGroup);
 	m_runBenchmarkCheck->setChecked(true);
-	m_benchmarkGamesSpin = new InlineStepSpinBox(settingsGroup);
+	m_benchmarkGamesSpin = new InlineStepSpinBox(benchmarkGroup);
 	m_benchmarkGamesSpin->setRange(1, 100'000);
 	m_benchmarkGamesSpin->setValue(1000);
-	m_benchmarkGamesSpin->setMinimumWidth(180);
+	m_benchmarkGamesSpin->setMinimumWidth(140);
+	m_setupBenchmarkButton = new QPushButton("Set Up Benchmark", benchmarkGroup);
+	m_setupBenchmarkButton->setToolTip("Write the finished arms into the Model Benchmark setup.");
 
-	auto* trainingOptions = new QWidget(settingsGroup);
-	auto* trainingOptionsLayout = new QHBoxLayout(trainingOptions);
-	trainingOptionsLayout->setContentsMargins(0, 0, 0, 0);
-	trainingOptionsLayout->setSpacing(12);
-	trainingOptionsLayout->addWidget(m_metricsCheck);
-	trainingOptionsLayout->addWidget(m_skillTestingCheck);
-	trainingOptionsLayout->addStretch();
+	benchmarkLayout->addWidget(m_runBenchmarkCheck);
+	benchmarkLayout->addSpacing(12);
+	benchmarkLayout->addWidget(new QLabel("Games per Mode:", benchmarkGroup));
+	benchmarkLayout->addWidget(m_benchmarkGamesSpin);
+	benchmarkLayout->addStretch();
+	benchmarkLayout->addWidget(m_setupBenchmarkButton);
+	leftLayout->addWidget(benchmarkGroup);
 
-	auto* benchmarkOptions = new QWidget(settingsGroup);
-	auto* benchmarkOptionsLayout = new QHBoxLayout(benchmarkOptions);
-	benchmarkOptionsLayout->setContentsMargins(0, 0, 0, 0);
-	benchmarkOptionsLayout->setSpacing(10);
-	benchmarkOptionsLayout->addWidget(m_runBenchmarkCheck);
-	benchmarkOptionsLayout->addSpacing(12);
-	benchmarkOptionsLayout->addWidget(new QLabel("Benchmark Games per Mode:", settingsGroup));
-	benchmarkOptionsLayout->addWidget(m_benchmarkGamesSpin);
-	benchmarkOptionsLayout->addStretch();
+	// Validation and actions
+	m_validationLabel = new QLabel(this);
+	m_validationLabel->setWordWrap(true);
+	m_validationLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	m_validationLabel->setStyleSheet(QString("color: %1;").arg(ErrorColor));
 
-	settingsLayout->setHorizontalSpacing(12);
-	settingsLayout->setVerticalSpacing(8);
-	settingsLayout->addWidget(SettingsLabel("Branch Name:", settingsGroup), 0, 0);
-	settingsLayout->addWidget(m_branchEdit, 0, 1);
-	settingsLayout->addWidget(SettingsLabel("Training Options:", settingsGroup), 1, 0);
-	settingsLayout->addWidget(trainingOptions, 1, 1);
-	settingsLayout->addWidget(SettingsLabel("Timesteps per Segment:", settingsGroup), 2, 0);
-	settingsLayout->addWidget(m_segmentTimestepsSpin, 2, 1);
-	settingsLayout->addWidget(SettingsLabel("Benchmarking:", settingsGroup), 3, 0);
-	settingsLayout->addWidget(benchmarkOptions, 3, 1);
-	settingsLayout->setColumnStretch(1, 1);
-	leftLayout->addWidget(settingsGroup);
-
-	auto* segmentsGroup = new QGroupBox("Test Segments", this);
-	SetParamTestingGroupStyle(segmentsGroup, NeutralBorderColor, TestSegmentsColor);
-	auto* segmentsLayout = new QVBoxLayout(segmentsGroup);
-
-	m_addSegmentButton = new QPushButton("Add Segment", segmentsGroup);
-
-	auto* segmentButtons = new QHBoxLayout();
-	segmentButtons->addWidget(m_addSegmentButton);
-	segmentButtons->addStretch();
-	segmentsLayout->addLayout(segmentButtons);
-
-	m_segmentScrollArea = new QScrollArea(segmentsGroup);
-	m_segmentScrollArea->setWidgetResizable(true);
-
-	m_segmentListWidget = new QWidget(m_segmentScrollArea);
-	m_segmentListLayout = new QVBoxLayout(m_segmentListWidget);
-	m_segmentListLayout->setContentsMargins(0, 0, 0, 0);
-	m_segmentListLayout->setSpacing(8);
-	m_segmentScrollArea->setWidget(m_segmentListWidget);
-	segmentsLayout->addWidget(m_segmentScrollArea, 1);
-	rightLayout->addWidget(segmentsGroup, 1);
+	m_runButton = new QPushButton("Run Param Test", this);
+	m_resetAllButton = new QPushButton("Reset Progress", this);
+	m_resetAllButton->setToolTip("Clear every arm's recorded segments. Segments on disk are kept.");
+	m_statusLabel = new QLabel(this);
+	m_statusLabel->setWordWrap(true);
 
 	auto* runLayout = new QHBoxLayout();
-	m_runButton = new QPushButton("Run Param Test", this);
-	m_cancelButton = new QPushButton("Cancel", this);
-	m_cancelButton->setEnabled(false);
 	runLayout->addWidget(m_runButton);
-	runLayout->addWidget(m_cancelButton);
+	runLayout->addWidget(m_resetAllButton);
 	runLayout->addStretch();
-	leftLayout->addLayout(runLayout);
 
-	m_progressPanel = new RunProgressPanel(this);
-	m_progressPanel->SetConsoleVisible(true);
-	leftLayout->addWidget(m_progressPanel, 1);
+	leftLayout->addWidget(m_validationLabel);
+	leftLayout->addLayout(runLayout);
+	leftLayout->addWidget(m_statusLabel);
+	leftLayout->addStretch(1);
+
+	// Chain
+	m_chainGroup = new QGroupBox("Chain", this);
+	SetParamTestingGroupStyle(m_chainGroup, NeutralBorderColor, ChainColor);
+	auto* chainLayout = new QVBoxLayout(m_chainGroup);
+
+	m_addChainButton = new QPushButton("Add Stage", m_chainGroup);
+	m_targetStepSpin = new TimestepSpinBox(m_chainGroup);
+	m_targetStepSpin->setDecimals(3);
+	m_targetStepSpin->setRange(0.001, 1'000'000.0);
+	m_targetStepSpin->setValue(250.0);
+	m_targetStepSpin->setMinimumWidth(160);
+	m_fillTargetsButton = new QPushButton("Fill Targets", m_chainGroup);
+	m_fillTargetsButton->setToolTip("Set each stage's target to the start segment's timesteps (or 0) plus this many timesteps per stage.");
+
+	auto* chainButtons = new QHBoxLayout();
+	chainButtons->addWidget(m_addChainButton);
+	chainButtons->addStretch();
+	chainButtons->addWidget(new QLabel("Plus per stage:", m_chainGroup));
+	chainButtons->addWidget(m_targetStepSpin);
+	chainButtons->addWidget(m_fillTargetsButton);
+	chainLayout->addLayout(chainButtons);
+
+	m_chainListLayout = new QVBoxLayout();
+	m_chainListLayout->setSpacing(8);
+	chainLayout->addLayout(m_chainListLayout);
+	rightLayout->addWidget(m_chainGroup);
+
+	// Arms
+	m_armsGroup = new QGroupBox("Arms", this);
+	SetParamTestingGroupStyle(m_armsGroup, NeutralBorderColor, ArmsColor);
+	auto* armsLayout = new QVBoxLayout(m_armsGroup);
+
+	m_addArmButton = new QPushButton("Add Arm", m_armsGroup);
+
+	auto* armButtons = new QHBoxLayout();
+	armButtons->addWidget(m_addArmButton);
+	armButtons->addStretch();
+	armsLayout->addLayout(armButtons);
+
+	m_armListLayout = new QVBoxLayout();
+	m_armListLayout->setSpacing(8);
+	armsLayout->addLayout(m_armListLayout);
+	rightLayout->addWidget(m_armsGroup);
+	rightLayout->addStretch(1);
+
+	m_saveDebounceTimer = new QTimer(this);
+	m_saveDebounceTimer->setSingleShot(true);
+	m_saveDebounceTimer->setInterval(SaveDebounceMilliseconds);
 
 	connect(m_agentCombo, &AgentComboBox::AgentChanged, this, &ParamTestingWidget::OnAgentChanged);
-	connect(m_buildCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &ParamTestingWidget::OnBuildFilterChanged);
-	connect(m_baselineStageCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &ParamTestingWidget::OnStageFilterChanged);
-	connect(m_baselineVersionCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &ParamTestingWidget::UpdateInputState);
-	connect(m_segmentTimestepsSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, &ParamTestingWidget::UpdateInputState);
-	connect(m_branchEdit, &QLineEdit::textChanged, this, &ParamTestingWidget::UpdateInputState);
-	connect(m_metricsCheck, &QCheckBox::toggled, this, &ParamTestingWidget::UpdateInputState);
-	connect(m_skillTestingCheck, &QCheckBox::toggled, this, &ParamTestingWidget::UpdateInputState);
-	connect(m_benchmarkGamesSpin, qOverload<int>(&QSpinBox::valueChanged), this, &ParamTestingWidget::UpdateInputState);
-	connect(m_addSegmentButton, &QPushButton::clicked, this, &ParamTestingWidget::OnAddSegmentClicked);
+	connect(m_presetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &ParamTestingWidget::OnPresetComboChanged);
+	connect(m_newPresetButton, &QPushButton::clicked, this, &ParamTestingWidget::OnNewPresetClicked);
+	connect(m_startSegmentRadio, &QRadioButton::toggled, this, &ParamTestingWidget::OnStartModeToggled);
+	connect(m_buildCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &ParamTestingWidget::OnBuildChanged);
+	connect(m_startStageCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
+		RefreshStartSegmentCombo();
+		OnStartSegmentChanged();
+	});
+	connect(m_startSegmentCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &ParamTestingWidget::OnStartSegmentChanged);
+	connect(m_addChainButton, &QPushButton::clicked, this, &ParamTestingWidget::AddChainStage);
+	connect(m_fillTargetsButton, &QPushButton::clicked, this, &ParamTestingWidget::FillChainTargets);
+	connect(m_addArmButton, &QPushButton::clicked, this, &ParamTestingWidget::AddArm);
 	connect(m_runButton, &QPushButton::clicked, this, &ParamTestingWidget::OnRunClicked);
-	connect(m_cancelButton, &QPushButton::clicked, this, &ParamTestingWidget::OnCancelClicked);
-	connect(m_runBenchmarkCheck, &QCheckBox::toggled, this, &ParamTestingWidget::UpdateInputState);
+	connect(m_resetAllButton, &QPushButton::clicked, this, &ParamTestingWidget::OnResetAllClicked);
+	connect(m_setupBenchmarkButton, &QPushButton::clicked, this, &ParamTestingWidget::OnSetUpBenchmarkClicked);
+	connect(m_runBenchmarkCheck, &QCheckBox::toggled, m_benchmarkGamesSpin, &QWidget::setEnabled);
+	connect(m_saveDebounceTimer, &QTimer::timeout, this, [this]() { SaveEdits(nullptr); });
 
 	connect(&ModelCatalog::Instance(), &ModelCatalog::Changed, this, [this](const QString& agent) {
-		if (agent == CurrentAgentName() && !m_running) {
-			RefreshBuildSelector();
-			RefreshSegmentList();
-		}
+		if (agent != m_agentName)
+			return;
+
+		RefreshStartPickers();
+		Revalidate();
+		RefreshArmStatus();
+		UpdateInputState();
 	});
 	connect(&ModelCatalog::Instance(), &ModelCatalog::Failed, this, [this](const QString& agent, const QString& error) {
-		if (agent == CurrentAgentName()) m_baselineVersionCombo->setToolTip("Model refresh failed: " + error);
+		if (agent == m_agentName)
+			m_startSegmentCombo->setToolTip("Model refresh failed: " + error);
 	});
 
-	RefreshBuildSelector();
-	RefreshSegmentList();
-	UpdateInputState();
+	OnAgentChanged(m_agentCombo->CurrentAgentName());
 }
 
 ParamTestingWidget::~ParamTestingWidget()
 {
-	// Cancel cooperatively before joining: RunParamTesting() blocks, so a bare quit()/wait()
-	// would stall closing the tab mid-run until the job finished on its own.
-	if (m_worker)
-		m_worker->Cancel();
-	m_workerHost.Stop();
+	// A parent being torn down may already have destroyed what PresetSaved's receivers touch.
+	const QSignalBlocker blocker(this);
+	FlushPendingSave();
 }
 
-bool ParamTestingWidget::IsRunning() const
+/**************** Preset selection ****************/
+
+void ParamTestingWidget::SetPreset(const QString& agentName, const QString& presetName)
 {
-	return m_running;
+	QString error;
+	if (!FlushPendingSave(&error))
+		SetStatus("The previous preset was not saved: " + error, true);
+
+	if (agentName != m_agentName) {
+		m_agentName = agentName;
+		m_overrideChoices.clear();
+
+		m_agentCombo->Populate();
+		m_agentCombo->SetCurrentAgent(agentName);
+	}
+
+	RefreshPresetCombo();
+	LoadPreset(agentName, presetName);
+}
+
+void ParamTestingWidget::FollowTrainingAgent(const QString& agentName)
+{
+	m_agentCombo->FollowAgent(agentName);
+}
+
+void ParamTestingWidget::OnAgentChanged(const QString& agentName)
+{
+	QString error;
+	if (!FlushPendingSave(&error))
+		SetStatus("The previous preset was not saved: " + error, true);
+
+	m_agentName = agentName;
+	m_overrideChoices.clear();
+	RefreshPresetCombo();
+
+	const QString remembered = m_presetByAgent.value(agentName);
+	const int rememberedIndex = m_presetCombo->findData(remembered);
+	const int index = rememberedIndex >= 0 ? rememberedIndex : (m_presetCombo->count() > 0 ? 0 : -1);
+	const QString presetName = index >= 0 ? m_presetCombo->itemData(index).toString() : QString();
+
+	LoadPreset(agentName, presetName);
+}
+
+void ParamTestingWidget::OnPresetComboChanged(int index)
+{
+	if (index < 0)
+		return;
+
+	SetPreset(m_agentName, m_presetCombo->itemData(index).toString());
+}
+
+void ParamTestingWidget::OnNewPresetClicked()
+{
+	bool accepted = false;
+	const QString presetName = QInputDialog::getText(
+		this, "New Param Test", "Preset name:", QLineEdit::Normal, QString(), &accepted).trimmed();
+
+	if (!accepted || presetName.isEmpty())
+		return;
+
+	QString error;
+	if (!CreateParamTestPreset(presetName, &error))
+		QMessageBox::warning(this, "New Param Test", error);
+}
+
+bool ParamTestingWidget::CreateParamTestPreset(const QString& presetName, QString* error)
+{
+	if (m_agentName.isEmpty()) {
+		*error = "Select an agent first.";
+		return false;
+	}
+
+	ParamTestSettings paramTest;
+	paramTest.arms.resize(1);
+	paramTest.arms[0].name = "baseline";
+
+	ForgeSettings content;
+	content.agentName = m_agentName.toStdString();
+	content.paramTest = paramTest;
+
+	std::string createError;
+	if (!CreatePreset(content.agentName, presetName.toStdString(), content, &createError)) {
+		*error = QString::fromStdString(createError);
+		return false;
+	}
+
+	emit PresetsChanged(m_agentName);
+	SetPreset(m_agentName, presetName);
+	return true;
+}
+
+void ParamTestingWidget::RefreshPresets(const QString& agentName)
+{
+	if (agentName != m_agentName)
+		return;
+
+	RefreshPresetCombo();
+
+	if (m_presetName.isEmpty() || std::filesystem::exists(GetPresetSettingsPath(agentName.toStdString(), m_presetName.toStdString())))
+		return;
+
+	// The edit belongs to a preset that no longer exists, so it is discarded rather than left to fail on save.
+	m_saveDebounceTimer->stop();
+	m_presetByAgent.remove(agentName);
+
+	const QString nextPreset = m_presetCombo->count() > 0 ? m_presetCombo->itemData(0).toString() : QString();
+	LoadPreset(agentName, nextPreset);
+}
+
+void ParamTestingWidget::PresetRenamed(const QString& agentName, const QString& oldName, const QString& newName)
+{
+	if (m_presetByAgent.value(agentName) == oldName)
+		m_presetByAgent[agentName] = newName;
+
+	if (agentName != m_agentName || m_presetName != oldName) {
+		RefreshPresets(agentName);
+		return;
+	}
+
+	// The caller saved any pending edit before renaming, so reloading under the new name loses nothing.
+	RefreshPresetCombo();
+	LoadPreset(agentName, newName);
+}
+
+void ParamTestingWidget::ReloadShownPreset()
+{
+	if (m_presetName.isEmpty())
+		return;
+
+	// The save adopts the arm progress recorded in the file, so the pending edit keeps the pulled progress too.
+	QString error;
+	if (!FlushPendingSave(&error)) {
+		SetStatus(QString("Pulled progress not shown: the pending edit could not be saved (%1).").arg(error), true);
+		return;
+	}
+
+	RefreshPresetCombo();
+	LoadPreset(m_agentName, m_presetName);
+}
+
+void ParamTestingWidget::RefreshPresetCombo()
+{
+	QSignalBlocker blocker(m_presetCombo);
+	m_presetCombo->clear();
+
+	if (m_agentName.isEmpty())
+		return;
+
+	std::vector<std::string> presetNames;
+	try {
+		presetNames = ListPresetNames(m_agentName.toStdString());
+	} catch (const std::exception&) {
+		return;
+	}
+
+	for (const std::string& presetName : presetNames) {
+		const ForgeSettingsLoadResult loaded = LoadForgeSettings(GetPresetSettingsPath(m_agentName.toStdString(), presetName));
+		if (loaded.ok && loaded.value.paramTest.has_value())
+			m_presetCombo->addItem(QString::fromStdString(presetName), QString::fromStdString(presetName));
+	}
+
+	m_presetCombo->setCurrentIndex(m_presetCombo->findData(m_presetName));
+}
+
+void ParamTestingWidget::LoadPreset(const QString& agentName, const QString& presetName)
+{
+	m_saveDebounceTimer->stop();
+	m_agentName = agentName;
+	m_presetName = presetName;
+	m_settings.reset();
+	m_loadError.clear();
+	SetStatus({});
+
+	if (!presetName.isEmpty()) {
+		try {
+			ForgeSettingsLoadResult loaded = LoadForgeSettings(GetPresetSettingsPath(agentName.toStdString(), presetName.toStdString()));
+			if (loaded.ok) {
+				m_settings = std::move(loaded.value);
+				m_settings->agentName = agentName.toStdString();
+			} else {
+				QStringList errors;
+				for (const std::string& loadError : loaded.errors)
+					errors << QString::fromStdString(loadError);
+
+				m_loadError = errors.join("\n");
+			}
+		} catch (const std::exception& loadError) {
+			m_loadError = QString::fromUtf8(loadError.what());
+		}
+	}
+
+	if (IsParamTestLoaded()) {
+		m_presetByAgent[agentName] = presetName;
+		m_chainExpanded.assign(EditedParamTest().chain.size(), false);
+		m_armExpanded.assign(EditedParamTest().arms.size(), false);
+	}
+
+	{
+		QSignalBlocker blocker(m_presetCombo);
+		m_presetCombo->setCurrentIndex(m_presetCombo->findData(presetName));
+	}
+
+	RefreshStartPickers();
+	RebuildRows();
+	Revalidate();
+	RefreshArmStatus();
+	UpdateInputState();
+}
+
+/**************** Start pickers ****************/
+
+void ParamTestingWidget::RefreshStartPickers()
+{
+	m_catalog = m_agentName.isEmpty() ? std::make_shared<const ModelCatalogSnapshot>() : ModelCatalog::Instance().Get(m_agentName);
+	m_startSegmentCombo->setToolTip({});
+
+	{
+		QSignalBlocker blocker(m_buildCombo);
+		const QString previous = m_buildCombo->currentText();
+		m_buildCombo->clear();
+
+		for (const BuildSummary& build : m_catalog->storage.builds) {
+			const std::string buildName = build.buildName.empty() ? build.folderName : build.buildName;
+			if (!buildName.empty())
+				m_buildCombo->addItem(QString::fromStdString(buildName));
+		}
+
+		// The preset's build is listed even before it exists, since the first arm creates it.
+		const QString wanted = IsParamTestLoaded() ? QString::fromStdString(BuildNameOrDefault(*m_settings)) : previous;
+		if (IsParamTestLoaded() && m_buildCombo->findText(wanted) < 0)
+			m_buildCombo->addItem(wanted);
+
+		const int wantedIndex = m_buildCombo->findText(wanted);
+		m_buildCombo->setCurrentIndex(wantedIndex >= 0 ? wantedIndex : 0);
+	}
+
+	{
+		const bool startsFromSegment = IsParamTestLoaded() && EditedParamTest().start.mode == ParamTestStart::Mode::Segment;
+		QSignalBlocker freshBlocker(m_startFreshRadio);
+		QSignalBlocker segmentBlocker(m_startSegmentRadio);
+		m_startSegmentRadio->setChecked(startsFromSegment);
+		m_startFreshRadio->setChecked(!startsFromSegment);
+	}
+
+	RefreshStartStageCombo();
+}
+
+void ParamTestingWidget::RefreshStartStageCombo()
+{
+	QSignalBlocker blocker(m_startStageCombo);
+	const QString previous = m_startStageCombo->currentText();
+	m_startStageCombo->clear();
+	m_startStageCombo->addItem(AllStagesLabel);
+
+	for (const std::string& stage : m_catalog->TrainingStages(m_buildCombo->currentText().toStdString()))
+		m_startStageCombo->addItem(QString::fromStdString(stage));
+
+	const int previousIndex = m_startStageCombo->findText(previous);
+	m_startStageCombo->setCurrentIndex(previousIndex >= 0 ? previousIndex : 0);
+
+	RefreshStartSegmentCombo();
+}
+
+void ParamTestingWidget::RefreshStartSegmentCombo()
+{
+	QSignalBlocker blocker(m_startSegmentCombo);
+	const QStringList previous = m_startSegmentCombo->currentData().toStringList();
+	m_startSegmentCombo->clear();
+
+	const QString stageFilter = m_startStageCombo->currentText() == AllStagesLabel ? QString() : m_startStageCombo->currentText();
+	const bool includeInactive = false;
+	std::vector<GGL::SegmentVersionSummary> versions =
+		m_catalog->Versions(m_buildCombo->currentText().toStdString(), stageFilter.toStdString(), includeInactive);
+
+	std::sort(versions.begin(), versions.end(), [](const GGL::SegmentVersionSummary& a, const GGL::SegmentVersionSummary& b) {
+		if (a.updatedAt != b.updatedAt)
+			return a.updatedAt > b.updatedAt;
+		if (a.latestTimesteps != b.latestTimesteps)
+			return a.latestTimesteps > b.latestTimesteps;
+		return a.id > b.id;
+	});
+
+	for (const GGL::SegmentVersionSummary& version : versions) {
+		if (version.modelCount <= 0)
+			continue;
+
+		const QString stageName = QString::fromStdString(version.stageName);
+		const QString segmentId = QString::fromStdString(version.id);
+		const QString label = QString("%1 / %2 (%3)").arg(stageName, segmentId, ForgeGUI::FormatTimesteps(version.latestTimesteps));
+		m_startSegmentCombo->addItem(label, QStringList{ stageName, segmentId });
+	}
+
+	QStringList wanted = previous;
+	if (IsParamTestLoaded() && EditedParamTest().start.mode == ParamTestStart::Mode::Segment) {
+		const ParamTestStart& start = EditedParamTest().start;
+		wanted = { QString::fromStdString(start.sourceStage), QString::fromStdString(start.sourceSegmentId) };
+
+		// A start segment this build does not list stays visible, so the validation error has something to point at.
+		if (!start.sourceSegmentId.empty() && m_startSegmentCombo->findData(wanted) < 0)
+			m_startSegmentCombo->addItem(QString("%1 / %2 (not found)").arg(wanted[0], wanted[1]), wanted);
+	}
+
+	const int wantedIndex = m_startSegmentCombo->findData(wanted);
+	m_startSegmentCombo->setCurrentIndex(wantedIndex >= 0 ? wantedIndex : 0);
+}
+
+void ParamTestingWidget::OnStartModeToggled()
+{
+	if (!IsParamTestLoaded() || IsReadOnly())
+		return;
+
+	ParamTestStart& start = EditedParamTest().start;
+	start = {};
+
+	if (m_startSegmentRadio->isChecked()) {
+		start.mode = ParamTestStart::Mode::Segment;
+		const QStringList selected = m_startSegmentCombo->currentData().toStringList();
+
+		if (selected.size() == 2) {
+			start.sourceStage = selected[0].toStdString();
+			start.sourceSegmentId = selected[1].toStdString();
+		}
+	}
+
+	OnModelEdited();
+}
+
+void ParamTestingWidget::OnBuildChanged()
+{
+	RefreshStartStageCombo();
+
+	if (!IsParamTestLoaded() || IsReadOnly())
+		return;
+
+	m_settings->buildName = m_buildCombo->currentText().toStdString();
+	OnStartSegmentChanged();
+	OnModelEdited();
+}
+
+void ParamTestingWidget::OnStartSegmentChanged()
+{
+	if (!IsParamTestLoaded() || IsReadOnly() || EditedParamTest().start.mode != ParamTestStart::Mode::Segment)
+		return;
+
+	const QStringList selected = m_startSegmentCombo->currentData().toStringList();
+	ParamTestStart& start = EditedParamTest().start;
+	start.sourceStage = selected.size() == 2 ? selected[0].toStdString() : std::string();
+	start.sourceSegmentId = selected.size() == 2 ? selected[1].toStdString() : std::string();
+
+	OnModelEdited();
+}
+
+QString ParamTestingWidget::CurrentStartSegmentId() const
+{
+	const QStringList data = m_startSegmentCombo->currentData().toStringList();
+	return data.size() == 2 ? data[1] : QString();
+}
+
+uint64_t ParamTestingWidget::StartSegmentTimesteps() const
+{
+	if (!IsParamTestLoaded())
+		return 0;
+
+	const ParamTestStart& start = m_settings->paramTest->start;
+	if (start.mode != ParamTestStart::Mode::Segment || start.sourceSegmentId.empty())
+		return 0;
+
+	return InspectSegmentFromDisk(m_settings->agentName, BuildNameOrDefault(*m_settings), start.sourceSegmentId).latestTimesteps;
+}
+
+/**************** Chain and arms ****************/
+
+QStringList ParamTestingWidget::CompatibleStageNames() const
+{
+	std::unique_ptr<Agent> agent = AgentRegistry::Create(m_agentName.toStdString());
+	const std::vector<std::string> stages = agent
+		? RocketForge::StageRegistry::GetCompatibleStages(*agent)
+		: RocketForge::StageRegistry::GetAvailableStages();
+
+	QStringList result;
+	for (const std::string& stage : stages)
+		result << QString::fromStdString(stage);
+
+	return result;
+}
+
+QStringList ParamTestingWidget::ChainStageNames() const
+{
+	QStringList stageNames;
+	if (!IsParamTestLoaded())
+		return stageNames;
+
+	for (const ParamTestChainStage& stage : m_settings->paramTest->chain) {
+		const QString stageName = QString::fromStdString(stage.stageName);
+		if (!stageNames.contains(stageName))
+			stageNames << stageName;
+	}
+
+	return stageNames;
+}
+
+const std::vector<OverrideChoice>& ParamTestingWidget::OverrideChoicesFor(const QStringList& stageNames)
+{
+	const QString key = stageNames.join('\n');
+	auto found = m_overrideChoices.find(key);
+	if (found == m_overrideChoices.end())
+		found = m_overrideChoices.emplace(key, BuildOverrideChoices(m_agentName, stageNames)).first;
+
+	return found->second;
+}
+
+void ParamTestingWidget::RebuildRows()
+{
+	ClearLayout(m_chainListLayout);
+	ClearLayout(m_armListLayout);
+	m_chainRows.clear();
+	m_armRows.clear();
+
+	if (!IsParamTestLoaded())
+		return;
+
+	m_chainExpanded.resize(EditedParamTest().chain.size(), false);
+	m_armExpanded.resize(EditedParamTest().arms.size(), false);
+
+	for (int index = 0; index < static_cast<int>(EditedParamTest().chain.size()); index++)
+		BuildChainRow(index);
+
+	for (int index = 0; index < static_cast<int>(EditedParamTest().arms.size()); index++)
+		BuildArmRow(index);
+}
+
+void ParamTestingWidget::BuildChainRow(int index)
+{
+	const ParamTestChainStage& stage = EditedParamTest().chain[index];
+	const int chainLength = static_cast<int>(EditedParamTest().chain.size());
+	const QString stageName = QString::fromStdString(stage.stageName);
+
+	ChainRow row;
+	row.group = new QGroupBox(QString("Stage %1").arg(index + 1), m_chainGroup);
+	const QString color = RowColors[index % RowColors.size()];
+	SetParamTestingGroupStyle(row.group, color, color);
+	auto* rowLayout = new QVBoxLayout(row.group);
+	auto* fieldsLayout = new QGridLayout();
+
+	QStringList stageNames = CompatibleStageNames();
+	if (!stageName.isEmpty() && !stageNames.contains(stageName))
+		stageNames.prepend(stageName);
+
+	row.stageCombo = new QComboBox(row.group);
+	row.stageCombo->addItems(stageNames);
+	row.stageCombo->setCurrentIndex(row.stageCombo->findText(stageName));
+
+	row.targetSpin = new TimestepSpinBox(row.group);
+	row.targetSpin->setDecimals(3);
+	row.targetSpin->setRange(0.0, 1'000'000.0);
+	row.targetSpin->setValue(static_cast<double>(stage.targetTotalTimesteps) / TimestepsPerMillion);
+	row.targetSpin->setToolTip("Total timesteps at which this stage ends, for every arm.");
+
+	row.modsLabel = new QLabel(ModsSummary(stage.parameterOverrides), row.group);
+	row.modsLabel->setToolTip("Overrides every arm applies in this stage");
+
+	row.detailsButton = MakeRowButton("rowSettingsButton", "Show shared overrides", row.group);
+	row.detailsButton->setIcon(style()->standardIcon(QStyle::SP_FileDialogDetailedView));
+	row.detailsButton->setCheckable(true);
+	row.detailsButton->setChecked(m_chainExpanded[index]);
+	QToolButton* moveUpButton = MakeRowButton("rowMoveUpButton", "Move up", row.group);
+	moveUpButton->setIcon(MakeChevronIcon(true));
+	moveUpButton->setEnabled(index > 0);
+	QToolButton* moveDownButton = MakeRowButton("rowMoveDownButton", "Move down", row.group);
+	moveDownButton->setIcon(MakeChevronIcon(false));
+	moveDownButton->setEnabled(index + 1 < chainLength);
+	QToolButton* removeButton = MakeRowButton("rowDeleteButton", "Remove stage", row.group);
+	removeButton->setText("X");
+
+	auto* buttonsLayout = new QHBoxLayout();
+	buttonsLayout->setSpacing(RowActionButtonSpacing);
+	buttonsLayout->addWidget(row.modsLabel);
+	buttonsLayout->addWidget(row.detailsButton);
+	buttonsLayout->addWidget(moveUpButton);
+	buttonsLayout->addWidget(moveDownButton);
+	buttonsLayout->addWidget(removeButton);
+
+	fieldsLayout->addWidget(new QLabel("Training Stage:", row.group), 0, 0);
+	fieldsLayout->addWidget(row.stageCombo, 0, 1);
+	fieldsLayout->addWidget(new QLabel("Target:", row.group), 0, 2);
+	fieldsLayout->addWidget(row.targetSpin, 0, 3);
+	fieldsLayout->addLayout(buttonsLayout, 0, 4);
+	fieldsLayout->setColumnStretch(1, 1);
+	rowLayout->addLayout(fieldsLayout);
+
+	if (m_chainExpanded[index]) {
+		row.overridesEditor = new ParamTestOverrideEditor(OverrideChoicesFor({ stageName }), stage.parameterOverrides, row.group);
+		rowLayout->addWidget(row.overridesEditor);
+
+		connect(row.overridesEditor, &ParamTestOverrideEditor::OverridesChanged, this, [this, index]() {
+			EditedParamTest().chain[index].parameterOverrides = m_chainRows[index].overridesEditor->Overrides();
+			m_chainRows[index].modsLabel->setText(ModsSummary(EditedParamTest().chain[index].parameterOverrides));
+			OnModelEdited();
+		});
+	}
+
+	connect(row.stageCombo, &QComboBox::currentTextChanged, this, [this, index](const QString& text) {
+		EditedParamTest().chain[index].stageName = text.toStdString();
+
+		// The override choices list the stage's own rewards.
+		if (m_chainExpanded[index])
+			RebuildRows();
+
+		OnModelEdited();
+	});
+	connect(row.targetSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this, index](double millions) {
+		EditedParamTest().chain[index].targetTotalTimesteps = MillionsToTimesteps(millions);
+		OnModelEdited();
+	});
+	connect(row.detailsButton, &QToolButton::toggled, this, [this, index](bool checked) {
+		m_chainExpanded[index] = checked;
+		RebuildRows();
+	});
+
+	// Each arm records one segment per chain stage, so its slots move with the stages.
+	auto moveStage = [this](int from, int to) {
+		ParamTestSettings& paramTest = EditedParamTest();
+		std::swap(paramTest.chain[from], paramTest.chain[to]);
+		m_chainExpanded.swap(m_chainExpanded[from], m_chainExpanded[to]);
+
+		for (ParamTestArm& arm : paramTest.arms) {
+			arm.segmentIds.resize(paramTest.chain.size());
+			std::swap(arm.segmentIds[from], arm.segmentIds[to]);
+		}
+
+		RebuildRows();
+		OnModelEdited();
+	};
+
+	connect(moveUpButton, &QToolButton::clicked, this, [moveStage, index]() { moveStage(index, index - 1); });
+	connect(moveDownButton, &QToolButton::clicked, this, [moveStage, index]() { moveStage(index, index + 1); });
+	connect(removeButton, &QToolButton::clicked, this, [this, index]() {
+		ParamTestSettings& paramTest = EditedParamTest();
+		paramTest.chain.erase(paramTest.chain.begin() + index);
+		m_chainExpanded.erase(m_chainExpanded.begin() + index);
+
+		for (ParamTestArm& arm : paramTest.arms) {
+			if (index < static_cast<int>(arm.segmentIds.size()))
+				arm.segmentIds.erase(arm.segmentIds.begin() + index);
+		}
+
+		RebuildRows();
+		OnModelEdited();
+	});
+
+	m_chainListLayout->addWidget(row.group);
+	m_chainRows.push_back(row);
+}
+
+void ParamTestingWidget::BuildArmRow(int index)
+{
+	const ParamTestArm& arm = EditedParamTest().arms[index];
+
+	ArmRow row;
+	row.group = new QGroupBox(QString("Arm %1").arg(index + 1), m_armsGroup);
+	const QString color = RowColors[index % RowColors.size()];
+	SetParamTestingGroupStyle(row.group, color, color);
+	auto* rowLayout = new QVBoxLayout(row.group);
+	auto* fieldsLayout = new QGridLayout();
+
+	row.nameEdit = new QLineEdit(QString::fromStdString(arm.name), row.group);
+	row.nameEdit->setToolTip("The arm's label, branch name, and benchmark label.");
+	row.notesEdit = new QLineEdit(QString::fromStdString(arm.notes), row.group);
+	row.notesEdit->setPlaceholderText("Optional notes saved with each segment...");
+	row.stateLabel = new QLabel(row.group);
+	row.segmentsLabel = new QLabel(row.group);
+	row.segmentsLabel->setToolTip("One segment per chain stage: recorded ids, then planned ids in parentheses.");
+	row.segmentsLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	row.modsLabel = new QLabel(ModsSummary(arm.parameterOverrides), row.group);
+	row.modsLabel->setToolTip("Overrides this arm applies on top of the chain's");
+
+	row.detailsButton = MakeRowButton("rowSettingsButton", "Show the arm's overrides", row.group);
+	row.detailsButton->setIcon(style()->standardIcon(QStyle::SP_FileDialogDetailedView));
+	row.detailsButton->setCheckable(true);
+	row.detailsButton->setChecked(m_armExpanded[index]);
+	QToolButton* removeButton = MakeRowButton("rowDeleteButton", "Remove arm", row.group);
+	removeButton->setText("X");
+	row.resetButton = new QPushButton("Reset", row.group);
+	row.resetButton->setToolTip("Clear this arm's recorded segments. Segments on disk are kept.");
+
+	auto* buttonsLayout = new QHBoxLayout();
+	buttonsLayout->setSpacing(RowActionButtonSpacing);
+	buttonsLayout->addWidget(row.modsLabel);
+	buttonsLayout->addWidget(row.resetButton);
+	buttonsLayout->addWidget(row.detailsButton);
+	buttonsLayout->addWidget(removeButton);
+
+	fieldsLayout->addWidget(new QLabel("Name:", row.group), 0, 0);
+	fieldsLayout->addWidget(row.nameEdit, 0, 1);
+	fieldsLayout->addLayout(buttonsLayout, 0, 2);
+	fieldsLayout->addWidget(new QLabel("Notes:", row.group), 1, 0);
+	fieldsLayout->addWidget(row.notesEdit, 1, 1, 1, 2);
+	fieldsLayout->addWidget(new QLabel("Progress:", row.group), 2, 0);
+	fieldsLayout->addWidget(row.stateLabel, 2, 1, 1, 2);
+	fieldsLayout->addWidget(new QLabel("Segments:", row.group), 3, 0);
+	fieldsLayout->addWidget(row.segmentsLabel, 3, 1, 1, 2);
+	fieldsLayout->setColumnStretch(1, 1);
+	rowLayout->addLayout(fieldsLayout);
+
+	if (m_armExpanded[index]) {
+		row.overridesEditor = new ParamTestOverrideEditor(OverrideChoicesFor(ChainStageNames()), arm.parameterOverrides, row.group);
+		rowLayout->addWidget(row.overridesEditor);
+
+		connect(row.overridesEditor, &ParamTestOverrideEditor::OverridesChanged, this, [this, index]() {
+			EditedParamTest().arms[index].parameterOverrides = m_armRows[index].overridesEditor->Overrides();
+			m_armRows[index].modsLabel->setText(ModsSummary(EditedParamTest().arms[index].parameterOverrides));
+			OnModelEdited();
+		});
+	}
+
+	connect(row.nameEdit, &QLineEdit::textChanged, this, [this, index](const QString& text) {
+		EditedParamTest().arms[index].name = text.trimmed().toStdString();
+		OnModelEdited();
+	});
+	connect(row.notesEdit, &QLineEdit::textChanged, this, [this, index](const QString& text) {
+		EditedParamTest().arms[index].notes = text.trimmed().toStdString();
+		OnModelEdited();
+	});
+	connect(row.detailsButton, &QToolButton::toggled, this, [this, index](bool checked) {
+		m_armExpanded[index] = checked;
+		RebuildRows();
+		RefreshArmStatus();
+	});
+	connect(row.resetButton, &QPushButton::clicked, this, [this, index]() { OnResetArmClicked(index); });
+	connect(removeButton, &QToolButton::clicked, this, [this, index]() {
+		EditedParamTest().arms.erase(EditedParamTest().arms.begin() + index);
+		m_armExpanded.erase(m_armExpanded.begin() + index);
+		RebuildRows();
+		OnModelEdited();
+	});
+
+	m_armListLayout->addWidget(row.group);
+	m_armRows.push_back(row);
+}
+
+void ParamTestingWidget::AddChainStage()
+{
+	if (!IsParamTestLoaded() || IsReadOnly())
+		return;
+
+	std::vector<ParamTestChainStage>& chain = EditedParamTest().chain;
+	const QStringList stageNames = CompatibleStageNames();
+	const uint64_t step = MillionsToTimesteps(m_targetStepSpin->value());
+
+	ParamTestChainStage stage;
+	if (!chain.empty()) {
+		stage.stageName = chain.back().stageName;
+		stage.targetTotalTimesteps = chain.back().targetTotalTimesteps + step;
+	} else {
+		stage.stageName = stageNames.isEmpty() ? std::string() : stageNames.front().toStdString();
+		stage.targetTotalTimesteps = StartSegmentTimesteps() + step;
+	}
+
+	chain.push_back(stage);
+	RebuildRows();
+	OnModelEdited();
+}
+
+void ParamTestingWidget::AddArm()
+{
+	if (!IsParamTestLoaded() || IsReadOnly())
+		return;
+
+	std::vector<ParamTestArm>& arms = EditedParamTest().arms;
+	const auto nameTaken = [&arms](const std::string& name) {
+		return std::any_of(arms.begin(), arms.end(), [&name](const ParamTestArm& arm) { return arm.name == name; });
+	};
+
+	ParamTestArm arm;
+	for (size_t number = arms.size() + 1; arm.name.empty() || nameTaken(arm.name); ++number)
+		arm.name = "arm " + std::to_string(number);
+
+	arms.push_back(arm);
+	RebuildRows();
+	OnModelEdited();
+}
+
+void ParamTestingWidget::FillChainTargets()
+{
+	if (!IsParamTestLoaded() || IsReadOnly())
+		return;
+
+	const uint64_t start = StartSegmentTimesteps();
+	const uint64_t step = MillionsToTimesteps(m_targetStepSpin->value());
+	std::vector<ParamTestChainStage>& chain = EditedParamTest().chain;
+
+	for (size_t index = 0; index < chain.size(); ++index)
+		chain[index].targetTotalTimesteps = start + step * (index + 1);
+
+	RebuildRows();
+	OnModelEdited();
+}
+
+/**************** Model state ****************/
+
+ParamTestSettings& ParamTestingWidget::EditedParamTest()
+{
+	return *m_settings->paramTest;
+}
+
+bool ParamTestingWidget::IsParamTestLoaded() const
+{
+	return m_settings.has_value() && m_settings->paramTest.has_value();
+}
+
+bool ParamTestingWidget::IsReadOnly() const
+{
+	const bool loadedIsRunning = !m_runningPreset.isEmpty() && m_runningAgent == m_agentName && m_runningPreset == m_presetName;
+	return !IsParamTestLoaded() || loadedIsRunning;
+}
+
+ForgeSettings ParamTestingWidget::CurrentSettings() const
+{
+	if (!m_settings.has_value()) {
+		ForgeSettings empty;
+		empty.agentName = m_agentName.toStdString();
+		return empty;
+	}
+
+	ForgeSettings settings = *m_settings;
+	ExpandParamTest(settings);
+	return settings;
+}
+
+void ParamTestingWidget::OnModelEdited()
+{
+	if (IsReadOnly())
+		return;
+
+	m_saveDebounceTimer->start();
+	Revalidate();
+	RefreshArmStatus();
+	UpdateInputState();
+}
+
+void ParamTestingWidget::Revalidate()
+{
+	m_validationErrors.clear();
+	if (!IsParamTestLoaded())
+		return;
+
+	try {
+		for (const std::string& error : ForgeGUI::ValidateSettingsForStart(CurrentSettings()))
+			m_validationErrors << QString::fromStdString(error);
+	} catch (const std::exception& error) {
+		m_validationErrors << QString::fromUtf8(error.what());
+	}
+}
+
+void ParamTestingWidget::RefreshArmStatus()
+{
+	if (!IsParamTestLoaded())
+		return;
+
+	const ForgeSettings settings = CurrentSettings();
+	std::vector<QueuePlanEntry> plan;
+
+	// An invalid param test may not plan at all; its arms then show their recorded slots alone.
+	if (m_validationErrors.isEmpty()) {
+		try {
+			plan = PlanQueue(settings);
+		} catch (const std::exception&) {
+			plan.clear();
+		}
+	}
+
+	const std::vector<ParamTestArmStatus> statuses = DescribeParamTestArms(settings, plan);
+	const size_t chainLength = settings.paramTest->chain.size();
+
+	for (size_t index = 0; index < m_armRows.size() && index < statuses.size(); ++index) {
+		const ParamTestArm& arm = settings.paramTest->arms[index];
+		m_armRows[index].stateLabel->setText(ArmStateText(statuses[index], chainLength));
+		m_armRows[index].segmentsLabel->setText(ArmSegmentsText(arm, statuses[index]));
+		m_armRows[index].resetButton->setEnabled(!IsReadOnly() && ArmHasProgress(arm));
+	}
+}
+
+void ParamTestingWidget::UpdateInputState()
+{
+	const bool loaded = IsParamTestLoaded();
+	const bool readOnly = IsReadOnly();
+	const bool startsFromSegment = loaded && EditedParamTest().start.mode == ParamTestStart::Mode::Segment;
+
+	m_startGroup->setEnabled(!readOnly);
+	m_chainGroup->setEnabled(!readOnly);
+	m_armsGroup->setEnabled(!readOnly);
+	m_startStageCombo->setEnabled(startsFromSegment);
+	m_startSegmentCombo->setEnabled(startsFromSegment);
+	m_benchmarkGamesSpin->setEnabled(m_runBenchmarkCheck->isChecked());
+
+	const bool anyArmProgress = loaded && std::any_of(EditedParamTest().arms.begin(), EditedParamTest().arms.end(), ArmHasProgress);
+	m_resetAllButton->setEnabled(!readOnly && anyArmProgress);
+	m_setupBenchmarkButton->setEnabled(!readOnly);
+
+	const bool anotherRun = m_externalRunActive || !m_runningPreset.isEmpty();
+	m_runButton->setEnabled(!readOnly && !anotherRun && m_validationErrors.isEmpty());
+	m_runButton->setToolTip(anotherRun ? "Another run is in progress." : m_validationErrors.join('\n'));
+
+	m_validationLabel->setVisible(loaded && !m_validationErrors.isEmpty());
+	m_validationLabel->setText(m_validationErrors.isEmpty() ? QString() : QString::fromUtf8("• ") + m_validationErrors.join(QString::fromUtf8("\n• ")));
+
+	QString notice;
+	if (m_agentName.isEmpty())
+		notice = "Select an agent.";
+	else if (m_presetName.isEmpty())
+		notice = "This agent has no param-test preset. Create one with New Param Test.";
+	else if (!m_loadError.isEmpty())
+		notice = QString("Preset %1 cannot be loaded:\n%2").arg(m_presetName, m_loadError);
+	else if (!loaded)
+		notice = QString("Preset %1 is a stage queue, not a param test. Edit it in the Training tab.").arg(m_presetName);
+	else if (readOnly)
+		notice = "This param test is running. It is read-only until the run ends.";
+
+	m_noticeLabel->setText(notice);
+	m_noticeLabel->setVisible(!notice.isEmpty());
+}
+
+bool ParamTestingWidget::WriteSettings(ForgeSettings& settings, const std::optional<std::string>& resetArmName, QString* error)
+{
+	std::unique_ptr<TrainingBuildLock> settingsLock;
+
+	try {
+		// A run in this process holds its build's lock throughout but only ever writes its own preset,
+		// so another preset of that build is saved without the lock.
+		const std::filesystem::path buildRoot = ForgeGUI::TrainingBuildRoot(settings);
+		const bool isRunningPreset = m_runningAgent == m_agentName && m_runningPreset == m_presetName;
+		const bool ownRunHoldsBuild = !m_runningBuildRoot.empty() && !isRunningPreset && buildRoot == m_runningBuildRoot;
+
+		if (!ownRunHoldsBuild)
+			settingsLock = std::make_unique<TrainingBuildLock>(buildRoot);
+	} catch (const std::exception& lockError) {
+		*error = QString::fromUtf8(lockError.what());
+		return false;
+	}
+
+	std::string saveError;
+	try {
+		const std::filesystem::path path = GetPresetSettingsPath(m_agentName.toStdString(), m_presetName.toStdString());
+
+		if (!std::filesystem::exists(path)) {
+			*error = "the preset was renamed or deleted; select it again.";
+			return false;
+		}
+
+		// Runs and remote-sync merges record arm progress in the file while it is open here, so the file's bookkeeping wins.
+		const ForgeSettingsLoadResult onDisk = LoadForgeSettings(path);
+		if (!onDisk.ok || !onDisk.value.paramTest.has_value()) {
+			*error = "the preset file is no longer a readable param test; select the preset again to reload it.";
+			return false;
+		}
+
+		AdoptRecordedParamTestProgress(*settings.paramTest, *onDisk.value.paramTest);
+
+		if (resetArmName.has_value()) {
+			ExpandParamTest(settings);
+
+			if (!ResetParamTestProgress(settings, *resetArmName)) {
+				*error = QString("No arm is named %1.").arg(QString::fromStdString(*resetArmName));
+				return false;
+			}
+		}
+
+		if (GGL::JsonSaveToFile(settings, path, &saveError))
+			return true;
+	} catch (const std::exception& pathError) {
+		saveError = pathError.what();
+	}
+
+	*error = QString::fromStdString(saveError);
+	return false;
+}
+
+bool ParamTestingWidget::SaveEdits(QString* error)
+{
+	if (IsReadOnly())
+		return true;
+
+	ForgeSettings settings = *m_settings;
+	QString saveError;
+	if (!WriteSettings(settings, std::nullopt, &saveError)) {
+		SetStatus("Param test not saved: " + saveError, true);
+		if (error)
+			*error = saveError;
+
+		return false;
+	}
+
+	m_settings = std::move(settings);
+	SetStatus("Saved.");
+	RefreshArmStatus();
+	UpdateInputState();
+
+	emit PresetSaved(m_agentName, m_presetName);
+	return true;
+}
+
+bool ParamTestingWidget::FlushPendingSave(QString* error)
+{
+	if (!m_saveDebounceTimer->isActive())
+		return true;
+
+	m_saveDebounceTimer->stop();
+	return SaveEdits(error);
+}
+
+void ParamTestingWidget::SetStatus(const QString& text, bool isError)
+{
+	m_statusLabel->setText(text);
+	m_statusLabel->setStyleSheet(isError ? QString("color: %1;").arg(ErrorColor) : QString());
+}
+
+void ParamTestingWidget::SetRunningPreset(const QString& agentName, const QString& presetName)
+{
+	const bool loadedWasRunning = !m_runningPreset.isEmpty() && m_runningAgent == m_agentName && m_runningPreset == m_presetName;
+
+	if (!presetName.isEmpty() && agentName == m_agentName && presetName == m_presetName)
+		FlushPendingSave();
+
+	m_runningAgent = presetName.isEmpty() ? QString() : agentName;
+	m_runningPreset = presetName;
+	m_runningBuildRoot.clear();
+
+	// The run records its progress in the preset's file, so a finished run's preset is read back.
+	if (loadedWasRunning && !IsReadOnly()) {
+		LoadPreset(m_agentName, m_presetName);
+		return;
+	}
+
+	UpdateInputState();
+	RefreshArmStatus();
+}
+
+void ParamTestingWidget::SetRunHoldsBuildLock()
+{
+	if (m_runningPreset.isEmpty() || !m_runningBuildRoot.empty())
+		return;
+
+	try {
+		ForgeSettingsLoadResult running = LoadForgeSettings(GetPresetSettingsPath(m_runningAgent.toStdString(), m_runningPreset.toStdString()));
+		if (running.ok) {
+			running.value.agentName = m_runningAgent.toStdString();
+			m_runningBuildRoot = ForgeGUI::TrainingBuildRoot(running.value);
+		}
+	} catch (const std::exception&) {
+		m_runningBuildRoot.clear();
+	}
 }
 
 void ParamTestingWidget::SetExternalRunActive(bool active)
 {
 	m_externalRunActive = active;
 	UpdateInputState();
+}
+
+bool ParamTestingWidget::RunBenchmarkAfter() const
+{
+	return m_runBenchmarkCheck->isChecked();
+}
+
+void ParamTestingWidget::RunCompleted(bool benchmarkSetupWritten, const QString& benchmarkSetupError)
+{
+	if (!benchmarkSetupWritten) {
+		SetStatus("Model Benchmark setup not written: " + benchmarkSetupError, true);
+		return;
+	}
+
+	QString gamesError;
+	if (SaveBenchmarkGamesPerMode(&gamesError))
+		SetStatus("Param test finished; the Model Benchmark is set up with its finished arms.");
+	else
+		SetStatus("Param test finished, but the games per mode were not saved: " + gamesError, true);
+
+	emit BenchmarkSetupReady();
+	if (RunBenchmarkAfter())
+		emit BenchmarkRunRequested();
 }
 
 void ParamTestingWidget::SetColorsEnabled(bool enabled)
@@ -647,876 +1450,137 @@ void ParamTestingWidget::SetColorsEnabled(bool enabled)
 	}
 }
 
-QString ParamTestingWidget::CurrentAgentName() const
-{
-	return m_agentCombo ? m_agentCombo->CurrentAgentName() : QString();
-}
-
-QString ParamTestingWidget::CurrentBuildFilterName() const
-{
-	if (!m_buildCombo)
-		return {};
-
-	const QString buildName = m_buildCombo->currentText().trimmed();
-	return buildName == AllBuildsLabel ? QString() : buildName;
-}
-
-QString ParamTestingWidget::CurrentStageFilterName() const
-{
-	if (!m_baselineStageCombo)
-		return {};
-
-	const QString stageName = m_baselineStageCombo->currentText().trimmed();
-	return stageName == AllStagesLabel ? QString() : stageName;
-}
-
-QString ParamTestingWidget::CurrentBaselineBuildName() const
-{
-	if (!m_baselineVersionCombo)
-		return {};
-
-	const QStringList data = m_baselineVersionCombo->currentData().toStringList();
-	return data.size() >= 1 ? data[0].trimmed() : QString();
-}
-
-QString ParamTestingWidget::CurrentBaselineStageName() const
-{
-	if (!m_baselineVersionCombo)
-		return {};
-
-	const QStringList data = m_baselineVersionCombo->currentData().toStringList();
-	return data.size() >= 2 ? data[1].trimmed() : QString();
-}
-
-QString ParamTestingWidget::CurrentBaselineSegmentId() const
-{
-	if (!m_baselineVersionCombo)
-		return {};
-
-	const QStringList data = m_baselineVersionCombo->currentData().toStringList();
-	return data.size() >= 3 ? data[2].trimmed() : QString();
-}
-
-void ParamTestingWidget::FollowTrainingAgent(const QString& agentName)
-{
-	m_agentCombo->FollowAgent(agentName);
-}
-
-void ParamTestingWidget::OnAgentChanged(const QString&)
-{
-	// Selections belong to an agent, even when another agent has identical labels.
-	{ QSignalBlocker blocker(m_buildCombo); m_buildCombo->clear(); }
-	{ QSignalBlocker blocker(m_baselineStageCombo); m_baselineStageCombo->clear(); }
-	{ QSignalBlocker blocker(m_baselineVersionCombo); m_baselineVersionCombo->clear(); }
-	RefreshBuildSelector();
-}
-
-void ParamTestingWidget::OnBuildFilterChanged()
-{
-	RefreshBaselineStageSelector();
-}
-
-void ParamTestingWidget::OnStageFilterChanged()
-{
-	RefreshBaselineVersionSelector();
-}
-
-void ParamTestingWidget::RefreshBuildSelector()
-{
-	if (!m_buildCombo)
-		return;
-
-	m_catalog = ModelCatalog::Instance().Get(CurrentAgentName());
-	m_baselineVersionCombo->setToolTip({});
-	const QString previous = m_buildCombo->currentText().trimmed();
-	QSignalBlocker blocker(m_buildCombo);
-	m_buildCombo->clear();
-	m_buildCombo->addItem(AllBuildsLabel);
-
-	for (const RocketForgeTraining::BuildSummary& build : m_catalog->storage.builds) {
-		const std::string buildName = build.buildName.empty() ? build.folderName : build.buildName;
-		if (!buildName.empty())
-			m_buildCombo->addItem(QString::fromStdString(buildName));
-	}
-
-	const int previousIndex = m_buildCombo->findText(previous);
-	m_buildCombo->setCurrentIndex(previousIndex >= 0 ? previousIndex : 0);
-	RefreshBaselineStageSelector();
-}
-
-void ParamTestingWidget::RefreshBaselineStageSelector()
-{
-	if (!m_baselineStageCombo)
-		return;
-
-	const QString previous = m_baselineStageCombo->currentText().trimmed();
-	QSignalBlocker blocker(m_baselineStageCombo);
-	m_baselineStageCombo->clear();
-	m_baselineStageCombo->addItem(AllStagesLabel);
-
-	const std::vector<std::string> stages = m_catalog->TrainingStages(CurrentBuildFilterName().toStdString());
-	for (const std::string& stage : stages)
-		m_baselineStageCombo->addItem(QString::fromStdString(stage));
-
-	const int previousIndex = m_baselineStageCombo->findText(previous);
-	if (previousIndex >= 0)
-		m_baselineStageCombo->setCurrentIndex(previousIndex);
-
-	RefreshBaselineVersionSelector();
-}
-
-void ParamTestingWidget::RefreshBaselineVersionSelector()
-{
-	if (!m_baselineVersionCombo)
-		return;
-
-	const QStringList previous = m_baselineVersionCombo->currentData().toStringList();
-	QSignalBlocker blocker(m_baselineVersionCombo);
-	m_baselineVersionCombo->clear();
-
-	const bool includeInactive = false;
-	std::vector<GGL::SegmentVersionSummary> versions = m_catalog->Versions(
-		CurrentBuildFilterName().toStdString(), CurrentStageFilterName().toStdString(), includeInactive);
-
-	std::sort(versions.begin(), versions.end(), [](const GGL::SegmentVersionSummary& a, const GGL::SegmentVersionSummary& b) {
-		if (a.updatedAt != b.updatedAt)
-			return a.updatedAt > b.updatedAt;
-		if (a.latestTimesteps != b.latestTimesteps)
-			return a.latestTimesteps > b.latestTimesteps;
-		return a.id > b.id;
-	});
-
-	for (const GGL::SegmentVersionSummary& version : versions) {
-		if (version.modelCount <= 0)
-			continue;
-
-		QString buildName = QString::fromStdString(version.buildName);
-		if (buildName.isEmpty())
-			buildName = CurrentBuildFilterName();
-		if (buildName.isEmpty()) {
-			const std::filesystem::path buildRoot = std::filesystem::path(version.rootPath).parent_path().parent_path();
-			if (!buildRoot.empty())
-				buildName = QString::fromStdString(buildRoot.filename().string());
-		}
-		if (buildName.isEmpty())
-			continue;
-
-		const QString stageName = QString::fromStdString(version.stageName);
-		const QString versionId = QString::fromStdString(version.id);
-		const QString label = QString("%1 / %2 / %3 (%4)")
-			.arg(buildName, stageName, versionId, ForgeGUI::FormatTimesteps(version.latestTimesteps));
-
-		m_baselineVersionCombo->addItem(label, QStringList{ buildName, stageName, versionId });
-	}
-
-	const int previousIndex = m_baselineVersionCombo->findData(previous);
-	if (previousIndex >= 0)
-		m_baselineVersionCombo->setCurrentIndex(previousIndex);
-
-	UpdateInputState();
-}
-
-QStringList ParamTestingWidget::CompatibleStageNames() const
-{
-	std::unique_ptr<Agent> agent = AgentRegistry::Create(CurrentAgentName().toStdString());
-	std::vector<std::string> stages = agent
-		? RocketForge::StageRegistry::GetCompatibleStages(*agent)
-		: RocketForge::StageRegistry::GetAvailableStages();
-
-	QStringList result;
-	for (const std::string& stage : stages)
-		result << QString::fromStdString(stage);
-	return result;
-}
-
-void ParamTestingWidget::OnAddSegmentClicked()
-{
-	SegmentRow row = {};
-
-	const QStringList stages = CompatibleStageNames();
-	row.stageName = stages.contains(CurrentBaselineStageName()) ? CurrentBaselineStageName() : (stages.isEmpty() ? QString() : stages.front());
-
-	m_segments.push_back(std::move(row));
-	RefreshSegmentList();
-	UpdateInputState();
-}
-
-QString ParamTestingWidget::ModsSummary(const SegmentRow& row) const
-{
-	if (row.overrides.empty())
-		return "0 Mods";
-
-	return QString("%1 Mod%2")
-		.arg(static_cast<int>(row.overrides.size()))
-		.arg(row.overrides.size() == 1 ? "" : "s");
-}
-
-QString ParamTestingWidget::PlannedVersionText(int segmentIndex) const
-{
-	if (segmentIndex < 0 || segmentIndex >= static_cast<int>(m_segments.size()))
-		return "Version: ?";
-
-	std::vector<GGL::SegmentVersionNumber> revisions;
-	if (m_catalog) {
-		const auto found = m_catalog->storage.segmentsByBuild.find(CurrentBaselineBuildName().toStdString());
-		if (found != m_catalog->storage.segmentsByBuild.end()) {
-			for (const RocketForgeTraining::TrainingSegmentMetadata& segment : found->second) {
-				const std::optional<GGL::SegmentVersionNumber> parsed =
-					RocketForgeTraining::BuildStorage::TryParseSegmentRevision(segment.segmentId);
-				if (parsed) revisions.push_back(*parsed);
-			}
-		}
-	}
-
-	std::optional<GGL::SegmentVersionNumber> parent =
-		RocketForgeTraining::BuildStorage::TryParseSegmentRevision(CurrentBaselineSegmentId().toStdString());
-
-	for (int i = 0; i <= segmentIndex; i++) {
-		const SegmentRow& segment = m_segments[i];
-		GGL::SegmentVersionNumber planned = {};
-
-		if (segment.versionOverride.has_value()) {
-			planned = segment.versionOverride.value();
-		} else if (segment.versionIncrement == RocketForgeTraining::VersionIncrement::Major) {
-			std::optional<GGL::SegmentVersionNumber> latest = LatestRevision(revisions);
-			planned = latest.has_value()
-				? GGL::SegmentVersionNumber{ latest->major + 1, 0 }
-				: GGL::SegmentVersionNumber{ 1, 0 };
-		} else {
-			std::optional<GGL::SegmentVersionNumber> base;
-			if (parent.has_value()) {
-				std::optional<GGL::SegmentVersionNumber> latestInParentMajor =
-					LatestRevisionInMajor(revisions, parent->major);
-				if (latestInParentMajor.has_value() &&
-					RevisionAfterOrEqual(latestInParentMajor.value(), parent.value())) {
-					base = latestInParentMajor;
-				} else {
-					base = parent;
-				}
-			} else {
-				base = LatestRevision(revisions);
-			}
-
-			planned = base.has_value()
-				? GGL::SegmentVersionNumber{ base->major, base->minor + 1 }
-				: GGL::SegmentVersionNumber{ 1, 0 };
-		}
-
-		if (i == segmentIndex)
-			return QString("Will create: %1").arg(SegmentRevisionLabel(planned));
-
-		revisions.push_back(planned);
-	}
-
-	return "Version: ?";
-}
-
-void ParamTestingWidget::RefreshSegmentList()
-{
-	if (!m_segmentListLayout)
-		return;
-
-	m_refreshingSegments = true;
-
-	while (QLayoutItem* item = m_segmentListLayout->takeAt(0)) {
-		if (QWidget* widget = item->widget())
-			widget->deleteLater();
-		delete item;
-	}
-
-	const QStringList stages = CompatibleStageNames();
-	for (int row = 0; row < static_cast<int>(m_segments.size()); row++) {
-		SegmentRow& segment = m_segments[row];
-		if (segment.stageName.isEmpty() && !stages.isEmpty())
-			segment.stageName = stages.front();
-
-		auto* segmentGroup = new QGroupBox(QString("Segment %1").arg(row + 1), m_segmentListWidget);
-		const QString segmentColor = SegmentGroupColors[row % SegmentGroupColors.size()];
-		SetParamTestingGroupStyle(segmentGroup, segmentColor, segmentColor);
-		auto* segmentLayout = new QVBoxLayout(segmentGroup);
-		auto* rowLayout = new QGridLayout();
-
-		auto* stageCombo = new QComboBox(segmentGroup);
-		stageCombo->addItems(stages);
-
-		const int stageIndex = stageCombo->findText(segment.stageName);
-		if (stageIndex >= 0)
-			stageCombo->setCurrentIndex(stageIndex);
-
-		auto* versionPreviewLabel = new QLabel(PlannedVersionText(row), segmentGroup);
-		versionPreviewLabel->setToolTip(versionPreviewLabel->text());
-		auto* modsSummaryLabel = new QLabel(ModsSummary(segment), segmentGroup);
-		modsSummaryLabel->setMinimumWidth(modsSummaryLabel->fontMetrics().horizontalAdvance("999 Mods"));
-		modsSummaryLabel->setToolTip("Number of parameter overrides applied to this segment");
-		auto* detailsButton = new QToolButton(segmentGroup);
-		auto* moveUpButton = new QPushButton(segmentGroup);
-		auto* moveDownButton = new QPushButton(segmentGroup);
-		auto* removeButton = new QPushButton("X", segmentGroup);
-
-		detailsButton->setObjectName("rowSettingsButton");
-		detailsButton->setIcon(style()->standardIcon(QStyle::SP_FileDialogDetailedView));
-		detailsButton->setIconSize(QSize(14, 14));
-		detailsButton->setFixedSize(RowActionButtonSize, RowActionButtonSize);
-		detailsButton->setCheckable(true);
-		detailsButton->setChecked(segment.detailsExpanded);
-		detailsButton->setToolTip(segment.detailsExpanded ? "Hide segment details" : "Show segment details");
-
-		moveUpButton->setObjectName("rowMoveUpButton");
-		moveUpButton->setIcon(MakeChevronIcon(true));
-		moveUpButton->setIconSize(QSize(16, 16));
-		moveUpButton->setFixedSize(RowActionButtonSize, RowActionButtonSize);
-		moveUpButton->setToolTip("Move up");
-
-		moveDownButton->setObjectName("rowMoveDownButton");
-		moveDownButton->setIcon(MakeChevronIcon(false));
-		moveDownButton->setIconSize(QSize(16, 16));
-		moveDownButton->setFixedSize(RowActionButtonSize, RowActionButtonSize);
-		moveDownButton->setToolTip("Move down");
-
-		removeButton->setObjectName("rowDeleteButton");
-		removeButton->setFixedSize(RowActionButtonSize, RowActionButtonSize);
-		removeButton->setToolTip("Remove segment");
-
-		moveUpButton->setEnabled(row > 0);
-		moveDownButton->setEnabled(row + 1 < static_cast<int>(m_segments.size()));
-
-		auto* actionButtonsWidget = new QWidget(segmentGroup);
-		auto* actionButtonsLayout = new QHBoxLayout(actionButtonsWidget);
-		actionButtonsLayout->setContentsMargins(0, 0, 0, 0);
-		actionButtonsLayout->setSpacing(RowActionButtonSpacing);
-		actionButtonsLayout->addWidget(detailsButton);
-		actionButtonsLayout->addWidget(moveUpButton);
-		actionButtonsLayout->addWidget(moveDownButton);
-		actionButtonsLayout->addWidget(removeButton);
-		actionButtonsWidget->setFixedWidth(RowActionButtonSize * 4 + RowActionButtonSpacing * 3);
-
-		auto* modsLabel = new QLabel("Mods:", segmentGroup);
-		modsLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-
-		rowLayout->addWidget(new QLabel("Training Stage:", segmentGroup), 0, 0);
-		rowLayout->addWidget(stageCombo, 0, 1);
-		rowLayout->addWidget(actionButtonsWidget, 0, 2, 1, 2, Qt::AlignRight | Qt::AlignVCenter);
-		rowLayout->addWidget(new QLabel("Version:", segmentGroup), 1, 0);
-		rowLayout->addWidget(versionPreviewLabel, 1, 1);
-		rowLayout->addWidget(modsLabel, 1, 2);
-		rowLayout->addWidget(modsSummaryLabel, 1, 3);
-		rowLayout->setColumnStretch(1, 1);
-		segmentLayout->addLayout(rowLayout);
-
-		QComboBox* versionCombo = nullptr;
-		QCheckBox* overrideVersionCheck = nullptr;
-		QSpinBox* overrideMajorSpin = nullptr;
-		QSpinBox* overrideMinorSpin = nullptr;
-		QTextEdit* notesEdit = nullptr;
-		QPushButton* removeModButton = nullptr;
-		QTableWidget* modsTable = nullptr;
-
-		if (segment.detailsExpanded) {
-			auto* detailsWidget = new QWidget(segmentGroup);
-			auto* detailsLayout = new QVBoxLayout(detailsWidget);
-			detailsLayout->setContentsMargins(14, 4, 0, 0);
-
-			auto* versionGroup = new QGroupBox("Segment Revision and Notes", detailsWidget);
-			auto* versionLayout = new QGridLayout(versionGroup);
-			versionCombo = new QComboBox(versionGroup);
-			overrideVersionCheck = new QCheckBox("Override", versionGroup);
-			overrideMajorSpin = new QSpinBox(versionGroup);
-			overrideMinorSpin = new QSpinBox(versionGroup);
-			notesEdit = new QTextEdit(versionGroup);
-
-			AddVersionIncrementItems(versionCombo);
-			const int incrementIndex = VersionIncrementIndex(versionCombo, segment.versionIncrement);
-			versionCombo->setCurrentIndex(incrementIndex >= 0 ? incrementIndex : 1);
-
-			overrideMajorSpin->setRange(0, 999);
-			overrideMinorSpin->setRange(0, 99);
-			if (segment.versionOverride.has_value()) {
-				overrideVersionCheck->setChecked(true);
-				overrideMajorSpin->setValue(segment.versionOverride->major);
-				overrideMinorSpin->setValue(segment.versionOverride->minor);
-			} else {
-				overrideMajorSpin->setValue(1);
-				overrideMinorSpin->setValue(0);
-			}
-			overrideMajorSpin->setEnabled(overrideVersionCheck->isChecked());
-			overrideMinorSpin->setEnabled(overrideVersionCheck->isChecked());
-
-			notesEdit->setFixedHeight(56);
-			notesEdit->setPlaceholderText("Optional notes for this segment...");
-			notesEdit->setPlainText(segment.versionNotes);
-
-			auto* overrideLayout = new QHBoxLayout();
-			overrideLayout->setContentsMargins(0, 0, 0, 0);
-			overrideLayout->addWidget(overrideVersionCheck);
-			overrideLayout->addWidget(new QLabel("Major:", versionGroup));
-			overrideLayout->addWidget(overrideMajorSpin);
-			overrideLayout->addWidget(new QLabel("Minor:", versionGroup));
-			overrideLayout->addWidget(overrideMinorSpin);
-
-			versionLayout->addWidget(new QLabel("Revision:", versionGroup), 0, 0);
-			versionLayout->addWidget(versionCombo, 0, 1);
-			versionLayout->addWidget(new QLabel("Override Revision:", versionGroup), 0, 2);
-			versionLayout->addLayout(overrideLayout, 0, 3);
-			versionLayout->addWidget(new QLabel("Notes:", versionGroup), 1, 0);
-			versionLayout->addWidget(notesEdit, 1, 1, 1, 3);
-			versionLayout->setColumnStretch(1, 1);
-			versionLayout->setColumnStretch(3, 1);
-			detailsLayout->addWidget(versionGroup);
-
-			auto* overridesGroup = new QGroupBox("Parameter Overrides", detailsWidget);
-			auto* overridesLayout = new QVBoxLayout(overridesGroup);
-
-			auto choices = std::make_shared<std::vector<ParameterChoice>>(BuildParameterChoices(CurrentAgentName(), segment.stageName));
-			auto* editLayout = new QGridLayout();
-			auto* typeCombo = new QComboBox(overridesGroup);
-			auto* parameterCombo = new QComboBox(overridesGroup);
-			auto* valueEdit = new QLineEdit(overridesGroup);
-			auto* addButton = new QPushButton("Add / Update", overridesGroup);
-			removeModButton = new QPushButton("Remove Selected", overridesGroup);
-			valueEdit->setFixedWidth(OverrideValueEditWidth);
-
-			typeCombo->addItem("Reward Weight", static_cast<int>(StageParameterOverrideKind::RewardWeight));
-			typeCombo->addItem("Hyperparameter", static_cast<int>(StageParameterOverrideKind::Hyperparameter));
-
-			editLayout->addWidget(new QLabel("Type:", overridesGroup), 0, 0);
-			editLayout->addWidget(typeCombo, 0, 1);
-			editLayout->addWidget(new QLabel("Parameter:", overridesGroup), 0, 2);
-			editLayout->addWidget(parameterCombo, 0, 3);
-			editLayout->addWidget(new QLabel("Override Value:", overridesGroup), 1, 0);
-			editLayout->addWidget(valueEdit, 1, 1);
-			editLayout->addWidget(addButton, 1, 2);
-			editLayout->addWidget(removeModButton, 1, 3);
-			editLayout->setColumnStretch(3, 1);
-			overridesLayout->addLayout(editLayout);
-
-			modsTable = new QTableWidget(overridesGroup);
-			modsTable->setColumnCount(3);
-			modsTable->setHorizontalHeaderLabels({ "Type", "Parameter", "Override Value" });
-			modsTable->horizontalHeader()->setStretchLastSection(true);
-			modsTable->verticalHeader()->setVisible(false);
-			modsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-			modsTable->setSelectionMode(QAbstractItemView::SingleSelection);
-			overridesLayout->addWidget(modsTable);
-
-			std::function<void()> refreshParameterCombo = [choices, typeCombo, parameterCombo, valueEdit, addButton]() {
-				const StageParameterOverrideKind kind =
-					static_cast<StageParameterOverrideKind>(typeCombo->currentData().toInt());
-
-				QSignalBlocker blocker(parameterCombo);
-				parameterCombo->clear();
-
-				for (int i = 0; i < static_cast<int>(choices->size()); i++) {
-					if ((*choices)[i].kind == kind)
-						parameterCombo->addItem((*choices)[i].displayName, i);
-				}
-
-				const int choiceIndex = parameterCombo->currentData().toInt();
-				const bool hasChoice = choiceIndex >= 0 && choiceIndex < static_cast<int>(choices->size());
-				parameterCombo->setEnabled(hasChoice);
-				valueEdit->setEnabled(hasChoice);
-				addButton->setEnabled(hasChoice);
-				valueEdit->setText(hasChoice ? (*choices)[choiceIndex].currentValue : QString());
-			};
-
-			std::function<void()> refreshModTable = [this, row, modsTable, modsSummaryLabel, removeModButton]() {
-				if (row < 0 || row >= static_cast<int>(m_segments.size()))
-					return;
-
-				const std::vector<StageParameterOverride>& overrides = m_segments[row].overrides;
-				modsTable->setRowCount(static_cast<int>(overrides.size()));
-
-				for (int modRow = 0; modRow < static_cast<int>(overrides.size()); modRow++) {
-					const StageParameterOverride& override = overrides[modRow];
-					modsTable->setItem(modRow, 0, ReadOnlyItem(OverrideKindLabel(override.kind)));
-					modsTable->setItem(modRow, 1, ReadOnlyItem(OverrideDisplayName(override)));
-					modsTable->setItem(modRow, 2, ReadOnlyItem(QString::fromStdString(override.value)));
-				}
-
-				modsSummaryLabel->setText(ModsSummary(m_segments[row]));
-				removeModButton->setEnabled(modsTable->currentRow() >= 0);
-				modsTable->resizeColumnsToContents();
-			};
-
-			connect(typeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, refreshParameterCombo);
-			connect(parameterCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [choices, parameterCombo, valueEdit]() {
-				const int choiceIndex = parameterCombo->currentData().toInt();
-				if (choiceIndex < 0 || choiceIndex >= static_cast<int>(choices->size())) {
-					valueEdit->clear();
-					return;
-				}
-
-				valueEdit->setText((*choices)[choiceIndex].currentValue);
-			});
-			connect(modsTable, &QTableWidget::itemSelectionChanged, this, [this, row, choices, typeCombo, parameterCombo, valueEdit, removeModButton]() {
-				if (row < 0 || row >= static_cast<int>(m_segments.size()))
-					return;
-
-				QTableWidget* table = qobject_cast<QTableWidget*>(sender());
-				if (!table)
-					return;
-
-				const int modRow = table->currentRow();
-				removeModButton->setEnabled(modRow >= 0);
-				if (modRow < 0 || modRow >= static_cast<int>(m_segments[row].overrides.size()))
-					return;
-
-				const StageParameterOverride& override = m_segments[row].overrides[modRow];
-				typeCombo->setCurrentIndex(override.kind == StageParameterOverrideKind::RewardWeight ? 0 : 1);
-
-				for (int i = 0; i < parameterCombo->count(); i++) {
-					const int choiceIndex = parameterCombo->itemData(i).toInt();
-					if (choiceIndex < 0 || choiceIndex >= static_cast<int>(choices->size()))
-						continue;
-
-					const ParameterChoice& choice = (*choices)[choiceIndex];
-					if (choice.group.toStdString() == override.group && choice.name.toStdString() == override.name) {
-						parameterCombo->setCurrentIndex(i);
-						break;
-					}
-				}
-
-				valueEdit->setText(QString::fromStdString(override.value));
-			});
-			connect(addButton, &QPushButton::clicked, this, [this, row, choices, parameterCombo, valueEdit, modsTable, refreshModTable]() {
-				if (row < 0 || row >= static_cast<int>(m_segments.size()))
-					return;
-
-				const int choiceIndex = parameterCombo->currentData().toInt();
-				if (choiceIndex < 0 || choiceIndex >= static_cast<int>(choices->size()))
-					return;
-
-				const QString value = valueEdit->text().trimmed();
-				if (value.isEmpty()) {
-					QMessageBox::warning(this, "Param Testing Mods", "Enter a new value.");
-					return;
-				}
-
-				StageParameterOverride override = MakeOverride((*choices)[choiceIndex], value);
-				std::vector<StageParameterOverride>& overrides = m_segments[row].overrides;
-				auto existing = std::find_if(overrides.begin(), overrides.end(), [&](const StageParameterOverride& current) {
-					return SameOverride(current, override);
-				});
-
-				const int selectedRow = modsTable->currentRow();
-				if (existing != overrides.end()) {
-					*existing = std::move(override);
-				} else if (selectedRow >= 0 && selectedRow < static_cast<int>(overrides.size())) {
-					overrides[selectedRow] = std::move(override);
-				} else {
-					overrides.push_back(std::move(override));
-				}
-
-				refreshModTable();
-				UpdateInputState();
-			});
-			connect(removeModButton, &QPushButton::clicked, this, [this, row, modsTable, refreshModTable]() {
-				if (row < 0 || row >= static_cast<int>(m_segments.size()))
-					return;
-
-				const int modRow = modsTable->currentRow();
-				if (modRow < 0 || modRow >= static_cast<int>(m_segments[row].overrides.size()))
-					return;
-
-				m_segments[row].overrides.erase(m_segments[row].overrides.begin() + modRow);
-				refreshModTable();
-				UpdateInputState();
-			});
-
-			refreshParameterCombo();
-			refreshModTable();
-			detailsLayout->addWidget(overridesGroup);
-
-			connect(versionCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, row, versionCombo](int) {
-				if (m_refreshingSegments || row < 0 || row >= static_cast<int>(m_segments.size()))
-					return;
-
-				m_segments[row].versionIncrement =
-					static_cast<RocketForgeTraining::VersionIncrement>(versionCombo->currentData().toInt());
-				RefreshSegmentList();
-				UpdateInputState();
-			});
-
-			auto updateOverrideVersion = [this, row, overrideVersionCheck, overrideMajorSpin, overrideMinorSpin]() {
-				if (row < 0 || row >= static_cast<int>(m_segments.size()))
-					return;
-
-				overrideMajorSpin->setEnabled(overrideVersionCheck->isChecked());
-				overrideMinorSpin->setEnabled(overrideVersionCheck->isChecked());
-				if (overrideVersionCheck->isChecked()) {
-					GGL::SegmentVersionNumber version = {};
-					version.major = overrideMajorSpin->value();
-					version.minor = overrideMinorSpin->value();
-					m_segments[row].versionOverride = version;
-				} else {
-					m_segments[row].versionOverride.reset();
-				}
-				RefreshSegmentList();
-				UpdateInputState();
-			};
-			connect(overrideVersionCheck, &QCheckBox::toggled, this, updateOverrideVersion);
-			connect(overrideMajorSpin, qOverload<int>(&QSpinBox::valueChanged), this, updateOverrideVersion);
-			connect(overrideMinorSpin, qOverload<int>(&QSpinBox::valueChanged), this, updateOverrideVersion);
-			connect(notesEdit, &QTextEdit::textChanged, this, [this, row, notesEdit]() {
-				if (m_refreshingSegments || row < 0 || row >= static_cast<int>(m_segments.size()))
-					return;
-
-				m_segments[row].versionNotes = notesEdit->toPlainText().trimmed();
-				UpdateInputState();
-			});
-
-			segmentLayout->addWidget(detailsWidget);
-		}
-
-		connect(stageCombo, &QComboBox::currentTextChanged, this, [this, row](const QString& stageName) {
-			if (m_refreshingSegments || row < 0 || row >= static_cast<int>(m_segments.size()))
-				return;
-
-			if (m_segments[row].stageName == stageName)
-				return;
-
-			m_segments[row].stageName = stageName;
-			m_segments[row].overrides.clear();
-			RefreshSegmentList();
-			UpdateInputState();
-		});
-		connect(detailsButton, &QToolButton::clicked, this, [this, row](bool checked) {
-			if (row < 0 || row >= static_cast<int>(m_segments.size()))
-				return;
-
-			m_segments[row].detailsExpanded = checked;
-			RefreshSegmentList();
-		});
-		connect(moveUpButton, &QPushButton::clicked, this, [this, row]() {
-			if (row <= 0 || row >= static_cast<int>(m_segments.size()))
-				return;
-
-			std::swap(m_segments[row - 1], m_segments[row]);
-			RefreshSegmentList();
-			UpdateInputState();
-		});
-		connect(moveDownButton, &QPushButton::clicked, this, [this, row]() {
-			if (row < 0 || row + 1 >= static_cast<int>(m_segments.size()))
-				return;
-
-			std::swap(m_segments[row], m_segments[row + 1]);
-			RefreshSegmentList();
-			UpdateInputState();
-		});
-		connect(removeButton, &QPushButton::clicked, this, [this, row]() {
-			if (row < 0 || row >= static_cast<int>(m_segments.size()))
-				return;
-
-			m_segments.erase(m_segments.begin() + row);
-			RefreshSegmentList();
-			UpdateInputState();
-		});
-
-		m_segmentListLayout->addWidget(segmentGroup);
-	}
-
-	m_segmentListLayout->addStretch(1);
-	m_refreshingSegments = false;
-}
-
-QStringList ParamTestingWidget::ValidationErrors() const
-{
-	QStringList errors;
-	if (CurrentAgentName().isEmpty())
-		errors << "Select an agent.";
-	if (CurrentBaselineBuildName().isEmpty())
-		errors << "Select a baseline model build.";
-	if (CurrentBaselineStageName().isEmpty())
-		errors << "Select a baseline model stage.";
-	if (CurrentBaselineSegmentId().isEmpty())
-		errors << "Select a baseline model with checkpoints.";
-	if (!m_branchEdit || m_branchEdit->text().trimmed().isEmpty())
-		errors << "Enter a branch name.";
-	if (m_segmentTimestepsSpin->value() <= 0.0)
-		errors << "Enter Timesteps per Segment.";
-	if (m_segments.empty())
-		errors << "Add at least one test segment.";
-
-	for (const SegmentRow& row : m_segments) {
-		if (row.stageName.trimmed().isEmpty())
-			errors << "Every segment needs a training stage.";
-	}
-
-	return errors;
-}
-
-ParamTestingConfig ParamTestingWidget::BuildConfig() const
-{
-	ParamTestingConfig config = {};
-	config.agentName = CurrentAgentName().toStdString();
-	config.buildName = CurrentBaselineBuildName().toStdString();
-	config.baselineStageName = CurrentBaselineStageName().toStdString();
-	config.baselineSegmentId = CurrentBaselineSegmentId().toStdString();
-	config.branchName = m_branchEdit ? m_branchEdit->text().trimmed().toStdString() : std::string();
-	config.segmentTimesteps = static_cast<uint64_t>(m_segmentTimestepsSpin->value() * 1'000'000.0 + 0.5);
-	config.metricsEnabled = m_metricsCheck->isChecked();
-	config.skillTestingEnabled = m_skillTestingCheck->isChecked();
-	config.runBenchmark = m_runBenchmarkCheck->isChecked();
-	config.benchmarkGamesPerMode = m_benchmarkGamesSpin->value();
-
-	for (int i = 0; i < static_cast<int>(m_segments.size()); i++) {
-		const SegmentRow& row = m_segments[i];
-		RocketForgeTraining::ParamTestingSegmentConfig segment = {};
-		segment.label = QString("Segment %1").arg(i + 1).toStdString();
-		segment.stageName = row.stageName.trimmed().toStdString();
-		segment.versionIncrement = row.versionIncrement;
-		segment.versionOverride = row.versionOverride;
-		segment.versionNotes = row.versionNotes.trimmed().toStdString();
-		segment.parameterOverrides = row.overrides;
-		config.segments.push_back(std::move(segment));
-	}
-
-	return config;
-}
+/**************** Actions ****************/
 
 void ParamTestingWidget::OnRunClicked()
 {
-	const QStringList errors = ValidationErrors();
-	if (!errors.empty()) {
-		QMessageBox::warning(this, "Cannot Start Param Testing", errors.join("\n"));
+	QString error;
+	if (!FlushPendingSave(&error)) {
+		QMessageBox::warning(this, "Cannot Start Param Test", "The preset could not be saved:\n" + error);
 		return;
 	}
 
-	ParamTestingConfig config = BuildConfig();
-	try {
-		RocketForgeTraining::BuildParamTestingPreviewStages(config);
-	} catch (const std::exception& e) {
-		QMessageBox::critical(this, "Cannot Start Param Testing", QString::fromStdString(e.what()));
-		return;
-	}
-
-	m_runBenchmarkAfterTraining = config.runBenchmark;
-	m_progressPanel->Reset();
-	m_progressPanel->BeginRun("Starting Param Testing.");
-	AppendLog("Starting Param Testing.");
-	emit TrainingPreviewRequested(config);
-
-	m_worker = new ParamTestingWorker;
-
-	connect(m_worker, &ParamTestingWorker::ProgressUpdated, this, &ParamTestingWidget::OnProgressUpdated);
-	connect(m_worker, &ParamTestingWorker::Completed, this, &ParamTestingWidget::OnCompleted);
-	connect(m_worker, &ParamTestingWorker::Cancelled, this, &ParamTestingWidget::OnCancelled);
-	connect(m_worker, &ParamTestingWorker::Failed, this, &ParamTestingWidget::OnFailed);
-	connect(m_worker, &QObject::destroyed, this, [this]() { m_worker = nullptr; });
-
-	m_workerHost.Start<ParamTestingWorker>(m_worker, [config](ParamTestingWorker* worker) { worker->RunParamTesting(config); });
-
-	SetRunning(true);
-}
-
-void ParamTestingWidget::OnCancelClicked()
-{
-	if (!m_worker)
+	if (!m_validationErrors.isEmpty())
 		return;
 
-	m_progressPanel->SetStatus("Cancelling...");
-	QMetaObject::invokeMethod(m_worker, "Cancel", Qt::DirectConnection);
+	emit RunRequested(m_agentName, m_presetName);
 }
 
-void ParamTestingWidget::OnProgressUpdated(const ParamTestingProgress& progress)
+void ParamTestingWidget::OnResetAllClicked()
 {
-	m_progressPanel->SetStatus(QString::fromStdString(progress.label));
-	if (!progress.details.empty())
-		AppendLog(QString::fromStdString(progress.label + ": " + progress.details));
-	else
-		AppendLog(QString::fromStdString(progress.label));
+	const QMessageBox::StandardButton answer = QMessageBox::question(this, "Reset Progress",
+		QString("Clear the recorded segments of every arm of %1? The arms will train from the start on the next run. "
+				"Segments on disk are kept.").arg(m_presetName));
 
-	if (progress.stageStarted) {
-		emit TrainingPreviewStageStarted(
-			progress.segmentIndex,
-			QString::fromStdString(progress.stageName),
-			QString::fromStdString(progress.versionId));
-	}
-	if (progress.stageCompleted) {
-		emit TrainingPreviewStageCompleted(progress.segmentIndex, QString::fromStdString(progress.versionId));
-	}
-
-	if (progress.benchmark) {
-		const int maxGames = std::max(1, progress.benchmarkMaxGames);
-		m_progressPanel->SetProgress(progress.benchmarkFinishedGames, maxGames);
+	if (answer != QMessageBox::Yes)
 		return;
+
+	QString error;
+	if (!ResetProgressNow({}, &error))
+		QMessageBox::warning(this, "Reset Progress", error);
+}
+
+void ParamTestingWidget::OnResetArmClicked(int armIndex)
+{
+	if (!IsParamTestLoaded() || armIndex < 0 || armIndex >= static_cast<int>(EditedParamTest().arms.size()))
+		return;
+
+	const QString armName = QString::fromStdString(EditedParamTest().arms[armIndex].name);
+	const QMessageBox::StandardButton answer = QMessageBox::question(this, "Reset Arm",
+		QString("Clear the recorded segments of arm %1? It will train from the start on the next run. "
+				"Segments on disk are kept.").arg(armName));
+
+	if (answer != QMessageBox::Yes)
+		return;
+
+	QString error;
+	if (!ResetProgressNow(armName, &error))
+		QMessageBox::warning(this, "Reset Arm", error);
+}
+
+bool ParamTestingWidget::ResetProgressNow(const QString& armName, QString* error)
+{
+	if (!IsParamTestLoaded() || IsReadOnly()) {
+		*error = "No editable param test is loaded.";
+		return false;
 	}
 
-	const int total = std::max(1, progress.segmentCount);
-	const int current = std::clamp(progress.segmentIndex + 1, 0, total);
-	m_progressPanel->SetProgress(current, total);
-}
+	ForgeSettings settings = *m_settings;
+	if (!WriteSettings(settings, armName.toStdString(), error))
+		return false;
 
-void ParamTestingWidget::OnCompleted(const ParamTestingResult& result)
-{
-	AppendLog(QString("Model Benchmark setup saved: %1").arg(QString::fromStdString(result.benchmarkSettingsPath.string())));
-	if (result.benchmarkRan)
-		AppendLog(QString("Benchmark complete: %1 scored games.").arg(result.benchmarkResult.scoredGames));
+	m_saveDebounceTimer->stop();
+	m_settings = std::move(settings);
+	SetStatus(armName.isEmpty() ? "Progress reset." : QString("Arm %1 reset.").arg(armName));
 
-	emit BenchmarkSetupReady();
-	emit TrainingPreviewFinished();
-	SetRunning(false);
-	m_progressPanel->EndRun("Complete");
-	if (m_runBenchmarkAfterTraining)
-		emit BenchmarkRunRequested();
-}
-
-void ParamTestingWidget::OnCancelled()
-{
-	AppendLog("Param Testing cancelled.");
-	emit TrainingPreviewFinished();
-	SetRunning(false);
-	m_progressPanel->EndRun("Cancelled", /*markComplete*/ false);
-}
-
-void ParamTestingWidget::OnFailed(const QString& message, bool simulatorUnavailable)
-{
-	AppendLog("Param Testing failed: " + message);
-	if (simulatorUnavailable)
-		ShowSimulatorUnavailable(this, message);
-	else
-		QMessageBox::critical(this, "Param Testing Failed", message);
-	emit TrainingPreviewFinished();
-	SetRunning(false);
-	m_progressPanel->EndRun("Failed", /*markComplete*/ false);
-}
-
-void ParamTestingWidget::SetRunning(bool running)
-{
-	m_running = running;
-	if (!running) {
-		RefreshBuildSelector();
-		ModelCatalog::Instance().Refresh(CurrentAgentName());
-		m_workerHost.Stop();
-		m_worker = nullptr;
-	}
-
-	emit RunningChanged(running);
+	RebuildRows();
+	Revalidate();
+	RefreshArmStatus();
 	UpdateInputState();
+
+	emit PresetSaved(m_agentName, m_presetName);
+	return true;
 }
 
-void ParamTestingWidget::UpdateInputState()
+void ParamTestingWidget::OnSetUpBenchmarkClicked()
 {
-	const bool busy = m_running || m_externalRunActive;
-	const QStringList errors = ValidationErrors();
-
-	m_agentCombo->setEnabled(!busy);
-	m_buildCombo->setEnabled(!busy);
-	m_baselineStageCombo->setEnabled(!busy);
-	m_baselineVersionCombo->setEnabled(!busy);
-	m_segmentTimestepsSpin->setEnabled(!busy);
-	m_branchEdit->setEnabled(!busy);
-	m_metricsCheck->setEnabled(!busy);
-	m_skillTestingCheck->setEnabled(!busy);
-	m_runBenchmarkCheck->setEnabled(!busy);
-	m_benchmarkGamesSpin->setEnabled(!busy && m_runBenchmarkCheck->isChecked());
-	m_segmentScrollArea->setEnabled(!busy);
-	m_addSegmentButton->setEnabled(!busy);
-	m_runButton->setEnabled(!busy && errors.empty());
-	m_runButton->setToolTip(busy ? "Another run is in progress." : errors.join('\n'));
-	m_cancelButton->setEnabled(m_running);
+	QString error;
+	if (!SetUpBenchmarkNow(&error))
+		QMessageBox::warning(this, "Set Up Benchmark", error);
 }
 
-void ParamTestingWidget::AppendLog(const QString& text)
+bool ParamTestingWidget::SetUpBenchmarkNow(QString* error)
 {
-	m_progressPanel->AppendLog(text);
+	if (!IsParamTestLoaded()) {
+		*error = "No param test is loaded.";
+		return false;
+	}
+
+	ParamTestBenchmarkSetup setup;
+	try {
+		setup = BuildParamTestBenchmarkSetup(CurrentSettings());
+	} catch (const std::exception& setupError) {
+		*error = QString::fromUtf8(setupError.what());
+		return false;
+	}
+
+	std::string writeError;
+	if (!WriteParamTestBenchmarkSetup(setup, m_benchmarkSettingsPath, &writeError)) {
+		*error = QString::fromStdString(writeError);
+		return false;
+	}
+
+	QStringList excluded;
+	for (const std::string& arm : setup.excludedArms)
+		excluded << QString::fromStdString(arm);
+
+	QString status = QString("Benchmark set up with %1 finished arm(s).").arg(setup.finishedArms);
+	if (!excluded.isEmpty())
+		status += "\nLeft out: " + excluded.join("; ");
+
+	QString gamesError;
+	const bool gamesSaved = SaveBenchmarkGamesPerMode(&gamesError);
+	if (!gamesSaved)
+		status += "\nGames per mode not saved: " + gamesError;
+
+	SetStatus(status, !gamesSaved);
+	emit BenchmarkSetupReady();
+	return true;
+}
+
+bool ParamTestingWidget::SaveBenchmarkGamesPerMode(QString* error)
+{
+	ModelBenchmarkSettingsLoadResult benchmarkSettings = LoadModelBenchmarkSettings(m_benchmarkSettingsPath);
+	std::string gamesError;
+	if (!benchmarkSettings.ok) {
+		for (const std::string& loadError : benchmarkSettings.errors)
+			gamesError += (gamesError.empty() ? "" : "; ") + loadError;
+	} else {
+		benchmarkSettings.value.maxGamesPerMode = m_benchmarkGamesSpin->value();
+		if (!GGL::JsonSaveToFile(benchmarkSettings.value, m_benchmarkSettingsPath, &gamesError) && gamesError.empty())
+			gamesError = "the benchmark setup file could not be written.";
+	}
+
+	*error = QString::fromStdString(gamesError);
+	return gamesError.empty();
 }

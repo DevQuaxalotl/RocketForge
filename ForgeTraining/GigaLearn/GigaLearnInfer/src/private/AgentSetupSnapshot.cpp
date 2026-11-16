@@ -108,15 +108,11 @@ namespace RocketForge
 
 		std::string FormatOptimType(GGL::ModelOptimType type)
 		{
-			switch (type) {
-			case GGL::ModelOptimType::ADAM: return "ADAM";
-			case GGL::ModelOptimType::ADAMW: return "ADAMW";
-			case GGL::ModelOptimType::ADAGRAD: return "ADAGRAD";
-			case GGL::ModelOptimType::RMSPROP: return "RMSPROP";
-			case GGL::ModelOptimType::MAGSGD: return "MAGSGD";
-			case GGL::ModelOptimType::MUON: return "MUON";
-			default: return std::to_string(static_cast<int>(type));
-			}
+			for (const auto& [value, name] : GGL::MODEL_OPTIM_TYPE_NAMES.entries)
+				if (value == type)
+					return name;
+
+			return std::to_string(static_cast<int>(type));
 		}
 
 		std::string FormatActivationType(GGL::ModelActivationType type)

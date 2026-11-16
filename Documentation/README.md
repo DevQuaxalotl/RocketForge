@@ -23,6 +23,7 @@ Training setup:
 - [Training stages](Features/TrainingStages.md): stage structure, team sizes, state setters, terminal conditions, and learner settings.
 - [Rewards](Features/Rewards.md): writing rewards, zero-sum and multi-part rewards, and the reward cache.
 - [Adaptive reward weights](Features/AdaptiveRewardWeights.md): weights that tune themselves toward a target production rate.
+- [Param testing](Features/ParamTesting.md): compare settings by training one stage chain once per arm, from the Param Testing tab or the console.
 - [Transfer learning](Features/TransferLearning.md): train a new policy to imitate a trained one after you change its observations, actions, or network.
 
 Running and inspecting training:

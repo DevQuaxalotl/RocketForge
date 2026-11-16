@@ -335,21 +335,35 @@ TEST(PlumbingCommands, MergeSegmentIdsUpdatesAPresetFile)
 	fs::create_directories(GetPresetsFolder(PLUMBING_AGENT));
 	const fs::path presetPath = GetPresetSettingsPath(PLUMBING_AGENT, "p");
 
+	ParamTestChainStage stage;
+	stage.stageName = PLUMBING_STAGE;
+	stage.targetTotalTimesteps = 1000;
+
+	ParamTestArm arm;
+	arm.name = "a";
+
 	ForgeSettings local = MakeDefaultForgeSettings(PLUMBING_AGENT, PLUMBING_STAGE);
 	local.buildName = PLUMBING_BUILD;
+	local.stages.clear();
+	local.paramTest = ParamTestSettings{};
+	local.paramTest->chain = { stage };
+	local.paramTest->arms = { arm };
 	ASSERT_TRUE(GGL::JsonSaveToFile(local, presetPath));
 
 	ForgeSettings remote = local;
-	remote.stages[0].createdSegmentId = "v1.00";
+	remote.paramTest->arms[0].segmentIds = { "v1.00" };
+	remote.paramTest->arms[0].skipped = true;
 	const fs::path remotePath = presetPath.parent_path().parent_path() / "remote_p.json";
 	ASSERT_TRUE(GGL::JsonSaveToFile(remote, remotePath));
 
 	const CliRun run = RunCliWith({ "merge-segment-ids", "--agent", PLUMBING_AGENT, "--preset", "p", "--from", remotePath.string() });
 	ASSERT_EQ(run.exitCode, 0) << run.err;
-	EXPECT_EQ(run.out, "Adopted 1 recorded segment id(s) into " + presetPath.string() + "\n");
+	EXPECT_EQ(run.out, "Adopted 2 recorded segment id(s) into " + presetPath.string() + "\n");
 
 	const ForgeSettingsLoadResult merged = LoadForgeSettings(presetPath);
 	ASSERT_TRUE(merged.ok);
-	EXPECT_EQ(merged.value.stages[0].createdSegmentId, "v1.00");
+	ASSERT_TRUE(merged.value.paramTest.has_value());
+	EXPECT_EQ(merged.value.paramTest->arms[0].segmentIds, std::vector<std::string>({ "v1.00" }));
+	EXPECT_TRUE(merged.value.paramTest->arms[0].skipped);
 	EXPECT_FALSE(fs::exists(mainPath));
 }

@@ -29,7 +29,8 @@ struct AdHocSegments {
 
 /**
  * Builds the run from loaded settings and one-off flags. Pure: no file access.
- * --stage replaces the queue with that one stage.
+ * --stage replaces the queue or param test with that one stage.
+ * A param test run writes its benchmark setup to the default path.
  * Throws CliUsageError for bootstrap flags without --stage, --new together with --from-stage,
  * --keep-run-id without --from-stage, or --from-stage with no source segment.
  */
@@ -41,6 +42,22 @@ TrainRequest BuildTrainRequest(
 
 /** One line per queue entry, e.g. "1. ball-chase  continue v1.3 (12.0M / 50.0M)". */
 std::string FormatQueuePlan(const std::vector<RocketForgeTraining::QueuePlanEntry>& plan);
+
+/**
+ * A param test's plan: a summary line, then one block per arm in file order, skipped arms included.
+ * Each block is the arm's header (branch, overrides, skipped) and its entries numbered within the arm.
+ * plan must come from settings' expanded stages.
+ */
+std::string FormatParamTestPlan(const RocketForgeTraining::ForgeSettings& settings, const std::vector<RocketForgeTraining::QueuePlanEntry>& plan);
+
+/**
+ * What a completed param-test run prints: one "<arm>: <final segment id>" line per arm ("skipped" or "not finished" when it has none),
+ * then whether the Model Benchmark setup was written to benchmarkSetupPath.
+ */
+std::string FormatParamTestResults(
+	const RocketForgeTraining::ForgeSettings& settings,
+	const RocketForgeTraining::RunResult& result,
+	const std::filesystem::path& benchmarkSetupPath);
 
 int RunTrainCommand(const CliArgs& args);
 

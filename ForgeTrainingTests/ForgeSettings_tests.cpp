@@ -2,12 +2,15 @@
 
 #include "TestSupport.h"
 
+#include "ParamTesting/ParamTestExpansion.h"
 #include "Settings/ForgeSettings.h"
 #include "StageRegistry.h"
+#include "TrainingStage.h"
 
 #include <GigaLearnInfer/AgentRegistry.h>
 #include <GigaLearnInfer/JsonArchive.h>
 
+#include <RLGymCPP/Rewards/CommonRewards.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -489,6 +492,54 @@ TEST(ModelBenchmarkSettings, KickoffSamplingRoundTripsAndDefaultsForLegacyFiles)
 
 namespace {
 
+	ParamTestSettings MakeSampleParamTest() {
+		ParamTestSettings paramTest;
+		paramTest.start.mode = ParamTestStart::Mode::Segment;
+		paramTest.start.sourceStage = "example-ball-chase";
+		paramTest.start.sourceSegmentId = "v1.02";
+
+		StageParameterOverride rewardOverride;
+		rewardOverride.kind = StageParameterOverrideKind::RewardWeight;
+		rewardOverride.group = "Rewards";
+		rewardOverride.name = "VelocityPlayerToBall";
+		rewardOverride.value = "0.5";
+
+		ParamTestChainStage first;
+		first.stageName = "example-ball-chase";
+		first.targetTotalTimesteps = 50'000'000;
+		first.warmStartPolicy = false;
+		first.warmStartIterations = 7;
+		first.staticOpponentsEnabled = true;
+		first.notes = "first link";
+		first.parameterOverrides = { rewardOverride };
+
+		ParamTestChainStage second;
+		second.stageName = "tactics";
+		second.targetTotalTimesteps = 90'000'000;
+		paramTest.chain = { first, second };
+
+		ParamTestArm baseline;
+		baseline.name = "baseline";
+		ParamTestArm variant;
+		variant.name = "higher-weight";
+		variant.notes = "doubled";
+		variant.parameterOverrides = { rewardOverride };
+		variant.segmentIds = { "v2.00", "v2.01" };
+		variant.skipped = true;
+		paramTest.arms = { baseline, variant };
+
+		return paramTest;
+	}
+
+	ForgeSettings MakeParamTestFile() {
+		ForgeSettings settings;
+		settings.agentName = "example-agent";
+		settings.buildName = "V2";
+		settings.paramTest = MakeSampleParamTest();
+
+		return settings;
+	}
+
 	nlohmann::json SaveToJson(const ForgeSettings& settings) {
 		nlohmann::json saved;
 		GGL::JsonSave(settings, saved);
@@ -510,6 +561,84 @@ namespace {
 	}
 }
 
+TEST(ForgeSettings, ParamTestRoundTripsThroughJson) {
+	const ForgeSettings original = MakeParamTestFile();
+
+	ForgeSettings loaded;
+	const std::vector<std::string> errors = GGL::JsonLoad(SaveToJson(original), loaded);
+	ASSERT_TRUE(errors.empty());
+	ASSERT_TRUE(loaded.paramTest.has_value());
+
+	const ParamTestSettings& expected = *original.paramTest;
+	const ParamTestSettings& actual = *loaded.paramTest;
+	ASSERT_TRUE(actual.start.mode == ParamTestStart::Mode::Segment);
+	ASSERT_EQ(actual.start.sourceStage, expected.start.sourceStage);
+	ASSERT_EQ(actual.start.sourceSegmentId, expected.start.sourceSegmentId);
+
+	ASSERT_EQ(actual.chain.size(), expected.chain.size());
+	for (size_t i = 0; i < expected.chain.size(); i++) {
+		SCOPED_TRACE(expected.chain[i].stageName);
+		ASSERT_EQ(actual.chain[i].stageName, expected.chain[i].stageName);
+		ASSERT_EQ(actual.chain[i].targetTotalTimesteps, expected.chain[i].targetTotalTimesteps);
+		ASSERT_EQ(actual.chain[i].warmStartPolicy, expected.chain[i].warmStartPolicy);
+		ASSERT_EQ(actual.chain[i].warmStartIterations, expected.chain[i].warmStartIterations);
+		ASSERT_EQ(actual.chain[i].staticOpponentsEnabled, expected.chain[i].staticOpponentsEnabled);
+		ASSERT_EQ(actual.chain[i].notes, expected.chain[i].notes);
+		ASSERT_EQ(actual.chain[i].parameterOverrides.size(), expected.chain[i].parameterOverrides.size());
+	}
+
+	ASSERT_EQ(actual.chain[0].parameterOverrides[0].name, std::string("VelocityPlayerToBall"));
+	ASSERT_EQ(actual.chain[0].parameterOverrides[0].value, std::string("0.5"));
+
+	ASSERT_EQ(actual.arms.size(), expected.arms.size());
+	for (size_t i = 0; i < expected.arms.size(); i++) {
+		SCOPED_TRACE(expected.arms[i].name);
+		ASSERT_EQ(actual.arms[i].name, expected.arms[i].name);
+		ASSERT_EQ(actual.arms[i].notes, expected.arms[i].notes);
+		ASSERT_EQ(actual.arms[i].parameterOverrides.size(), expected.arms[i].parameterOverrides.size());
+		ASSERT_EQ(actual.arms[i].segmentIds, expected.arms[i].segmentIds);
+		ASSERT_EQ(actual.arms[i].skipped, expected.arms[i].skipped);
+	}
+}
+
+TEST(ForgeSettings, ParamTestStartModeUsesLowercaseNames) {
+	ForgeSettings settings = MakeParamTestFile();
+	ASSERT_EQ(SaveToJson(settings)["paramTest"]["start"]["mode"].get<std::string>(), std::string("segment"));
+
+	settings.paramTest->start.mode = ParamTestStart::Mode::New;
+	ASSERT_EQ(SaveToJson(settings)["paramTest"]["start"]["mode"].get<std::string>(), std::string("new"));
+}
+
+TEST(ForgeSettings, ParamTestBookkeepingIsOnlyWrittenWhenSet) {
+	const nlohmann::json saved = SaveToJson(MakeParamTestFile());
+	const nlohmann::json& baselineArm = saved["paramTest"]["arms"][0];
+	const nlohmann::json& variantArm = saved["paramTest"]["arms"][1];
+
+	ASSERT_FALSE(baselineArm.contains("segmentIds"));
+	ASSERT_FALSE(baselineArm.contains("skipped"));
+	ASSERT_TRUE(variantArm.contains("segmentIds"));
+	ASSERT_TRUE(variantArm.contains("skipped"));
+}
+
+TEST(ForgeSettings, ParamTestFileNeverWritesStages) {
+	ForgeSettings settings = MakeParamTestFile();
+	settings.stages = MakeSampleSettings().stages;
+	ASSERT_FALSE(settings.stages.empty());
+
+	const nlohmann::json saved = SaveToJson(settings);
+	ASSERT_FALSE(saved.contains("stages"));
+	ASSERT_TRUE(saved.contains("paramTest"));
+}
+
+TEST(ForgeSettings, QueueFileHasNoParamTestKey) {
+	const nlohmann::json saved = SaveToJson(MakeSampleSettings());
+	ASSERT_TRUE(saved.contains("stages"));
+	ASSERT_FALSE(saved.contains("paramTest"));
+
+	for (const nlohmann::json& stage : saved["stages"])
+		ASSERT_FALSE(stage.contains("startsNewChain"));
+}
+
 TEST(ForgeSettings, StartsNewChainIsWrittenOnlyWhenTrueAndSurvivesARoundTrip) {
 	ForgeSettings settings = MakeSampleSettings();
 	settings.stages[1].startsNewChain = true;
@@ -524,6 +653,15 @@ TEST(ForgeSettings, StartsNewChainIsWrittenOnlyWhenTrueAndSurvivesARoundTrip) {
 	ASSERT_TRUE(loaded.stages[1].startsNewChain);
 }
 
+TEST(ForgeSettings, ParamTestOriginIsNotSerialized) {
+	ForgeSettings settings = MakeSampleSettings();
+	settings.stages[0].paramTestOrigin = ParamTestOrigin{ 1, 2 };
+
+	ForgeSettings loaded;
+	ASSERT_TRUE(GGL::JsonLoad(SaveToJson(settings), loaded).empty());
+	ASSERT_FALSE(loaded.stages[0].paramTestOrigin.has_value());
+}
+
 TEST(ForgeSettings, SchemaVersionFollowsTheFeaturesInUse) {
 	ForgeSettings queue = MakeSampleSettings();
 	ASSERT_EQ(RequiredSchemaVersion(queue), 1);
@@ -532,6 +670,10 @@ TEST(ForgeSettings, SchemaVersionFollowsTheFeaturesInUse) {
 	queue.stages[1].startsNewChain = true;
 	ASSERT_EQ(RequiredSchemaVersion(queue), 2);
 	ASSERT_EQ(SaveToJson(queue)["schemaVersion"].get<int>(), 2);
+
+	const ForgeSettings paramTestFile = MakeParamTestFile();
+	ASSERT_EQ(RequiredSchemaVersion(paramTestFile), 2);
+	ASSERT_EQ(SaveToJson(paramTestFile)["schemaVersion"].get<int>(), 2);
 }
 
 TEST(ForgeSettings, LoadsSchemaOneAndTwoFiles) {
@@ -569,4 +711,278 @@ TEST(ForgeSettings, ValidationAcceptsEverySupportedSchemaVersion) {
 		reportedSchema = reportedSchema || error.find("schemaVersion") != std::string::npos;
 
 	ASSERT_TRUE(reportedSchema);
+}
+
+TEST(ForgeSettings, ChainStageRejectsFieldsTheExpansionOwns) {
+	const char* ownedKeys[] = { "branchName", "bootstrap", "versionIncrement", "versionOverride", "createdSegmentId", "startsNewChain" };
+
+	for (const char* key : ownedKeys) {
+		SCOPED_TRACE(key);
+		nlohmann::json saved = SaveToJson(MakeParamTestFile());
+		saved["paramTest"]["chain"][1][key] = nlohmann::json::object();
+
+		ForgeSettings loaded;
+		const std::vector<std::string> errors = GGL::JsonLoad(saved, loaded);
+
+		bool namedKey = false;
+		for (const std::string& error : errors)
+			namedKey = namedKey || error.find(key) != std::string::npos;
+
+		ASSERT_TRUE(namedKey);
+	}
+}
+
+namespace {
+	constexpr const char* OVERRIDE_TEST_AGENT_NAME = "test-override-validation-agent";
+	constexpr const char* OVERRIDE_TEST_STAGE_NAME = "test-override-validation-stage";
+	constexpr const char* OVERRIDE_TEST_REWARD_NAME = "OverrideValidationTouch";
+
+	class OverrideValidationReward : public RLGC::TouchBallReward {
+	public:
+		std::string GetName() override { return OVERRIDE_TEST_REWARD_NAME; }
+	};
+
+	class OverrideValidationStage : public RocketForge::TrainingStage {
+	public:
+		using TrainingStage::TrainingStage;
+
+		std::vector<RLGC::WeightedReward> GetRewards() const override { return { { new OverrideValidationReward(), 1.f } }; }
+	};
+
+	void RegisterOverrideValidationFixtures() {
+		AgentRegistry::Register(OVERRIDE_TEST_AGENT_NAME, [] {
+			auto agent = std::make_unique<Agent>();
+			agent->agentName = OVERRIDE_TEST_AGENT_NAME;
+			return agent;
+		});
+		RocketForge::StageRegistry::Register(
+			OVERRIDE_TEST_STAGE_NAME,
+			[](std::unique_ptr<Agent> agent) { return std::make_unique<OverrideValidationStage>(std::move(agent)); },
+			RocketForge::StageCompatInfo{});
+	}
+
+	StageParameterOverride MakeOverride(
+		StageParameterOverrideKind kind,
+		const std::string& group,
+		const std::string& name,
+		const std::string& value) {
+		StageParameterOverride override;
+		override.kind = kind;
+		override.group = group;
+		override.name = name;
+		override.value = value;
+		return override;
+	}
+
+	StageParameterOverride HyperparameterOverride(const std::string& group, const std::string& name, const std::string& value) {
+		return MakeOverride(StageParameterOverrideKind::Hyperparameter, group, name, value);
+	}
+
+	StageParameterOverride RewardWeightOverride(const std::string& name, const std::string& value) {
+		return MakeOverride(StageParameterOverrideKind::RewardWeight, "Rewards", name, value);
+	}
+
+	/** Arms "a", "b", "c" over a two-stage chain of the override test stage, not yet expanded. */
+	ForgeSettings MakeValidationParamTest() {
+		RegisterOverrideValidationFixtures();
+
+		ParamTestSettings paramTest;
+		for (uint64_t target : { 100, 200 }) {
+			ParamTestChainStage stage;
+			stage.stageName = OVERRIDE_TEST_STAGE_NAME;
+			stage.targetTotalTimesteps = target;
+			paramTest.chain.push_back(stage);
+		}
+
+		for (const char* armName : { "a", "b", "c" }) {
+			ParamTestArm arm;
+			arm.name = armName;
+			paramTest.arms.push_back(arm);
+		}
+
+		ForgeSettings settings;
+		settings.agentName = OVERRIDE_TEST_AGENT_NAME;
+		settings.buildName = "V2";
+		settings.paramTest = paramTest;
+		return settings;
+	}
+
+	std::vector<std::string> ExpandAndValidate(ForgeSettings settings) {
+		ExpandParamTest(settings);
+		return ValidateForgeSettings(settings);
+	}
+
+	std::vector<std::string> ErrorsContaining(const std::vector<std::string>& errors, const std::string& text) {
+		std::vector<std::string> matches;
+		std::copy_if(errors.begin(), errors.end(), std::back_inserter(matches), [&](const std::string& error) {
+			return error.find(text) != std::string::npos;
+		});
+		return matches;
+	}
+
+	std::string ExpandedPrefix(const std::string& armName, int chainStage) {
+		return "Arm '" + armName + "', stage " + std::to_string(chainStage) + " (" + OVERRIDE_TEST_STAGE_NAME + "): ";
+	}
+}
+
+TEST(ForgeSettingsValidation, BadOverrideInAnArmIsNamedBeforeAnythingRuns) {
+	ForgeSettings settings = MakeValidationParamTest();
+	ASSERT_TRUE(ExpandAndValidate(settings).empty());
+
+	settings.paramTest->arms[2].parameterOverrides = { HyperparameterOverride("Training", "Epochz", "3") };
+	const std::vector<std::string> errors = ExpandAndValidate(settings);
+
+	ASSERT_EQ(errors.size(), 1u);
+	ASSERT_EQ(errors[0].rfind(ExpandedPrefix("c", 1), 0), 0u);
+	ASSERT_NE(errors[0].find("Epochz"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, BadOverrideValueIsNamed) {
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.paramTest->arms[0].parameterOverrides = { HyperparameterOverride("Training", "Epochs", "many") };
+
+	const std::vector<std::string> errors = ExpandAndValidate(settings);
+	ASSERT_EQ(errors.size(), 1u);
+	ASSERT_EQ(errors[0].rfind(ExpandedPrefix("a", 1), 0), 0u);
+	ASSERT_NE(errors[0].find("Training / Epochs"), std::string::npos);
+	ASSERT_NE(errors[0].find("\"many\""), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, RewardOverrideMustNameAStageReward) {
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.paramTest->chain[1].parameterOverrides = { RewardWeightOverride(OVERRIDE_TEST_REWARD_NAME, "2.5") };
+	ASSERT_TRUE(ExpandAndValidate(settings).empty());
+
+	settings.paramTest->arms[1].parameterOverrides = { RewardWeightOverride("NoSuchReward", "1") };
+	const std::vector<std::string> unknown = ExpandAndValidate(settings);
+	ASSERT_EQ(unknown.size(), 1u);
+	ASSERT_EQ(unknown[0].rfind(ExpandedPrefix("b", 1), 0), 0u);
+	ASSERT_NE(unknown[0].find("NoSuchReward"), std::string::npos);
+
+	settings.paramTest->arms[1].parameterOverrides = { RewardWeightOverride(OVERRIDE_TEST_REWARD_NAME, "lots") };
+	const std::vector<std::string> badValue = ExpandAndValidate(settings);
+	ASSERT_EQ(badValue.size(), 1u);
+	ASSERT_NE(badValue[0].find(OVERRIDE_TEST_REWARD_NAME), std::string::npos);
+	ASSERT_NE(badValue[0].find("\"lots\""), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, BadChainOverrideIsReportedOnceForItsChainStage) {
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.paramTest->chain[1].parameterOverrides = {
+		HyperparameterOverride("Training", "Epochz", "3"),
+		RewardWeightOverride("NoSuchReward", "1"),
+	};
+
+	const std::string prefix = "Chain stage 2 (" + std::string(OVERRIDE_TEST_STAGE_NAME) + "): ";
+	const std::vector<std::string> errors = ExpandAndValidate(settings);
+	ASSERT_EQ(errors.size(), 2u);
+	ASSERT_EQ(errors[0].rfind(prefix, 0), 0u);
+	ASSERT_NE(errors[0].find("Epochz"), std::string::npos);
+	ASSERT_EQ(errors[1].rfind(prefix, 0), 0u);
+	ASSERT_NE(errors[1].find("NoSuchReward"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, QueueOverridesAreCheckedToo) {
+	RegisterOverrideValidationFixtures();
+
+	ForgeSettings settings;
+	settings.agentName = OVERRIDE_TEST_AGENT_NAME;
+
+	StageSettings stage;
+	stage.stageName = OVERRIDE_TEST_STAGE_NAME;
+	stage.targetTotalTimesteps = 100;
+	stage.parameterOverrides = {
+		HyperparameterOverride("Training", "Epochz", "3"),
+		RewardWeightOverride("NoSuchReward", "1"),
+	};
+	settings.stages = { stage };
+
+	const std::string prefix = "Stage 1 (" + std::string(OVERRIDE_TEST_STAGE_NAME) + "): ";
+	const std::vector<std::string> errors = ValidateForgeSettings(settings);
+	ASSERT_EQ(errors.size(), 2u);
+	ASSERT_EQ(errors[0].rfind(prefix, 0), 0u);
+	ASSERT_NE(errors[0].find("Epochz"), std::string::npos);
+	ASSERT_EQ(errors[1].rfind(prefix, 0), 0u);
+	ASSERT_NE(errors[1].find("NoSuchReward"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, ArmNamesMustStayDistinctAsBranchNames) {
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.paramTest->arms[0].name = "lr 1e-4";
+	settings.paramTest->arms[1].name = "lr_1e-4";
+
+	const std::vector<std::string> branchErrors = ExpandAndValidate(settings);
+	ASSERT_EQ(branchErrors.size(), 1u);
+	ASSERT_NE(branchErrors[0].find("'lr 1e-4'"), std::string::npos);
+	ASSERT_NE(branchErrors[0].find("'lr_1e-4'"), std::string::npos);
+
+	settings.paramTest->arms[1].name = "lr 1e-4";
+	ASSERT_EQ(ErrorsContaining(ExpandAndValidate(settings), "more than once").size(), 1u);
+
+	settings.paramTest->arms[1].name = "";
+	ASSERT_EQ(ErrorsContaining(ExpandAndValidate(settings), "Arm 2: name must not be empty").size(), 1u);
+}
+
+TEST(ForgeSettingsValidation, StartIsReservedWhenArmsStartFromASegment) {
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.paramTest->arms[0].name = "start";
+	ASSERT_TRUE(ExpandAndValidate(settings).empty());
+
+	settings.paramTest->start = { ParamTestStart::Mode::Segment, OVERRIDE_TEST_STAGE_NAME, "v1.00" };
+	const std::vector<std::string> reserved = ExpandAndValidate(settings);
+	ASSERT_EQ(reserved.size(), 1u);
+	ASSERT_NE(reserved[0].find("reserved"), std::string::npos);
+
+	settings.paramTest->arms[0].name = "a";
+	ASSERT_TRUE(ExpandAndValidate(settings).empty());
+
+	settings.paramTest->start.sourceSegmentId.clear();
+	ASSERT_EQ(ErrorsContaining(ExpandAndValidate(settings), "requires sourceStage and sourceSegmentId").size(), 1u);
+}
+
+TEST(ForgeSettingsValidation, ParamTestNeedsAChainAndAnArm) {
+	ForgeSettings allSkipped = MakeValidationParamTest();
+	for (ParamTestArm& arm : allSkipped.paramTest->arms)
+		arm.skipped = true;
+	ASSERT_TRUE(ExpandAndValidate(allSkipped).empty());
+
+	ForgeSettings noChain = MakeValidationParamTest();
+	noChain.paramTest->chain.clear();
+	const std::vector<std::string> chainErrors = ExpandAndValidate(noChain);
+	ASSERT_EQ(chainErrors.size(), 1u);
+	ASSERT_NE(chainErrors[0].find("at least one chain stage"), std::string::npos);
+
+	ForgeSettings noArms = MakeValidationParamTest();
+	noArms.paramTest->arms.clear();
+	const std::vector<std::string> armErrors = ExpandAndValidate(noArms);
+	ASSERT_EQ(armErrors.size(), 1u);
+	ASSERT_NE(armErrors[0].find("at least one arm"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, ParamTestCannotSitBesideQueueStages) {
+	ForgeSettings settings = MakeValidationParamTest();
+	ExpandParamTest(settings);
+
+	StageSettings queueEntry;
+	queueEntry.stageName = OVERRIDE_TEST_STAGE_NAME;
+	queueEntry.targetTotalTimesteps = 100;
+	settings.stages.push_back(queueEntry);
+
+	const std::vector<std::string> errors = ValidateForgeSettings(settings);
+	ASSERT_EQ(errors.size(), 1u);
+	ASSERT_NE(errors[0].find("a preset holds either stages or paramTest, not both"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, ChainTargetsMustAscend) {
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.paramTest->chain[1].targetTotalTimesteps = 100;
+
+	const std::vector<std::string> errors = ExpandAndValidate(settings);
+	ASSERT_EQ(errors.size(), 1u);
+	ASSERT_EQ(errors[0].rfind("Chain stage 2 (" + std::string(OVERRIDE_TEST_STAGE_NAME) + "): ", 0), 0u);
+	ASSERT_NE(errors[0].find("must be greater than"), std::string::npos);
+
+	settings.paramTest->chain[0].targetTotalTimesteps = 0;
+	const std::string zeroTarget = "Chain stage 1 (" + std::string(OVERRIDE_TEST_STAGE_NAME) + "): targetTotalTimesteps must be > 0";
+	ASSERT_EQ(ErrorsContaining(ExpandAndValidate(settings), zeroTarget).size(), 1u);
 }

@@ -2,6 +2,7 @@
 
 #include "TestSupport.h"
 
+#include "ParamTesting/ParamTestExpansion.h"
 #include "StageQueue/SyncManifest.h"
 #include "StageQueue/StageQueueRunner.h"
 #include "StaticOpponents/StaticOpponentSelectionInternal.h"
@@ -213,6 +214,53 @@ TEST(SyncManifest, StaticOpponents_AppearAsFolderGlobs)
 	fs::remove_all(root);
 }
 
+namespace {
+	/** A fresh-start param test over the chain [stage-a, stage-b] with one unrecorded arm per name. */
+	ForgeSettings TwoStageParamTest(const std::vector<std::string>& armNames)
+	{
+		ParamTestSettings paramTest;
+		for (const char* stageName : { "stage-a", "stage-b" }) {
+			ParamTestChainStage stage;
+			stage.stageName = stageName;
+			stage.targetTotalTimesteps = 1000 * (paramTest.chain.size() + 1);
+			paramTest.chain.push_back(stage);
+		}
+
+		for (const std::string& armName : armNames) {
+			ParamTestArm arm;
+			arm.name = armName;
+			paramTest.arms.push_back(arm);
+		}
+
+		ForgeSettings settings;
+		settings.paramTest = paramTest;
+		return settings;
+	}
+
+	/** Reports each listed segment as existing with a checkpoint at the given timesteps. */
+	SegmentInspector InspectorForAll(const std::vector<std::pair<std::string, uint64_t>>& segments)
+	{
+		return [=](const std::string&, const std::string&, const std::string& id) {
+			CheckpointInfo info;
+			for (const auto& [segmentId, timesteps] : segments) {
+				if (segmentId != id)
+					continue;
+
+				info.segmentExists = true;
+				info.hasCheckpoints = true;
+				info.latestTimesteps = timesteps;
+			}
+			return info;
+		};
+	}
+
+	bool ListsSegment(const SyncManifest& manifest, const std::string& segmentId)
+	{
+		return Contains(manifest.folderGlobs, BUILD_REL + "/segments/" + segmentId + "_*/**")
+			&& Contains(manifest.tempCheckpointGlobs, BUILD_REL + "/segments/" + segmentId + "_*/temp_checkpoints/**");
+	}
+}
+
 TEST(SyncManifest, ListsThePresetsOwnSettingsFile)
 {
 	ForgeSettings s;
@@ -228,6 +276,45 @@ TEST(SyncManifest, ListsThePresetsOwnSettingsFile)
 
 	ASSERT_TRUE(Contains(manifest.metadataPaths, "Bots/test-bot/TestAgent/presets/p.json"));
 	ASSERT_FALSE(Contains(manifest.metadataPaths, "Bots/test-bot/TestAgent/forge_settings.json"));
+
+	fs::remove_all(root);
+}
+
+TEST(SyncManifest, ListsEveryArmsSegments)
+{
+	ForgeSettings s = TwoStageParamTest({ "a", "b" });
+	s.paramTest->arms[0].segmentIds = { "v1.00", "v1.01" };
+	ExpandParamTest(s);
+
+	fs::path root = TempManifestStorageRoot("param_test_arms");
+	BuildStorage storage(root, "V1");
+	SaveSegment(storage, "v1.00", "stage-a", "");
+	SaveSegment(storage, "v1.01", "stage-b", "v1.00");
+
+	SyncManifest manifest = BuildSyncManifest(s, storage, InspectorForAll({ { "v1.00", 1000 }, { "v1.01", 2000 } }), TestContext());
+
+	for (const char* segmentId : { "v1.00", "v1.01", "v2.00", "v2.01" }) {
+		SCOPED_TRACE(segmentId);
+		ASSERT_TRUE(ListsSegment(manifest, segmentId));
+	}
+
+	fs::remove_all(root);
+}
+
+TEST(SyncManifest, ListsASkippedArmsRecordedSegments)
+{
+	ForgeSettings s = TwoStageParamTest({ "abandoned", "b" });
+	s.paramTest->arms[0].segmentIds = { "v1.00", "" };
+	s.paramTest->arms[0].skipped = true;
+	ExpandParamTest(s);
+
+	fs::path root = TempManifestStorageRoot("param_test_skipped");
+	BuildStorage storage(root, "V1");
+	SaveSegment(storage, "v1.00", "stage-a", "");
+
+	SyncManifest manifest = BuildSyncManifest(s, storage, InspectorForAll({ { "v1.00", 500 } }), TestContext());
+
+	ASSERT_TRUE(ListsSegment(manifest, "v1.00"));
 
 	fs::remove_all(root);
 }
@@ -491,4 +578,86 @@ TEST(MergeRecordedSegmentIds, IgnoresRemoteStagesBeyondTheLocalQueue)
 
 	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 0);
 	ASSERT_EQ(local.stages.size(), 1u);
+}
+
+namespace {
+	const ParamTestArm& ArmNamed(const ForgeSettings& settings, const std::string& name)
+	{
+		const std::vector<ParamTestArm>& arms = settings.paramTest->arms;
+		return *std::find_if(arms.begin(), arms.end(), [&](const ParamTestArm& arm) { return arm.name == name; });
+	}
+
+	const std::vector<std::string> NO_PROGRESS = { "", "" };
+}
+
+TEST(MergeRecordedSegmentIds, AdoptsArmProgressByName)
+{
+	ForgeSettings local = TwoStageParamTest({ "b", "a", "new" });
+	ExpandParamTest(local);
+
+	ForgeSettings remote = TwoStageParamTest({ "a", "b", "gone" });
+	remote.paramTest->arms[0].segmentIds = { "v1.00", "v1.01" };
+	remote.paramTest->arms[1].segmentIds = { "v2.00", "" };
+	remote.paramTest->arms[2].segmentIds = { "v3.00", "" };
+
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 3);
+
+	ASSERT_EQ(ArmNamed(local, "a").segmentIds, std::vector<std::string>({ "v1.00", "v1.01" }));
+	ASSERT_EQ(ArmNamed(local, "b").segmentIds, std::vector<std::string>({ "v2.00", "" }));
+	ASSERT_EQ(ArmNamed(local, "new").segmentIds, NO_PROGRESS);
+
+	// The queue is rebuilt from the arms, so local arm "a" (second in file order) now continues its adopted segments.
+	ASSERT_EQ(local.stages.size(), 6u);
+	ASSERT_EQ(local.stages[2].createdSegmentId, "v1.00");
+	ASSERT_EQ(local.stages[3].createdSegmentId, "v1.01");
+	ASSERT_EQ(local.stages[3].bootstrap.mode, BootstrapConfig::Mode::ContinueExisting);
+}
+
+TEST(MergeRecordedSegmentIds, IgnoresASlotWhoseChainStageChanged)
+{
+	ForgeSettings local = TwoStageParamTest({ "a" });
+	local.paramTest->chain[1].stageName = "stage-renamed";
+	ExpandParamTest(local);
+
+	ForgeSettings remote = TwoStageParamTest({ "a" });
+	remote.paramTest->arms[0].segmentIds = { "v1.00", "v1.01" };
+
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 1);
+	ASSERT_EQ(ArmNamed(local, "a").segmentIds, std::vector<std::string>({ "v1.00", "" }));
+}
+
+TEST(MergeRecordedSegmentIds, AdoptsTheSkippedFlag)
+{
+	ForgeSettings local = TwoStageParamTest({ "a", "b" });
+	local.paramTest->arms[1].skipped = true;
+	ExpandParamTest(local);
+
+	ForgeSettings remote = TwoStageParamTest({ "a", "b" });
+	remote.paramTest->arms[0].segmentIds = { "v1.00", "" };
+	remote.paramTest->arms[0].skipped = true;
+
+	// One slot and one flag; the remote never clears a local skip.
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 2);
+	ASSERT_TRUE(ArmNamed(local, "a").skipped);
+	ASSERT_TRUE(ArmNamed(local, "b").skipped);
+	ASSERT_TRUE(local.stages.empty());
+}
+
+TEST(MergeRecordedSegmentIds, QueueAndParamTestDoNotMix)
+{
+	ForgeSettings paramTest = TwoStageParamTest({ "a" });
+	paramTest.paramTest->arms[0].segmentIds = { "v1.00", "" };
+	ExpandParamTest(paramTest);
+
+	ForgeSettings queue;
+	queue.stages = { ContinueStage("stage-a", "v1.05") };
+
+	ForgeSettings localQueue = queue;
+	ASSERT_EQ(MergeRecordedSegmentIds(localQueue, paramTest), 0);
+	ASSERT_EQ(localQueue.stages[0].createdSegmentId, "v1.05");
+
+	ForgeSettings localParamTest = paramTest;
+	ASSERT_EQ(MergeRecordedSegmentIds(localParamTest, queue), 0);
+	ASSERT_EQ(ArmNamed(localParamTest, "a").segmentIds, std::vector<std::string>({ "v1.00", "" }));
+	ASSERT_EQ(localParamTest.stages[0].createdSegmentId, "v1.00");
 }

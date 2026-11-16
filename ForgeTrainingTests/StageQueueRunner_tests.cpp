@@ -3,6 +3,7 @@
 #include "TestSupport.h"
 
 #include "ForgeTraining.h"
+#include "ParamTesting/ParamTestExpansion.h"
 #include "Settings/ForgeSettings.h"
 #include "StageQueue/StageQueueRunner.h"
 #include "StageRegistry.h"
@@ -1773,13 +1774,38 @@ TEST(PlanQueue, MajorBumpInABuildWithHistoryStartsAfterTheNewestMajor)
 }
 
 namespace {
+	/** A param test over the EngineQueue fixture: one arm per name and one chain stage per target, expanded. */
+	ForgeSettings MakeEngineParamTest(const std::vector<std::string>& armNames, const std::vector<uint64_t>& targets, const ParamTestStart& start = {})
+	{
+		ParamTestSettings paramTest;
+		paramTest.start = start;
+
+		for (uint64_t target : targets) {
+			ParamTestChainStage stage;
+			stage.stageName = ENGINE_QUEUE_STAGE;
+			stage.targetTotalTimesteps = target;
+			paramTest.chain.push_back(stage);
+		}
+
+		for (const std::string& armName : armNames) {
+			ParamTestArm arm;
+			arm.name = armName;
+			paramTest.arms.push_back(arm);
+		}
+
+		ForgeSettings settings = MakeEngineQueue({});
+		settings.paramTest = paramTest;
+		ExpandParamTest(settings);
+		return settings;
+	}
+
 	/** A temp build of the EngineQueue fixture agent with its own settings file. */
-	struct EngineQueueBuild {
+	struct EngineParamTestBuild {
 		fs::path root = RocketForgeTests::TestTempDir();
 		fs::path settingsPath = root / "forge_settings.json";
 		BuildStorage storage{ root / "Models", ENGINE_QUEUE_BUILD };
 
-		EngineQueueBuild() { RegisterEngineQueueFixtures(root / "Models", 2); }
+		EngineParamTestBuild() { RegisterEngineQueueFixtures(root / "Models", 2); }
 
 		/** Saves settings as the build's settings file, then runs them with progress recorded into it. */
 		RunResult Run(ForgeSettings& settings, const StageEvents& events = {}) const
@@ -1795,7 +1821,7 @@ namespace {
 			return RunTraining(settings, RunPersistence{ settingsPath }, events);
 		}
 
-		/** The settings file as the next run loads it; default settings when it fails to load. */
+		/** The settings file as the next run loads it; default settings (no param test) when it fails to load. */
 		ForgeSettings Reload() const { return LoadForgeSettings(settingsPath).value; }
 
 		std::string ParentOf(const std::string& segmentId) const
@@ -1814,6 +1840,441 @@ namespace {
 		};
 		return events;
 	}
+
+	std::optional<GGL::ModelOptimType> RecordedOptimType(const BuildStorage& storage, const std::string& segmentId)
+	{
+		const std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(segmentId);
+		if (!segment)
+			return std::nullopt;
+
+		const std::optional<RocketForge::TrainingSetupSnapshot> snapshot = RocketForge::LoadTrainingSetupSnapshot(TrainingSetupPath(storage, *segment));
+		if (!snapshot || !snapshot->agentSetup)
+			return std::nullopt;
+
+		return snapshot->agentSetup->optimType;
+	}
+
+	const std::vector<std::string> TWO_ARMS = { "arm-a", "arm-b" };
+	const std::vector<uint64_t> TWO_TARGETS = { ENGINE_QUEUE_ITERATION, ENGINE_QUEUE_ITERATION * 2 };
+}
+
+TEST(ParamTestRun, FreshArmsTrainTheWholeChainOnTheirOwnBranches)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	const RunResult result = build.Run(settings);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::set<std::string> expectedIds = { "v1.00", "v1.01", "v2.00", "v2.01" };
+	EXPECT_EQ(SegmentIds(build.storage), expectedIds);
+
+	struct Case {
+		std::string segmentId;
+		std::string armName;
+		std::string parentSegmentId;
+	};
+	const Case cases[] = {
+		{ "v1.00", "arm-a", "" },
+		{ "v1.01", "arm-a", "v1.00" },
+		{ "v2.00", "arm-b", "" },
+		{ "v2.01", "arm-b", "v2.00" },
+	};
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testCase.segmentId);
+		const std::optional<TrainingSegmentMetadata> segment = build.storage.LoadSegmentById(testCase.segmentId);
+		ASSERT_TRUE(segment);
+
+		ParamTestArm arm;
+		arm.name = testCase.armName;
+		EXPECT_EQ(segment->branchName, ParamTestBranchName(arm));
+		EXPECT_EQ(segment->parentSegmentId, testCase.parentSegmentId);
+		if (testCase.parentSegmentId.empty())
+			EXPECT_EQ(segment->startTimestep, 0u);
+	}
+
+	nlohmann::json saved;
+	std::ifstream(build.settingsPath) >> saved;
+	EXPECT_FALSE(saved.contains("stages"));
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	EXPECT_EQ(reloaded.paramTest->arms[0].segmentIds, (std::vector<std::string>{ "v1.00", "v1.01" }));
+	EXPECT_EQ(reloaded.paramTest->arms[1].segmentIds, (std::vector<std::string>{ "v2.00", "v2.01" }));
+}
+
+TEST(ParamTestRun, CompletedParamTestRerunsAsANoOp)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	ASSERT_EQ(build.Run(settings).status, RunStatus::Completed);
+	const std::set<std::string> afterFirstRun = SegmentIds(build.storage);
+
+	ForgeSettings rerun = build.Reload();
+	const RunResult result = build.Run(rerun);
+
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_EQ(SegmentIds(build.storage), afterFirstRun);
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	EXPECT_EQ(reloaded.paramTest->arms[1].segmentIds, (std::vector<std::string>{ "v2.00", "v2.01" }));
+}
+
+TEST(ParamTestBenchmarkSetup, RunWritesTheSetupWhenAPathIsGiven)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	const fs::path benchmarkPath = build.root / "benchmark_settings.json";
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+
+	RunPersistence persistence;
+	persistence.settingsPath = build.settingsPath;
+	persistence.paramTestBenchmarkSetupPath = benchmarkPath;
+	const RunResult result = RunTraining(settings, persistence);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_TRUE(result.benchmarkSetupWritten);
+	EXPECT_TRUE(result.benchmarkSetupError.empty()) << result.benchmarkSetupError;
+
+	const ModelBenchmarkSettingsLoadResult loaded = LoadModelBenchmarkSettings(benchmarkPath);
+	ASSERT_TRUE(loaded.ok);
+	ASSERT_EQ(loaded.value.selectedModels.size(), size_t(2));
+	EXPECT_EQ(loaded.value.selectedModels[0].sourceLabel, "arm-a");
+	EXPECT_EQ(loaded.value.selectedModels[0].versionId, "v1.01");
+	EXPECT_EQ(loaded.value.selectedModels[1].sourceLabel, "arm-b");
+	EXPECT_EQ(loaded.value.selectedModels[1].versionId, "v2.01");
+}
+
+TEST(ParamTestBenchmarkSetup, RunWritesNothingWithoutAPath)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	ASSERT_EQ(build.Run(settings).status, RunStatus::Completed);
+
+	// Building the setup marks segments eligible, so an untouched flag shows it never ran.
+	for (const TrainingSegmentMetadata& segment : build.storage.ListSegments())
+		EXPECT_FALSE(segment.eligibleBenchmark) << segment.segmentId;
+}
+
+TEST(ParamTestBenchmarkSetup, RunStaysCompletedWhenTheSetupCannotBeWritten)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	const fs::path benchmarkPath = build.root / "benchmark_settings.json";
+	std::ofstream(benchmarkPath) << "this is not json";
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+
+	RunPersistence persistence;
+	persistence.settingsPath = build.settingsPath;
+	persistence.paramTestBenchmarkSetupPath = benchmarkPath;
+	const RunResult result = RunTraining(settings, persistence);
+
+	EXPECT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_FALSE(result.benchmarkSetupWritten);
+	EXPECT_NE(result.benchmarkSetupError.find("could not read the existing"), std::string::npos) << result.benchmarkSetupError;
+}
+
+TEST(ParamTestBenchmarkSetup, RunLeavesTheSetupAloneWhenNoArmFinished)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	const fs::path benchmarkPath = build.root / "benchmark_settings.json";
+	ForgeSettings settings = MakeEngineParamTest({ "arm-a" }, TWO_TARGETS);
+
+	RunPersistence persistence;
+	persistence.settingsPath = build.settingsPath;
+	persistence.paramTestBenchmarkSetupPath = benchmarkPath;
+	const RunResult result = RunTraining(settings, persistence, OnStageStarted(0, [] { RequestSkipStage(); }));
+
+	EXPECT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_FALSE(result.benchmarkSetupWritten);
+	EXPECT_NE(result.benchmarkSetupError.find("no arm has finished"), std::string::npos) << result.benchmarkSetupError;
+	EXPECT_FALSE(fs::exists(benchmarkPath));
+}
+
+TEST(ParamTestRun, AddedArmTrainsAlone)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	ASSERT_EQ(build.Run(settings).status, RunStatus::Completed);
+	std::set<std::string> expectedIds = SegmentIds(build.storage);
+
+	ForgeSettings extended = build.Reload();
+	ASSERT_TRUE(extended.paramTest);
+	ParamTestArm addedArm;
+	addedArm.name = "arm-c";
+	extended.paramTest->arms.push_back(addedArm);
+	ExpandParamTest(extended);
+
+	const RunResult result = build.Run(extended);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	expectedIds.insert({ "v3.00", "v3.01" });
+	EXPECT_EQ(SegmentIds(build.storage), expectedIds);
+}
+
+TEST(ParamTestRun, ArmsFromASegmentStayInItsMajor)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ASSERT_EQ(TrainNewSegment(build.storage, build.root / "seed_settings.json"), "v1.00");
+
+	ParamTestStart start;
+	start.mode = ParamTestStart::Mode::Segment;
+	start.sourceStage = ENGINE_QUEUE_STAGE;
+	start.sourceSegmentId = "v1.00";
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, { ENGINE_QUEUE_ITERATION * 2, ENGINE_QUEUE_ITERATION * 3 }, start);
+
+	const RunResult result = build.Run(settings);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::set<std::string> expectedIds = { "v1.00", "v1.01", "v1.02", "v1.03", "v1.04" };
+	EXPECT_EQ(SegmentIds(build.storage), expectedIds);
+	EXPECT_EQ(build.ParentOf("v1.01"), "v1.00");
+	EXPECT_EQ(build.ParentOf("v1.02"), "v1.01");
+	EXPECT_EQ(build.ParentOf("v1.03"), "v1.00");
+	EXPECT_EQ(build.ParentOf("v1.04"), "v1.03");
+}
+
+TEST(ParamTestRun, StopInTheSecondArmResumesWhereItStopped)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	ASSERT_EQ(build.Run(settings, OnStageStarted(2, [] { RequestStop(); })).status, RunStatus::Stopped);
+
+	ForgeSettings resumed = build.Reload();
+	ASSERT_TRUE(resumed.paramTest);
+	const std::string stoppedSegmentId = resumed.paramTest->arms[1].segmentIds[0];
+	EXPECT_EQ(stoppedSegmentId, "v2.00");
+
+	const RunResult result = build.Run(resumed);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::set<std::string> expectedIds = { "v1.00", "v1.01", "v2.00", "v2.01" };
+	EXPECT_EQ(SegmentIds(build.storage), expectedIds);
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	EXPECT_EQ(reloaded.paramTest->arms[1].segmentIds, (std::vector<std::string>{ stoppedSegmentId, "v2.01" }));
+}
+
+TEST(ParamTestRun, SkipAbandonsTheArmAndMovesToTheNext)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+
+	StageEvents events = OnStageStarted(0, [] { RequestSkipStage(); });
+	std::vector<std::pair<int, std::string>> skips;
+	events.onStageSkipped = [&skips](int index, const std::string& message) { skips.emplace_back(index, message); };
+
+	const RunResult result = build.Run(settings, events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::vector<std::pair<int, std::string>> expectedSkips = { { 0, "Arm 'arm-a' abandoned." } };
+	EXPECT_EQ(skips, expectedSkips);
+
+	ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	const ParamTestArm& abandoned = reloaded.paramTest->arms[0];
+	EXPECT_TRUE(abandoned.skipped);
+	EXPECT_EQ(abandoned.segmentIds, (std::vector<std::string>{ "v1.00", "" }));
+	EXPECT_EQ(reloaded.paramTest->arms[1].segmentIds, (std::vector<std::string>{ "v2.00", "v2.01" }));
+
+	const std::set<std::string> afterFirstRun = SegmentIds(build.storage);
+	ASSERT_EQ(build.Run(reloaded).status, RunStatus::Completed);
+	EXPECT_EQ(SegmentIds(build.storage), afterFirstRun);
+
+	const ForgeSettings rerun = build.Reload();
+	ASSERT_TRUE(rerun.paramTest);
+	EXPECT_TRUE(rerun.paramTest->arms[0].skipped);
+}
+
+TEST(ParamTestRun, SkipBetweenStagesAbandonsTheArm)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+
+	StageEvents events;
+	events.onStageCompleted = [](int index) {
+		if (index == 0)
+			RequestSkipStage();
+	};
+	std::vector<std::pair<int, std::string>> skips;
+	events.onStageSkipped = [&skips](int index, const std::string& message) { skips.emplace_back(index, message); };
+
+	const RunResult result = build.Run(settings, events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::vector<std::pair<int, std::string>> expectedSkips = { { 1, "Arm 'arm-a' abandoned." } };
+	EXPECT_EQ(skips, expectedSkips);
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	EXPECT_TRUE(reloaded.paramTest->arms[0].skipped);
+	EXPECT_EQ(reloaded.paramTest->arms[0].segmentIds, (std::vector<std::string>{ "v1.00", "" }));
+	EXPECT_FALSE(reloaded.paramTest->arms[1].skipped);
+	EXPECT_EQ(reloaded.paramTest->arms[1].segmentIds, (std::vector<std::string>{ "v2.00", "v2.01" }));
+}
+
+TEST(ParamTestRun, SkipAfterTheFinalStageReachedItsTargetKeepsTheArm)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest({ "arm-a" }, TWO_TARGETS);
+
+	// One iteration reaches the final target, so the skip arrives once the arm is already complete.
+	StageEvents events = OnStageStarted(1, [] { RequestSkipStage(); });
+	std::vector<int> completed;
+	events.onStageCompleted = [&completed](int index) { completed.push_back(index); };
+
+	const RunResult result = build.Run(settings, events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_EQ(completed, (std::vector<int>{ 0, 1 }));
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	EXPECT_FALSE(reloaded.paramTest->arms[0].skipped);
+	EXPECT_EQ(reloaded.paramTest->arms[0].segmentIds, (std::vector<std::string>{ "v1.00", "v1.01" }));
+}
+
+TEST(ParamTestRun, ResetOneArmTrainsItAgainWithNewIds)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	ASSERT_EQ(build.Run(settings).status, RunStatus::Completed);
+
+	ForgeSettings reset = build.Reload();
+	ASSERT_TRUE(ResetParamTestProgress(reset, "arm-a"));
+	const RunResult result = build.Run(reset);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::set<std::string> expectedIds = { "v1.00", "v1.01", "v2.00", "v2.01", "v3.00", "v3.01" };
+	EXPECT_EQ(SegmentIds(build.storage), expectedIds);
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	EXPECT_EQ(reloaded.paramTest->arms[0].segmentIds, (std::vector<std::string>{ "v3.00", "v3.01" }));
+	EXPECT_EQ(reloaded.paramTest->arms[1].segmentIds, (std::vector<std::string>{ "v2.00", "v2.01" }));
+}
+
+TEST(ParamTestRun, EachArmSeesOnlyItsOwnLineage)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	ASSERT_EQ(build.Run(settings).status, RunStatus::Completed);
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	const std::vector<std::string>& firstArmIds = reloaded.paramTest->arms[0].segmentIds;
+
+	// The parent chain is what feeds a segment's opponent pool and skill benchmarks.
+	std::vector<std::string> lineage;
+	for (std::string id = LatestArmSegmentId(reloaded.paramTest->arms[1]); !id.empty(); id = build.ParentOf(id)) {
+		ASSERT_LT(lineage.size(), 8u) << "parent chain does not end";
+		lineage.push_back(id);
+	}
+
+	EXPECT_EQ(lineage, (std::vector<std::string>{ "v2.01", "v2.00" }));
+	for (const std::string& id : lineage)
+		EXPECT_EQ(std::find(firstArmIds.begin(), firstArmIds.end(), id), firstArmIds.end()) << id;
+}
+
+TEST(ParamTestRun, ExtendedChainTrainsOnlyTheNewStage)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings settings = MakeEngineParamTest(TWO_ARMS, TWO_TARGETS);
+	ASSERT_EQ(build.Run(settings).status, RunStatus::Completed);
+	const std::set<std::string> before = SegmentIds(build.storage);
+
+	ForgeSettings extended = build.Reload();
+	ASSERT_TRUE(extended.paramTest);
+	ParamTestChainStage lastStage;
+	lastStage.stageName = ENGINE_QUEUE_STAGE;
+	lastStage.targetTotalTimesteps = ENGINE_QUEUE_ITERATION * 3;
+	extended.paramTest->chain.push_back(lastStage);
+	ExpandParamTest(extended);
+
+	const RunResult result = build.Run(extended);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_EQ(SegmentIds(build.storage).size(), before.size() + 2);
+
+	const ForgeSettings reloaded = build.Reload();
+	ASSERT_TRUE(reloaded.paramTest);
+	for (const ParamTestArm& arm : reloaded.paramTest->arms) {
+		SCOPED_TRACE(arm.name);
+		ASSERT_EQ(arm.segmentIds.size(), 3u);
+		EXPECT_FALSE(before.count(arm.segmentIds[2]));
+		EXPECT_EQ(build.ParentOf(arm.segmentIds[2]), arm.segmentIds[1]);
+	}
+}
+
+TEST(ParamTestRun, OptimizerArmResumesWithoutASetupMismatch)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+
+	// The first stage needs two iterations, so the resumed run continues the stopped segment and compares its saved setup.
+	ForgeSettings settings = MakeEngineParamTest({ "muon" }, { ENGINE_QUEUE_ITERATION * 2, ENGINE_QUEUE_ITERATION * 3 });
+	StageParameterOverride optimizer;
+	optimizer.kind = StageParameterOverrideKind::Hyperparameter;
+	optimizer.group = "Training";
+	optimizer.name = "Optimizer Type";
+	optimizer.value = "MUON";
+	settings.paramTest->arms[0].parameterOverrides = { optimizer };
+	ExpandParamTest(settings);
+
+	ASSERT_EQ(build.Run(settings, OnStageStarted(0, [] { RequestStop(); })).status, RunStatus::Stopped);
+
+	ForgeSettings resumed = build.Reload();
+	const RunResult result = build.Run(resumed);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::set<std::string> ids = SegmentIds(build.storage);
+	EXPECT_EQ(ids.size(), 2u);
+	for (const std::string& id : ids)
+		EXPECT_EQ(RecordedOptimType(build.storage, id), std::optional<GGL::ModelOptimType>(GGL::ModelOptimType::MUON)) << id;
 }
 
 TEST(QueueReset, MatchesAQueueThatJustCompleted)
@@ -1821,7 +2282,7 @@ TEST(QueueReset, MatchesAQueueThatJustCompleted)
 	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
 
 	const TorchThreadCountGuard threadCountGuard;
-	const EngineQueueBuild build;
+	const EngineParamTestBuild build;
 	ForgeSettings queue = MakeEngineQueue({ MakeEngineQueueStage(ENGINE_QUEUE_ITERATION), MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 3) });
 	ASSERT_EQ(build.Run(queue, OnStageStarted(1, [] { RequestStop(); })).status, RunStatus::Stopped);
 
@@ -1847,7 +2308,7 @@ TEST(QueueReset, CompletedQueueKeepsTheBranchItWasGiven)
 	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
 
 	const TorchThreadCountGuard threadCountGuard;
-	const EngineQueueBuild build;
+	const EngineParamTestBuild build;
 	StageSettings first = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
 	first.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
 	first.branchName = "experiment";

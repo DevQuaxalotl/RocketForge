@@ -31,15 +31,15 @@ Some rules apply to all of them:
 
 ## Presets
 
-A preset is one complete training setup for an agent: the build, the global switches, and a stage queue.
+A preset is one complete training setup for an agent: the build, the global switches, and either a stage queue or a param test.
 The agent's own `forge_settings.json` is the preset named `main`.
 Every other preset is a file in the agent's `presets/` folder, and the file name without `.json` is its name.
 A preset name uses letters, digits, spaces, `_`, `-` and `.`, and can't be empty, `.` or `..`, or end in `.json`.
-All presets use the format described under `forge_settings.json` below, so a preset is a copy of a queue file under another name.
+All presets use the format described under `forge_settings.json` below, so a queue preset is a copy of a queue file under another name.
 `list presets` prints the names, and `--preset <name>` picks one in every command that reads a settings file.
 
 Only `main` is created from the example template on first run; a preset file is always written by you or by the GUI.
-Each preset records its own progress, so a queue resumes from its own file.
+Each preset records its own progress, so a queue or param test resumes from its own file.
 `--preset` defaults to the preset last selected in the GUI, kept per agent under `selectedPresets` in `forge_app_state.json`
 (`{ "selectedPresets": { "example-agent": "optimizer-test" } }`), and to `main` when none is selected or its file is gone.
 
@@ -82,11 +82,12 @@ A minimal two-stage queue (the file takes no comments, so the notes follow the b
 
 | Field | Meaning | Allowed values | Default | Values from |
 |---|---|---|---|---|
-| `schemaVersion` | File format version. `1` is a plain queue; `2` is required once the file has a stage with `startsNewChain`, and the trainer saves a file as the lowest version that fits it. | `1`, `2` | `2` | |
+| `schemaVersion` | File format version. `1` is a plain queue; `2` is required once the file has a `paramTest` or a stage with `startsNewChain`, and the trainer saves a file as the lowest version that fits it. | `1`, `2` | `2` | |
 | `agentName` | Agent the queue trains. | A registered agent | none (required) | `list agents` |
 | `buildName` | Build the queue trains. | Any build name; empty is not allowed | `V1` | `list builds` |
 | `globals` | Switches for the whole queue. | Object, below | see below | |
-| `stages` | The queue, run in order. | At least one stage object | none (required) | |
+| `stages` | The queue, run in order. A param-test file has none. | At least one stage object | none (required for a queue) | |
+| `paramTest` | A shared stage chain trained once per arm, instead of a queue. A file holds `stages` or `paramTest`, not both. | Object, [below](#paramtest) | none | |
 
 ### `globals`
 
@@ -137,6 +138,70 @@ The first entry starts the queue's first chain from its own `bootstrap`, and an 
 `continueExisting` and `loadFromOtherStage` check that their ids are present before anything runs.
 A `branchMode` of `continueSelected` or `createNew` needs a non-empty `branchName`.
 On an entry with `startsNewChain`, `bootstrap` is honored exactly as on the first entry.
+
+### `paramTest`
+
+A param test trains one stage chain once per arm, and the arms differ only by their overrides;
+[Param testing](../Features/ParamTesting.md) explains the terms and the workflow.
+The runner turns it into an ordinary queue (arm 1's chain, then arm 2's, and so on) and runs that,
+so each arm trains on its own branch and starts its own chain.
+
+```json
+{
+  "schemaVersion": 2,
+  "agentName": "example-agent",
+  "buildName": "OptimizerTest",
+  "paramTest": {
+    "start": { "mode": "new" },
+    "chain": [
+      { "stageName": "example-ball-chase", "targetTotalTimesteps": 100000000 },
+      { "stageName": "example-basic-score", "targetTotalTimesteps": 300000000 }
+    ],
+    "arms": [
+      { "name": "baseline" },
+      {
+        "name": "muon",
+        "parameterOverrides": [
+          { "kind": "hyperparameter", "group": "Training", "name": "Optimizer Type", "value": "MUON" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+| Field | Meaning | Allowed values | Default | Values from |
+|---|---|---|---|---|
+| `start.mode` | How every arm begins. `new` trains each arm from a fresh model; `segment` branches each arm off one saved segment. | `new`, `segment` | `new` | |
+| `start.sourceStage` | Stage of the start segment; required by `segment`. | A registered stage | empty | `list stages` |
+| `start.sourceSegmentId` | The start segment; required by `segment`. It must exist, have a checkpoint, and have been trained as `sourceStage`. | Segment id | empty | `list segments` |
+| `chain[]` | The stages every arm trains, in order. At least one. | Chain stage objects | none (required) | |
+| `arms[]` | The arms. At least one. | Arm objects, below | none (required) | |
+
+A chain stage takes `stageName`, `targetTotalTimesteps`, `warmStartPolicy`, `warmStartIterations`, `staticOpponentsEnabled`, `notes` and `parameterOverrides`,
+with the meanings and defaults of the same fields under [`stages[]`](#stages).
+Its targets must increase down the chain, and with `start.mode` `segment` the first target must exceed the start segment's timesteps.
+The keys the expansion sets itself (`branchName`, `bootstrap`, `versionIncrement`, `versionOverride`, `createdSegmentId`, `startsNewChain`) are errors in a chain stage.
+
+| Arm field | Meaning | Allowed values | Default |
+|---|---|---|---|
+| `name` | The arm's label, its branch name (sanitized like a build folder) and its label in the benchmark. Must be unique and, with a start segment, not `start`. | Non-empty text | none (required) |
+| `notes` | Saved into the notes of each segment the arm creates. | Text | empty |
+| `parameterOverrides` | Overrides for this arm. | Array of `{ kind, group, name, value }` | none |
+| `segmentIds` | Runner bookkeeping: the segment each chain stage created, one slot per chain stage. | Segment ids, empty for a stage not yet run | none |
+| `skipped` | Runner bookkeeping: set when you abandon the arm with `S`; a skipped arm is left out of the run. | `true`, `false` | `false` |
+
+Layering and versions:
+
+- **Overrides layer in this order:** the stage's own defaults, then the chain stage's `parameterOverrides`, then the arm's.
+  An arm override replaces a chain override that targets the same `kind`, `group` and `name`.
+- **Branches:** every arm trains on the branch named after it, so its checkpoints never mix with another arm's.
+- **Versions:** with `start.mode` `new`, each arm's first segment starts a new major (`v1.00`, `v2.00`, ...)
+  and the arm's later chain stages take the next minor numbers (`v1.01`, ...).
+  With `start.mode` `segment`, each arm branches off the start segment inside its major and takes the next minor numbers.
+- **Resuming:** the runner writes `segmentIds` as stages are created, so running again continues the unfinished arms.
+  `reset-progress [--arm <name>]` clears the slots, and `train` refuses a file whose recorded segments no longer exist in the build.
+- **Notes:** each segment's notes carry the chain stage's notes, the arm name and notes, the start, and the arm's effective overrides.
 
 ## `forge_debug_settings.json`
 
@@ -352,8 +417,9 @@ Training fails when no entry can be resolved.
 - Every command that resolves a default agent or preset reads `forge_app_state.json`; none writes it.
 - `debug` reads `forge_debug_settings.json`, and `static_opponents.json` for `--opponent`.
 - `model-benchmark` reads `forge_model_benchmark_settings.json`.
-- `build-info`, `sync-manifest` and `merge-segment-ids` read the preset's settings file for the build and its queue.
+- `build-info`, `sync-manifest` and `merge-segment-ids` read the preset's settings file for the build and its queue or param test.
   `models-path` takes no `--preset` and reads no settings file, and `settings-path` only prints the preset's settings file path.
-  `merge-segment-ids --from <path>` copies the `createdSegmentId` values of a remote run's copy of the file into the local file
+  `merge-segment-ids --from <path>` copies the `createdSegmentId` values (a param test's `segmentIds` and `skipped` flags by arm name) of a remote run's copy of the file into the local file
   and leaves your other edits alone.
+- `param-test benchmark-setup`, and `train` when a param test completes, write `forge_model_benchmark_settings.json`.
 - The model and build folders themselves are described in `CLAUDE.md` under "Model / Build Storage".

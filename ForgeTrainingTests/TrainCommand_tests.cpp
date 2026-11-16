@@ -3,6 +3,7 @@
 #include "Cli/CliErrors.h"
 #include "Commands/Commands.h"
 #include "Commands/TrainCommand.h"
+#include "ParamTesting/ParamTestExpansion.h"
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
 
@@ -35,6 +36,147 @@ namespace {
 
 		return loaded;
 	}
+
+	ParamTestArm MakeArm(const std::string& name)
+	{
+		ParamTestArm arm;
+		arm.name = name;
+		return arm;
+	}
+
+	/** Two chain stages, ball-chase then basic-score, starting new; arms as given, expanded into stages. */
+	ForgeSettings MakeParamTestSettings(const std::vector<ParamTestArm>& arms)
+	{
+		ForgeSettings settings;
+		settings.agentName = "test-agent";
+
+		ParamTestSettings paramTest;
+		paramTest.chain = { { "ball-chase", 1000 }, { "basic-score", 2000 } };
+		paramTest.arms = arms;
+		settings.paramTest = paramTest;
+
+		ExpandParamTest(settings);
+		return settings;
+	}
+
+	/** One fresh plan entry per expanded stage: each arm a new major, each later stage from the one before it. */
+	std::vector<QueuePlanEntry> MakeFreshPlan(const ForgeSettings& settings)
+	{
+		std::vector<QueuePlanEntry> plan;
+		for (size_t i = 0; i < settings.stages.size(); ++i) {
+			const ParamTestOrigin origin = *settings.stages[i].paramTestOrigin;
+			const std::string major = std::to_string(plan.size() / 2 + 1);
+
+			QueuePlanEntry entry;
+			entry.stageIndex = i;
+			entry.stageName = settings.stages[i].stageName;
+			entry.kind = ActionKind::StartNew;
+			entry.segmentId = "v" + major + ".0" + std::to_string(origin.chainIndex);
+
+			if (origin.chainIndex > 0) {
+				entry.sourceStage = plan.back().stageName;
+				entry.sourceSegmentId = plan.back().segmentId;
+			}
+
+			plan.push_back(entry);
+		}
+
+		return plan;
+	}
+
+}
+
+TEST(TrainCommand, ParamTestPreviewPrintsOneBlockPerArm)
+{
+	const ForgeSettings settings = MakeParamTestSettings({ MakeArm("baseline"), MakeArm("wide") });
+
+	EXPECT_EQ(
+		FormatParamTestPlan(settings, MakeFreshPlan(settings)),
+		"Param test: 2 arms x 2 stages, start: new\n"
+		"Arm baseline  (branch baseline)\n"
+		"  1. ball-chase  new v1.00\n"
+		"  2. basic-score  new v1.01 from ball-chase v1.00\n"
+		"Arm wide  (branch wide)\n"
+		"  1. ball-chase  new v2.00\n"
+		"  2. basic-score  new v2.01 from ball-chase v2.00\n");
+}
+
+TEST(TrainCommand, ParamTestPreviewShowsSkippedArms)
+{
+	ParamTestArm skipped = MakeArm("bf16");
+	skipped.skipped = true;
+
+	ForgeSettings settings = MakeParamTestSettings({ skipped, MakeArm("baseline") });
+	settings.paramTest->start.mode = ParamTestStart::Mode::Segment;
+	settings.paramTest->start.sourceStage = "warm-up";
+	settings.paramTest->start.sourceSegmentId = "v1.03";
+
+	EXPECT_EQ(
+		FormatParamTestPlan(settings, MakeFreshPlan(settings)),
+		"Param test: 2 arms x 2 stages, start: v1.03 (warm-up)\n"
+		"Arm bf16  (branch bf16)  skipped\n"
+		"Arm baseline  (branch baseline)\n"
+		"  1. ball-chase  new v1.00\n"
+		"  2. basic-score  new v1.01 from ball-chase v1.00\n");
+}
+
+TEST(TrainCommand, ParamTestPreviewShowsArmOverrides)
+{
+	ParamTestArm muon = MakeArm("muon");
+	muon.parameterOverrides = {
+		{ StageParameterOverrideKind::Hyperparameter, "Training", "Optimizer Type", "MUON" },
+		{ StageParameterOverrideKind::RewardWeight, "", "TouchBall", "0.5" },
+	};
+
+	const ForgeSettings settings = MakeParamTestSettings({ muon });
+	const std::string text = FormatParamTestPlan(settings, MakeFreshPlan(settings));
+
+	EXPECT_NE(text.find("Arm muon  (branch muon)  overrides: Training / Optimizer Type = MUON, Reward / TouchBall = 0.5\n"), std::string::npos)
+		<< text;
+}
+
+TEST(TrainCommand, ParamTestResultsNameEachArmsFinalSegment)
+{
+	ParamTestArm skipped = MakeArm("bf16");
+	skipped.skipped = true;
+
+	ForgeSettings settings = MakeParamTestSettings({ MakeArm("baseline"), MakeArm("wide"), skipped });
+	settings.stages[0].createdSegmentId = "v1.00";
+	settings.stages[1].createdSegmentId = "v1.01";
+	settings.stages[2].createdSegmentId = "v2.00";
+
+	RunResult written;
+	written.benchmarkSetupWritten = true;
+
+	RunResult failed;
+	failed.benchmarkSetupError = "disk full";
+
+	const std::filesystem::path benchmarkPath = "bench.json";
+	const std::string arms = "baseline: v1.01\nwide: not finished\nbf16: skipped\n";
+
+	EXPECT_EQ(FormatParamTestResults(settings, written, benchmarkPath), arms + "Model Benchmark setup written to bench.json\n");
+	EXPECT_EQ(FormatParamTestResults(settings, failed, benchmarkPath), arms + "Model Benchmark setup not written: disk full\n");
+}
+
+TEST(TrainCommand, OneOffStageRunDropsTheParamTest)
+{
+	const ForgeSettings loaded = MakeParamTestSettings({ MakeArm("baseline"), MakeArm("wide") });
+
+	const TrainRequest request = BuildTrainRequest(ParseTrainArgs({ "--stage", "s" }), loaded, SETTINGS_PATH);
+
+	EXPECT_FALSE(request.settings.paramTest.has_value());
+	ASSERT_EQ(request.settings.stages.size(), 1u);
+	EXPECT_EQ(request.settings.stages[0].stageName, "s");
+	EXPECT_TRUE(request.persistence.paramTestBenchmarkSetupPath.empty());
+}
+
+TEST(TrainCommand, ParamTestRequestWritesTheBenchmarkSetup)
+{
+	const TrainRequest paramTest = BuildTrainRequest(ParseTrainArgs({}), MakeParamTestSettings({ MakeArm("baseline") }), SETTINGS_PATH);
+	const TrainRequest queue = BuildTrainRequest(ParseTrainArgs({}), MakeLoadedSettings(), SETTINGS_PATH);
+
+	EXPECT_FALSE(paramTest.persistence.paramTestBenchmarkSetupPath.empty());
+	EXPECT_TRUE(queue.persistence.paramTestBenchmarkSetupPath.empty());
 }
 
 TEST(TrainCommand, QueueRunKeepsOverridesOutOfPersistedGlobals)

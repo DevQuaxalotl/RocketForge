@@ -235,6 +235,12 @@
                <property name="popupMode"><enum>QToolButton::InstantPopup</enum></property>
               </widget>
              </item>
+             <item>
+              <widget class="QLabel" name="paramTestNoticeLabel">
+               <property name="visible"><bool>false</bool></property>
+               <property name="text"><string>Param test: read-only here. Edit it in the Param Testing tab.</string></property>
+              </widget>
+             </item>
             </layout>
            </item>
 

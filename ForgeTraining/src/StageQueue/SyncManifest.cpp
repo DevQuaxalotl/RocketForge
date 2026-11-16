@@ -1,4 +1,5 @@
 #include "SyncManifest.h"
+#include "ParamTesting/ParamTestExpansion.h"
 #include "Storage/BuildStorage.h"
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 
@@ -126,6 +127,15 @@ namespace RocketForgeTraining {
 
 	int MergeRecordedSegmentIds(ForgeSettings& local, const ForgeSettings& remote)
 	{
+		if (local.paramTest.has_value() != remote.paramTest.has_value())
+			return 0;
+
+		if (local.paramTest.has_value()) {
+			const int adopted = AdoptRecordedParamTestProgress(*local.paramTest, *remote.paramTest, ArmProgressAdoption::RecordedOnly);
+			ExpandParamTest(local);
+			return adopted;
+		}
+
 		int updated = 0;
 		const size_t sharedCount = std::min(local.stages.size(), remote.stages.size());
 

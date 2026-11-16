@@ -169,7 +169,8 @@ namespace {
 
 		PrintResolved(cerr, { { "agent", agentName }, { "preset", presetName }, { "build", buildName } });
 
-		if (settings.stages.empty())
+		// A param test with every arm skipped expands to no entries, yet its recorded segments still sync.
+		if (settings.stages.empty() && !settings.paramTest.has_value())
 			throw CliRuntimeError("the stage queue for '" + agentName + "' is empty");
 
 		BuildStorage storage(ResolveAgentModelsFolder(agentName), buildName);
@@ -251,8 +252,8 @@ namespace {
 		"Usage: ForgeConsoleTrainer sync-manifest [options]\n"
 		"\n"
 		"Prints an rclone filter list on stdout of the files a preset's run needs (for push, pull and pod seed):\n"
-		"the preset's own settings file, build and segment metadata, every segment of the stage queue,\n"
-		"their pools, and the static opponents.\n"
+		"the preset's own settings file, build and segment metadata, every segment of the stage queue\n"
+		"or of every param-test arm (skipped arms included), their pools, and the static opponents.\n"
 		"\n"
 		"Options:\n"
 		"  --agent <name>        Agent (default: the GUI-selected agent, else example-agent)\n"
@@ -269,6 +270,8 @@ namespace {
 		"\n"
 		"Copies the segment ids recorded in another copy of a preset's settings (a remote run's)\n"
 		"into the local preset's settings file, keeping every other local edit.\n"
+		"A queue adopts ids entry by entry; a param test adopts each arm's ids and skipped flag by arm name.\n"
+		"A queue and a param test adopt nothing from each other.\n"
 		"\n"
 		"Options:\n"
 		"  --from <path>     Settings file whose recorded segment ids are adopted (required)\n"

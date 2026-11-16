@@ -1,6 +1,7 @@
 #include "ForgeSettings.h"
 #include "AgentModelPaths.h"
 #include "AppStateFile.h"
+#include "ParamTesting/ParamTestExpansion.h"
 
 #include <nlohmann/json.hpp>
 #include <ForgeDebugger.h>
@@ -98,7 +99,7 @@ namespace RocketForgeTraining {
 		if (ar.IsLoading() && createdSegmentId.empty())
 			ar.Field("createdVersionId", createdSegmentId);
 
-		// NOTE: agentSetupOverride is transient GUI state and is intentionally not serialized.
+		// NOTE: agentSetupOverride and paramTestOrigin are transient and intentionally not serialized.
 	}
 
 	void GlobalSettings::Serialize(GGL::JsonArchive& ar) {
@@ -251,7 +252,7 @@ namespace RocketForgeTraining {
 		const bool usesNewChain = std::any_of(
 			settings.stages.begin(), settings.stages.end(), [](const StageSettings& stage) { return stage.startsNewChain; });
 
-		return usesNewChain ? 2 : 1;
+		return settings.paramTest.has_value() || usesNewChain ? 2 : 1;
 	}
 
 	void ForgeSettings::Serialize(GGL::JsonArchive& ar) {
@@ -266,12 +267,29 @@ namespace RocketForgeTraining {
 		ar.Field("buildName", buildName, std::string(GGL::DEFAULT_BUILD_NAME));
 		ar.Field("globals", globals);
 
-		ar.Field("stages", stages);
+		// A param-test file is a different document from a queue: it never carries stages.
+		if (ar.IsLoading() || !paramTest.has_value())
+			ar.Field("stages", stages);
+
+		if (paramTest.has_value() || ar.Contains("paramTest"))
+			ar.Field("paramTest", paramTest);
 	}
 
 	ForgeSettingsLoadResult LoadForgeSettings(const fs::path& path) {
-		return GGL::JsonLoadFromFileWithSchema<ForgeSettings>(
+		ForgeSettingsLoadResult result = GGL::JsonLoadFromFileWithSchema<ForgeSettings>(
 			path, "schemaVersion", kForgeSettingsMinSchemaVersion, kForgeSettingsSchemaVersion);
+
+		if (!result.ok)
+			return result;
+
+		if (!result.value.stages.empty() && result.value.paramTest.has_value()) {
+			result.ok = false;
+			result.errors.push_back("a preset holds either stages or paramTest, not both");
+			return result;
+		}
+
+		ExpandParamTest(result.value);
+		return result;
 	}
 
 	fs::path GetDefaultModelBenchmarkSettingsPath() {

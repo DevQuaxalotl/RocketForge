@@ -11,7 +11,7 @@
 /**
  * TrainingWorker
  *
- * Runs the stage queue (RocketForgeTraining::RunTraining) on a background QThread so the UI stays responsive.
+ * Runs a preset's stage queue or param test (RocketForgeTraining::RunTraining) on a background QThread so the UI stays responsive.
  * Training output reaches the GUI through the std::cout capture, not through this worker.
  * RequestStop and RequestSkipStage are thread-safe and are called directly from the UI thread,
  * because the worker thread is blocked inside RunTraining and would not process a queued call.
@@ -46,8 +46,11 @@ public slots:
     void RequestSkipStage();
 
 signals:
-    /** The queue ended without error. A stopped run emits StopAcknowledged first. */
+    /** The queue ended without error. A stopped run emits StopAcknowledged first, and a completed one Completed. */
     void Finished();
+
+    /** Every stage reached its target. For a param test, says whether its Model Benchmark setup was written, and why not. */
+    void Completed(bool benchmarkSetupWritten, QString benchmarkSetupError);
 
     void StopAcknowledged();
 

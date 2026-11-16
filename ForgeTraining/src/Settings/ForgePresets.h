@@ -41,7 +41,7 @@ namespace RocketForgeTraining {
 	/** SaveSelectedPreset over the repo's forge_app_state.json. */
 	void SaveSelectedPreset(const std::string& agentName, const std::string& presetName);
 
-	/** Clears a preset's recorded progress. */
+	/** Clears a preset's recorded progress, whichever kind it is. */
 	void ClearPresetProgress(ForgeSettings& settings);
 
 	/**

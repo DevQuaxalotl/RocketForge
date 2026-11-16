@@ -107,6 +107,7 @@ namespace RocketForgeTraining {
 	/**
 	 * Every segment id a queue run may read or write, deduplicated:
 	 * ids the settings name, continue and skip targets, StartNew sources,
+	 * every id recorded on a param-test arm (skipped arms included),
 	 * and the id each not-yet-created segment would receive, as planned by PlanQueue.
 	 **/
 	std::vector<std::string> ResolveQueueSegmentIds(
@@ -150,7 +151,8 @@ namespace RocketForgeTraining {
 
 	/**
 	 * Runs a queue of stages defined by ForgeSettings. Settings are mutated in place
-	 * (created segment IDs written, skip-rewritten targets) and saved through persistence after each mutation.
+	 * (created segment IDs written, skip-rewritten targets, and for a param test each arm's progress and skipped flag)
+	 * and saved through persistence after each mutation.
 	 */
 	RunResult RunStageQueue(ForgeSettings& settings, const RunPersistence& persistence, const StageEvents& events);
 }

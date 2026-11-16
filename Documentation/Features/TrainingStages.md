@@ -217,3 +217,8 @@ Before you use a sine schedule, consider the following behavior:
   so a stage that starts partway through a build also starts partway through the cycle.
 - **A sine schedule always swings back up.**
   For a one-way anneal that starts high and decays to a floor, use a ramp instead.
+
+## Param testing
+
+To compare setups for your stages on equal terms, such as two optimizers or two weights for one reward,
+train them side by side in a [param test](ParamTesting.md).

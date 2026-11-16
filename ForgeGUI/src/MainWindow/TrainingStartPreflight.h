@@ -6,6 +6,8 @@
 #include <StageQueue/StageQueueRunner.h>
 
 #include <filesystem>
+#include <string>
+#include <vector>
 
 class QWidget;
 namespace RocketForgeTraining { class BuildStorage; }
@@ -18,6 +20,9 @@ namespace ForgeGUI
 {
     /** Resolves the build folder the queue's learner writes, without creating a segment. */
     std::filesystem::path TrainingBuildRoot(const RocketForgeTraining::ForgeSettings& settings);
+
+    /** Everything that stops settings from starting: ValidateForgeSettings, then for a param test its checks against the build. */
+    std::vector<std::string> ValidateSettingsForStart(const RocketForgeTraining::ForgeSettings& settings);
 
     /** Returns why the queue's Static Opponents selection can't be used, or an empty string when it can. */
     QString StaticOpponentSelectionWarning(const RocketForgeTraining::ForgeSettings& settings);

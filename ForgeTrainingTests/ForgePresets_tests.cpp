@@ -59,6 +59,23 @@ namespace {
 		return settings;
 	}
 
+	ForgeSettings MakeParamTestWithProgress(const std::string& agentName)
+	{
+		ForgeSettings settings;
+		settings.agentName = agentName;
+
+		ParamTestSettings paramTest;
+		paramTest.chain = { { "ball-chase", 1000 } };
+		paramTest.arms.resize(2);
+		paramTest.arms[0].name = "baseline";
+		paramTest.arms[0].segmentIds = { "v1.0_ball-chase" };
+		paramTest.arms[1].name = "wide";
+		paramTest.arms[1].skipped = true;
+		settings.paramTest = paramTest;
+
+		return settings;
+	}
+
 	void SavePreset(const std::string& agentName, const std::string& presetName, const ForgeSettings& settings)
 	{
 		EXPECT_TRUE(GGL::JsonSaveToFile(settings, GetPresetSettingsPath(agentName, presetName)));
@@ -225,6 +242,29 @@ TEST(ForgePresets, DuplicateClearsProgressInTheCopyOnly)
 	const ForgeSettings source = LoadPreset(PRESET_AGENT, "source");
 	ASSERT_EQ(source.stages.size(), 1u);
 	EXPECT_EQ(source.stages[0].createdSegmentId, "v1.0_ball-chase");
+}
+
+TEST(ForgePresets, DuplicateOfAParamTestClearsArmBookkeeping)
+{
+	RegisterPresetAgent(PRESET_AGENT, "PresetDuplicateParamTest");
+	SavePreset(PRESET_AGENT, "source", MakeParamTestWithProgress(PRESET_AGENT));
+
+	std::string error;
+	ASSERT_TRUE(DuplicatePreset(PRESET_AGENT, "source", "copy", &error)) << error;
+
+	const ForgeSettings copy = LoadPreset(PRESET_AGENT, "copy");
+	ASSERT_TRUE(copy.paramTest.has_value());
+	ASSERT_EQ(copy.paramTest->arms.size(), 2u);
+	for (const ParamTestArm& arm : copy.paramTest->arms) {
+		// A cleared arm may keep one empty slot per chain stage; what matters is that no segment is recorded.
+		EXPECT_TRUE(std::all_of(arm.segmentIds.begin(), arm.segmentIds.end(), [](const std::string& id) { return id.empty(); }));
+		EXPECT_FALSE(arm.skipped);
+	}
+
+	const ForgeSettings source = LoadPreset(PRESET_AGENT, "source");
+	ASSERT_TRUE(source.paramTest.has_value());
+	EXPECT_EQ(source.paramTest->arms[0].segmentIds, std::vector<std::string>{ "v1.0_ball-chase" });
+	EXPECT_TRUE(source.paramTest->arms[1].skipped);
 }
 
 TEST(ForgePresets, CreateRefusesAnExistingOrInvalidName)

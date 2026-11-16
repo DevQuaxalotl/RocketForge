@@ -69,7 +69,9 @@ namespace RocketForgeTraining {
 	 * Copies the segments a remote run recorded into the local queue, leaving every other local edit in place.
 	 * An entry is updated only when the remote entry at the same index has the same stage and a different recorded segment;
 	 * it is pointed at that segment the way the queue runner records one.
-	 * Returns the number of entries updated.
+	 * For two param tests, AdoptRecordedParamTestProgress takes the remote's recorded ids and skips; then the local queue is re-expanded.
+	 * A queue and a param test adopt nothing from each other.
+	 * Returns the number of entries, slots and skip flags updated.
 	 **/
 	int MergeRecordedSegmentIds(ForgeSettings& local, const ForgeSettings& remote);
 }
