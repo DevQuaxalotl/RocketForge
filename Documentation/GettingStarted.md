@@ -12,8 +12,8 @@ Each step below gives both ways.
 
 You need the following:
 
-- Windows 10 or 11, 64-bit.
-  The console trainer also runs on Linux, in the training image; for more information, see [Remote training](RemoteTraining/RemoteTraining.md).
+- Windows 10 or 11, 64-bit. RocketForge runs natively on Windows.
+  The console trainer also runs natively on Linux; it's tested in the training image, described in [Remote training](RemoteTraining/RemoteTraining.md).
 - Free disk space for the toolchain, libtorch, and the build:
   the CUDA build of libtorch alone takes 7.7 GB, and the CPU build about 1 GB.
 - An NVIDIA GPU is optional.
@@ -21,14 +21,23 @@ You need the following:
 - [Git](https://git-scm.com/download/win).
 - To play your bot in Rocket League: Rocket League and [RLBot v5](https://rlbot.org/).
 
+RocketForge is a C++ project, built on RLGymCPP, GigaLearn, and RocketSim.
+It doesn't use the Python `rlgym`, `rlgym-sim`, or `rlgym-ppo` packages,
+so tutorials and code written for Python RLGym don't apply to it,
+and you write your bot's rewards and settings in C++.
+
 ## Get the code
 
-Clone the repository with its submodules:
+Open PowerShell, and go to the folder that you want RocketForge in, for example `cd D:\Projects`.
+Then clone the repository with its submodules, and enter the folder it creates:
 
 ```powershell
 git clone --recursive https://github.com/DevQuaxalotl/RocketForge.git
 cd RocketForge
 ```
+
+Run every command in the rest of this guide from this `RocketForge` folder, the one that holds `README.md`, `CMakePresets.json`, and `tools`.
+If a script "doesn't exist", or Git says that the folder isn't a repository, the terminal is in a different folder.
 
 If you already cloned without `--recursive`, initialize the submodules:
 
@@ -38,6 +47,8 @@ git submodule update --init --recursive
 
 ## Install the prerequisites
 
+These scripts are only helpers for installing what's missing.
+Skip any step for a tool you already have, and see [Use your own installs](#use-your-own-installs) for where the build looks for it.
 Each script checks for an existing install first and asks before it installs anything.
 Run them from the repository root.
 
@@ -49,8 +60,9 @@ Run them from the repository root.
    ```
 
 1. Install Python 3.12.
-   The build embeds Python, and the viewer runs on it.
+   The build embeds Python, training metrics go through its `wandb` package, and the viewer runs on it.
    Any Python from 3.9 to 3.12 on `PATH` works instead.
+   The script also installs `wandb`; you don't need to install any other Python packages.
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tools\setup\install_python.ps1
@@ -68,12 +80,28 @@ Run them from the repository root.
 
 1. To use ForgeGUI, install Qt 6.10.2.
    Without Qt, the build produces only the console trainer.
+   It can train, debug, analyse, and export too;
+   you lose the GUI's live reward visualisation, model import, and point-and-click editing of training queues.
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tools\setup\install_qt.ps1
    ```
 
-1. Open a new terminal, so that `PATH` includes the new tools.
+1. Close the terminal and open a new one, so that it sees the new tools.
+   A terminal keeps the `PATH` and environment variables it started with,
+   so tools installed after it opened, CUDA included, stay invisible to it.
+   If your IDE runs the build, restart the IDE too.
+   Then go back to the `RocketForge` folder.
+1. Check the installs:
+
+   ```powershell
+   python --version
+   python -m wandb --version
+   ```
+
+   Python should report a version from 3.9 to 3.12.
+   With CUDA installed, `echo $env:CUDA_PATH_V12_6` should print the CUDA 12.6 folder;
+   if it prints nothing, the terminal was opened before the CUDA install.
 
 ### Use your own installs
 
@@ -113,6 +141,8 @@ out\build\forge\ForgeConsoleTrainer.exe list stages
 ```
 
 The output includes the agent `example-agent` and the stages `example-ball-chase`, `example-basic-score`, and `example-advanced`.
+If it does, everything you need to train is installed.
+`build_and_test.ps1` also runs the tests; a healthy run reports them all passing.
 
 To start ForgeGUI, run `out\build\forge\ForgeGUI.exe`.
 The console examples in the rest of this guide write `ForgeConsoleTrainer` for `out\build\forge\ForgeConsoleTrainer.exe`;
@@ -126,9 +156,22 @@ which teaches a 1v1 car to drive to the ball and hit it, and which trains to 100
 The first time you open the agent, RocketForge creates `Bots/ExampleBot/ExampleAgent/forge_settings.json`
 from `forge_settings.example.json`.
 
-The example settings leave training metrics off.
-To send them to [Weights & Biases](https://wandb.ai/), run `wandb login` once,
-and then turn metrics on as described below.
+The example settings leave training metrics off, and you can train without them.
+To send them to [Weights & Biases](https://wandb.ai/) (W&B):
+
+1. Create a W&B account, and copy your API key from <https://wandb.ai/authorize>.
+1. Run `python -m wandb login`, paste the key, and press Enter.
+   The prompt doesn't show the key as you paste or type it, the way a password prompt doesn't;
+   it's still going in.
+   If Ctrl+V doesn't paste, right-click in the terminal.
+1. Turn metrics on, as described below.
+
+To skip the prompt, you can instead set the key as an environment variable for your account,
+and then open a new terminal:
+
+```powershell
+[Environment]::SetEnvironmentVariable("WANDB_API_KEY", "<your key>", "User")
+```
 
 ### With ForgeGUI
 
@@ -201,6 +244,8 @@ The first time it starts, it installs its Python dependencies, which takes a min
 1. Press `q` in the viewer, or Ctrl+C in the terminal, to stop.
 
 The viewer's keyboard controls are listed in the [RocketSimVis README](../ForgeTraining/ForgeDebugger/RocketSimVis/README.md#controls).
+To test particular situations, check your rewards live, and find out which rewards drive learning,
+see [Debug and inspect your bot](Debugging.md).
 
 ## Play your bot in Rocket League
 
@@ -245,6 +290,7 @@ see [Play your bot in Rocket League with RLBot](Features/RLBot.md).
   In ForgeGUI, add it to the **Training Queue**.
   In `forge_settings.json`, add it to `stages`, as shown in [Settings files](CLI/SettingsFiles.md#forge_settingsjson).
 - [Create your own bot](AddingABot.md) from the ExampleBot template.
+- Learn the [debugging tools](Debugging.md), and read the [training tips](TrainingTips.md) before your first long run.
 - Learn how stages, rewards, and state setters fit together in [Training stages](Features/TrainingStages.md) and [Rewards](Features/Rewards.md).
 - Compare models against each other with [Model benchmarking](Features/ModelBenchmarking.md).
 - Train on a rented cloud GPU with [Remote training](RemoteTraining/RemoteTraining.md).

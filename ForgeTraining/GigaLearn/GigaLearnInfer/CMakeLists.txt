@@ -60,6 +60,17 @@ if(EXISTS "${LIBTORCH_ROOT}/build-version")
     file(READ "${LIBTORCH_ROOT}/build-version" _TORCH_BUILD_VERSION)
     string(STRIP "${_TORCH_BUILD_VERSION}" _TORCH_BUILD_VERSION)
     if(_TORCH_BUILD_VERSION MATCHES "\\+cu" AND DEFINED CMAKE_CUDA_COMPILER AND NOT EXISTS "${CMAKE_CUDA_COMPILER}")
+        # The CUDA installer sets CUDA_PATH_V12_6 system-wide, but terminals opened before the install don't see it.
+        if(WIN32 AND "$ENV{CUDA_PATH_V12_6}" STREQUAL "")
+            message(FATAL_ERROR
+                "libtorch ${_TORCH_BUILD_VERSION} at '${LIBTORCH_ROOT}' is a CUDA build, "
+                "but the CUDA_PATH_V12_6 environment variable is not set, so the CUDA compiler can't be found.\n"
+                "If you just installed the CUDA 12.6 toolkit, close this terminal (and your IDE), open a new one, and configure again.\n"
+                "Otherwise, install the CUDA 12.6 toolkit (https://developer.nvidia.com/cuda-12-6-0-download-archive), "
+                "or, to build without CUDA, replace libtorch with the CPU build: "
+                "powershell -ExecutionPolicy Bypass -File .\\tools\\setup\\install_libtorch.ps1 -Variant Cpu"
+            )
+        endif()
         message(FATAL_ERROR
             "libtorch ${_TORCH_BUILD_VERSION} at '${LIBTORCH_ROOT}' is a CUDA build, "
             "but the CUDA compiler '${CMAKE_CUDA_COMPILER}' does not exist.\n"

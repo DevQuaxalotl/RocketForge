@@ -6,6 +6,9 @@ For an overview of the project, see the [project README](../README.md).
 ## Getting started
 
 - [Get started with RocketForge](GettingStarted.md): install the prerequisites, build, train the ExampleBot, and watch it in RocketSimVis and Rocket League.
+- [Adding a bot](AddingABot.md): create a bot with the GUI or create-bot, what each of its files controls, and how to keep it in its own repository.
+- [Debug and inspect your bot](Debugging.md): watch a model in the viewer, check rewards live, and measure which rewards drive learning.
+- [Training tips](TrainingTips.md): starting with 1v1 and a small network, what to expect at each step count, and a day-to-day training rhythm.
 
 ## Concepts
 
@@ -13,8 +16,6 @@ For an overview of the project, see the [project README](../README.md).
 - [Phasic Policy Gradient](Concepts/PPGAlgorithm.md): how PPG differs from PPO, and how RocketForge runs its two phases.
 
 ## Features
-
-- [Adding a bot](AddingABot.md): create a bot with the GUI or create-bot, or by hand, and keep it in its own repository.
 
 - [Training without an NVIDIA GPU](Features/CpuOnly.md): set up a CPU-only build, what it can't do, and how much slower it trains.
 

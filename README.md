@@ -34,6 +34,7 @@ Makes what used to be tedious tasks as simple as pressing some buttons:
 * We provide [scripts for installing most needed tools](#windows-quick-start)
 * [Documentation to help with creating your first bot](Documentation/GettingStarted.md)
   * Along with [a tool to do the boilerplate for you](Documentation/AddingABot.md) with an example setup
+  * [Debugging tools](Documentation/Debugging.md) for seeing what your bot does and why, and [training tips](Documentation/TrainingTips.md) for your first runs
 * GUI is optional for those who don't want it or can't support it
 * [Supports CPU only](Documentation/Features/CpuOnly.md) for those without CUDA
 * [Linux](#linux) supports console training only, and is untested outside the Docker image
@@ -67,17 +68,22 @@ Compared to other frameworks and what people in the community are currently usin
 
 ## Requirements
 
+RocketForge is a C++ project.
+It doesn't use the Python `rlgym`, `rlgym-sim`, or `rlgym-ppo` packages, so tutorials and code written for Python RLGym don't apply to it.
+
 ### Windows
 
 Windows 10 or 11, 64-bit, is the main platform and the only one that runs the GUI and the RLBot exe.
 
 * Visual Studio 2022 or its Build Tools, with the C++ workload
-* Python 3.9-3.12
+* Python 3.9-3.12, which the build embeds, and which sends training metrics and runs the viewer
 * libtorch 2.13.0
 * Git
 * Optional:
   * An NVIDIA GPU and the CUDA 12.6 toolkit (without them, training runs on the [CPU](Documentation/Features/CpuOnly.md))
-  * Qt 6.10.2, for the GUI
+  * Qt 6.10.2, for ForgeGUI.
+    Without it you still get the console trainer, which trains, debugs, analyses, and exports;
+    you lose the GUI's live reward visualisation, model import, and point-and-click editing of training queues
   * Rust 1.95 or later, for RocketSim v3 (see [Simulation engines](Documentation/Features/SimulationEngines.md))
   * Rocket League and [RLBot v5](https://rlbot.org/), to play your bot in game
 
@@ -94,16 +100,25 @@ It needs gcc 11 or later, CMake, Ninja, python3-dev, the CUDA 12.9 toolkit and l
 
 ### Windows quick start
 
-Clone the repository with its submodules:
+In a terminal, go to the folder you want RocketForge in, then clone the repository with its submodules and enter it:
 
 ```bash
 git clone --recursive https://github.com/DevQuaxalotl/RocketForge.git
 ```
 
+```bash
+cd RocketForge
+```
+
 A clone without `--recursive` still builds: the CMake configure fetches the missing submodules.
 
-Run the scripts from the repository root.
-Each one checks for an existing install first and asks before installing anything.
+Run every command below from this `RocketForge` folder, the one that holds `README.md` and `tools\`.
+If a script "doesn't exist", the terminal is in a different folder.
+
+The setup scripts in steps 1 to 6 are only helpers for installing what's missing.
+Skip any step for a tool you already have; for where the build looks for your own installs,
+see [Use your own installs](Documentation/GettingStarted.md#use-your-own-installs).
+Each script checks for an existing install first and asks before installing anything.
 
 1. **C++ compiler:** `powershell -ExecutionPolicy Bypass -File .\tools\setup\install_build_tools.ps1`
    installs Build Tools for Visual Studio 2022 with the C++ workload (compiler, CMake and Ninja, no IDE).
@@ -153,6 +168,20 @@ If using the CLI instead of the GUI, see [Settings files](Documentation/CLI/Sett
 ### Playing in Rocket League (RLBot)
 RocketForge allows for easy export to RLBot once a model has been trained in the framework.
 Just build the RLBot exe, run the export command on a segment, and make sure RLBot is looking at that agent's `rlbot_exports` folder.
+
+To build the RLBot exe, select the **RLBot** configure preset and the **RLBot, copied into every agent** build preset in Visual Studio or Rider,
+or run these in an **x64 Native Tools Command Prompt for VS 2022**:
+
+```bash
+cmake --preset rlbot
+```
+
+```bash
+cmake --build --preset build-rlbot-all-agents
+```
+
+This builds `RLBot.exe` and copies it into every agent's `rlbot` folder.
+Rebuild it after you change agent code or add a bot.
 See [RLBot](Documentation/Features/RLBot.md).
 
 ### Documentation index

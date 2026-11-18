@@ -43,6 +43,42 @@ The agent is `MyBot`, with the stages `mybot-ball-chase`, `mybot-basic-score` an
 Deliberately not copied: `Models/`, `forge_settings.json`, `forge_debug_settings.json`, and the `.exe` and `.dll` files in `rlbot/`.
 These are local training state and build outputs. On first run the trainer creates `forge_settings.json` from `forge_settings.example.json`.
 
+## What each part controls
+
+A bot has two halves.
+The **agent** is everything needed to run the policy: what it sees, what it can do, and its network.
+RLBot, benchmarks, and the debug viewer use only the agent.
+The **training plan** is how the agent learns: its stages, with their rewards, state setters, and learner settings.
+
+| To change | Edit | Where |
+|---|---|---|
+| What the bot sees (observations) | `obsBuilderName` | `<Name>Agent/src/<Name>Agent.cpp` |
+| What the bot can do (actions) | `actionParserName` (`DefaultAction` when unset) | `<Name>Agent/src/<Name>Agent.cpp` |
+| How often it acts | `tickSkip` and `actionDelay` | `<Name>Agent/src/<Name>Agent.cpp` |
+| The largest team size it can play | `maxTeamSize` | `<Name>Agent/src/<Name>Agent.cpp` |
+| The network's size | `sharedHead`, `policy`, and `critic` `.layerSizes` | `<Name>Agent/src/<Name>Agent.cpp` |
+| Which rewards a stage uses, and their weights | `GetRewardSpecs()` and each stage's `rw_` weights | `<Name>TrainingPlan/src/<Name>TrainingPlan.cpp` |
+| Where episodes start | `GetStateSetters()` and each stage's `sw_` weights | `<Name>TrainingPlan/src/<Name>TrainingPlan.cpp` |
+| When episodes end | `GetTerminalConditions()` | `<Name>TrainingPlan/src/<Name>TrainingPlan.cpp` |
+| Learning rate, entropy, batch sizes, and other learner settings | Each stage's `learnerConfig` and `learningRate` | `<Name>TrainingPlan/src/<Name>TrainingPlan.cpp` |
+| Which stages train, in what order, and for how long | The training queue | GUI **Training** tab, or `<Name>Agent/forge_settings.json` |
+
+Changing anything in the agent changes what the network sees or does, so it needs a new build.
+Changing a stage starts a new segment within the same build.
+Every change to C++ needs a rebuild; a new `.cpp` file also needs a re-configure.
+
+There are no Python files to run: everything above is compiled into `ForgeConsoleTrainer` and `ForgeGUI`.
+You run your bot by selecting its agent in the GUI, or with `ForgeConsoleTrainer train --agent <Name>`.
+
+For the details, see [Training stages](Features/TrainingStages.md) and [Rewards](Features/Rewards.md).
+
+## Test your bot
+
+Watch your bot early, and check that its rewards do what you expect, before you leave it training for long.
+[Debug and inspect your bot](Debugging.md) shows how to render it in the viewer, watch each reward live,
+and find out which rewards actually drive learning.
+For network sizes, step-count expectations, and what to try when a bot gets stuck, see [Training tips](TrainingTips.md).
+
 ## Naming rules
 
 A name is 1 to 32 ASCII letters and digits and starts with a letter.
