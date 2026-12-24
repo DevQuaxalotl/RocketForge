@@ -20,7 +20,8 @@ using namespace RocketForgeTraining;
 namespace {
 	const std::string MODELS_REL = "Bots/test-bot/TestAgent/Models";
 	const std::string BUILD_REL = MODELS_REL + "/V1";
-	const std::string NEXTO_REL = "Bots/PublicBots/Nexto/Models/Imported Models/RLBotPack";
+	const std::string NEXTO_MODELS_REL = "Bots/PublicBots/Nexto/Models";
+	const std::string NEXTO_REL = NEXTO_MODELS_REL + "/Imported Models/RLBotPack";
 
 	fs::path TempManifestStorageRoot(const std::string& name)
 	{
@@ -95,6 +96,7 @@ TEST(SyncManifest, ListsFixedMetadataFiles)
 
 	ASSERT_TRUE(Contains(manifest.metadataPaths, "Bots/test-bot/TestAgent/forge_settings.json"));
 	ASSERT_TRUE(Contains(manifest.metadataPaths, MODELS_REL + "/builds.json"));
+	ASSERT_TRUE(Contains(manifest.metadataPaths, MODELS_REL + "/save_format.json"));
 	ASSERT_TRUE(Contains(manifest.metadataPaths, BUILD_REL + "/build.json"));
 	ASSERT_TRUE(Contains(manifest.metadataPaths, BUILD_REL + "/static_opponents.json"));
 	ASSERT_TRUE(Contains(manifest.metadataPaths, BUILD_REL + "/skill_references.json"));
@@ -103,7 +105,9 @@ TEST(SyncManifest, ListsFixedMetadataFiles)
 	ASSERT_TRUE(Contains(manifest.metadataPaths, BUILD_REL + "/skill_benchmarks/benchmarks.json"));
 	ASSERT_TRUE(Contains(manifest.metadataPaths, BUILD_REL + "/segments/*/segment.json"));
 	ASSERT_TRUE(Contains(manifest.metadataPaths, BUILD_REL + "/segments/*/training_setup.json"));
-	ASSERT_EQ(manifest.metadataPaths.size(), size_t(10));
+	ASSERT_TRUE(Contains(manifest.metadataPaths, NEXTO_MODELS_REL + "/save_format.json"))
+		<< "a static opponent's folder has its own marker";
+	ASSERT_EQ(manifest.metadataPaths.size(), size_t(12));
 
 	fs::remove_all(root);
 }
@@ -161,6 +165,61 @@ TEST(SyncManifest, TempCheckpointGlobs_CoverQueueSegmentsOnly)
 	fs::remove_all(root);
 }
 
+TEST(SyncManifest, FinishedQueue_StillListsItsLastRunsSegments) {
+	StageSettings stage;
+	stage.stageName = "score";
+	stage.targetTotalTimesteps = 1000;
+
+	ForgeSettings s;
+	s.stages = {stage};
+	s.finishedRunSegmentIds = {"v1.04"};
+
+	fs::path root = TempManifestStorageRoot("finished");
+	BuildStorage storage(root, "V1");
+
+	SyncManifest manifest = BuildSyncManifest(s, storage, NullInspector(), TestContext());
+
+	ASSERT_TRUE(Contains(manifest.folderGlobs, BUILD_REL + "/segments/v1.04_*/**"));
+	ASSERT_TRUE(Contains(manifest.tempCheckpointGlobs, BUILD_REL + "/segments/v1.04_*/temp_checkpoints/**"));
+
+	// Asking for the version by number can't be planned again now that the segment exists.
+	s.stages[0].versionOverride = RocketForge::SegmentVersionNumber{1, 4};
+	SaveSegment(storage, "v1.04", "score", "");
+	manifest = BuildSyncManifest(s, storage, NullInspector(), TestContext());
+	ASSERT_FALSE(manifest.folderGlobs.empty());
+
+	fs::remove_all(root);
+}
+
+TEST(SyncManifest, UnsavedAutosaves_ListOnlyTheNewestAheadOfTheLastCheckpoint) {
+	ForgeSettings s;
+	s.stages = {ContinueStage("score", "v1.01"), ContinueStage("aerial", "v1.02")};
+
+	fs::path root = TempManifestStorageRoot("unsaved_autosaves");
+	BuildStorage storage(root, "V1");
+	SaveSegment(storage, "v1.01", "score", "");
+	SaveSegment(storage, "v1.02", "aerial", "v1.01");
+
+	const std::string ahead = storage.MakeSegmentFolderName("v1.01", "score");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(ahead) / "100");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentTempCheckpointsRoot(ahead) / "150");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentTempCheckpointsRoot(ahead) / "200");
+
+	const std::string saved = storage.MakeSegmentFolderName("v1.02", "aerial");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(saved) / "300");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentTempCheckpointsRoot(saved) / "250");
+
+	SyncManifest manifest = BuildSyncManifest(s, storage, NullInspector(), TestContext());
+
+	const std::vector<std::string> expected = {BUILD_REL + "/segments/" + ahead + "/temp_checkpoints/200/**"};
+	ASSERT_EQ(manifest.unsavedAutosaveGlobs, expected);
+
+	const std::string expectedFilter = "+ /test-bot/TestAgent/Models/V1/segments/" + ahead + "/temp_checkpoints/200/**\n- **\n";
+	ASSERT_EQ(FormatRcloneFilter(manifest, SyncManifestScope::UnsavedAutosaves), expectedFilter);
+
+	fs::remove_all(root);
+}
+
 TEST(SyncManifest, SecondStageWithoutSegment_IncludesPredictedNewId)
 {
 	ForgeSettings s;
@@ -210,6 +269,60 @@ TEST(SyncManifest, StaticOpponents_AppearAsFolderGlobs)
 	SyncManifest manifest = BuildSyncManifest(s, storage, NullInspector(), TestContext());
 
 	ASSERT_TRUE(Contains(manifest.folderGlobs, NEXTO_REL + "/**"));
+
+	fs::remove_all(root);
+}
+
+namespace {
+	/** A queue whose one stage distills from the given teacher checkpoint. */
+	ForgeSettings TransferQueue(const std::string& teacherCheckpoint) {
+		ForgeSettings s;
+		s.stages = {ContinueStage("score", "v1.01")};
+		s.stages[0].transfer.emplace();
+		s.stages[0].transfer->teacherAgent = "test-agent";
+		s.stages[0].transfer->teacherCheckpoint = teacherCheckpoint;
+
+		return s;
+	}
+}
+
+TEST(SyncManifest, TransferTeacherSavedOnAnotherMachine_ListsItsCheckpointAndSetup) {
+	const ForgeSettings s = TransferQueue("Z:\\elsewhere\\Bots\\test-bot\\TestAgent\\Models\\V0\\segments\\v0.01_score\\checkpoints\\100");
+
+	fs::path root = TempManifestStorageRoot("teacher_segment");
+	BuildStorage storage(root, "V1");
+
+	SyncManifest manifest = BuildSyncManifest(s, storage, NullInspector(), TestContext());
+
+	const std::string segment = MODELS_REL + "/V0/segments/v0.01_score";
+	ASSERT_TRUE(Contains(manifest.folderGlobs, segment + "/checkpoints/100/**"));
+	ASSERT_TRUE(Contains(manifest.metadataPaths, segment + "/segment.json"));
+	ASSERT_TRUE(Contains(manifest.metadataPaths, segment + "/training_setup.json"));
+
+	fs::remove_all(root);
+}
+
+TEST(SyncManifest, ImportedTransferTeacher_ListsItsFolderAndSaveFormat) {
+	const ForgeSettings s = TransferQueue("Z:/elsewhere/Bots/PublicBots/Other/Models/Imported Models/Teacher");
+
+	fs::path root = TempManifestStorageRoot("teacher_imported");
+	BuildStorage storage(root, "V1");
+
+	SyncManifest manifest = BuildSyncManifest(s, storage, NullInspector(), TestContext());
+
+	ASSERT_TRUE(Contains(manifest.folderGlobs, "Bots/PublicBots/Other/Models/Imported Models/Teacher/**"));
+	ASSERT_TRUE(Contains(manifest.metadataPaths, "Bots/PublicBots/Other/Models/save_format.json"));
+
+	fs::remove_all(root);
+}
+
+TEST(SyncManifest, TransferTeacherOutsideBots_Fails) {
+	const ForgeSettings s = TransferQueue("Z:/elsewhere/teacher");
+
+	fs::path root = TempManifestStorageRoot("teacher_outside");
+	BuildStorage storage(root, "V1");
+
+	ASSERT_THROW(BuildSyncManifest(s, storage, NullInspector(), TestContext()), std::runtime_error);
 
 	fs::remove_all(root);
 }
@@ -521,7 +634,7 @@ TEST(MergeRecordedSegmentIds, AdoptsRemoteSegmentAndKeepsLocalEdits)
 	remote.stages = { ContinueStage("stage-a", "v1.00"), ContinueStage("stage-b", "v1.01") };
 	remote.stages[1].branchName = "side";
 
-	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 1);
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 1);
 
 	const StageSettings& merged = local.stages[1];
 	ASSERT_EQ(merged.createdSegmentId, "v1.01");
@@ -562,10 +675,154 @@ TEST(MergeRecordedSegmentIds, LeavesEntriesTheRemoteCannotVouchFor)
 		ForgeSettings remote;
 		remote.stages = { testCase.remoteStage };
 
-		ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 0);
+		ASSERT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 0);
 		ASSERT_EQ(local.stages[0].createdSegmentId, before.createdSegmentId);
 		ASSERT_EQ(local.stages[0].versionNotes, before.versionNotes);
 	}
+}
+
+TEST(MergeRecordedSegmentIds, AFinishedRemoteRunStartsItsEntriesOver) {
+	ForgeSettings local;
+	local.stages = {NewMinorStage("stage-a"), ContinueStage("stage-b", "v3.00")};
+	SaveRequestedSetup(local.stages[0]);
+	FlipBootstrapToContinueExisting(local.stages[0], "v1.01");
+
+	ForgeSettings remote;
+	remote.stages = {NewMinorStage("stage-a"), NewMinorStage("stage-b")};
+	remote.finishedRunSegmentIds = {"v1.01", "v1.02"};
+
+	// One entry reset, and the finished run listed.
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 2);
+	EXPECT_TRUE(local.stages[0].createdSegmentId.empty());
+	EXPECT_EQ(local.stages[0].bootstrap.mode, BootstrapConfig::Mode::New);
+	EXPECT_EQ(local.stages[1].createdSegmentId, "v3.00");
+	EXPECT_EQ(local.finishedRunSegmentIds, remote.finishedRunSegmentIds);
+
+	EXPECT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 0);
+}
+
+TEST(MergeRecordedSegmentIds, AdoptsNothingFromAnotherBuild) {
+	ForgeSettings local;
+	local.stages = {NewMinorStage("stage-a")};
+
+	ForgeSettings remote;
+	remote.buildName = "Other";
+	remote.stages = {ContinueStage("stage-a", "v1.01")};
+
+	EXPECT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 0);
+	EXPECT_TRUE(local.stages[0].createdSegmentId.empty());
+}
+
+TEST(MergeRecordedSegmentIds, ALocalResetSurvivesUntilTheRemoteRecordsMore) {
+	ForgeSettings lastSynced;
+	lastSynced.stages = {ContinueStage("stage-a", "v1.00")};
+
+	ForgeSettings local;
+	local.stages = {NewMinorStage("stage-a")};
+
+	ForgeSettings remote = lastSynced;
+	const RecordedProgressMerge unchanged = MergeRecordedSegmentIds(local, remote, &lastSynced);
+	EXPECT_EQ(unchanged.updated, 0);
+	EXPECT_TRUE(unchanged.unplacedSegmentIds.empty());
+	EXPECT_TRUE(local.stages[0].createdSegmentId.empty());
+
+	remote.stages[0] = ContinueStage("stage-a", "v1.01");
+	const RecordedProgressMerge recorded = MergeRecordedSegmentIds(local, remote, &lastSynced);
+	EXPECT_EQ(recorded.updated, 1);
+	EXPECT_EQ(recorded.adoptedSegmentIds, std::vector<std::string>({"v1.01"}));
+	EXPECT_EQ(local.stages[0].createdSegmentId, "v1.01");
+}
+
+TEST(MergeRecordedSegmentIds, KeepsASegmentRecordedHereSinceTheLastSync) {
+	ForgeSettings lastSynced;
+	lastSynced.stages = {NewMinorStage("stage-a")};
+
+	ForgeSettings local;
+	local.stages = {ContinueStage("stage-a", "v1.01")};
+
+	ForgeSettings remote;
+	remote.stages = {ContinueStage("stage-a", "v1.02")};
+
+	const RecordedProgressMerge merge = MergeRecordedSegmentIds(local, remote, &lastSynced);
+	EXPECT_EQ(merge.updated, 0);
+	EXPECT_EQ(merge.unplacedSegmentIds, std::vector<std::string>({"v1.02"}));
+	EXPECT_EQ(local.stages[0].createdSegmentId, "v1.01");
+}
+
+TEST(MergeRecordedSegmentIds, FollowsEntriesOfAReorderedQueue) {
+	StageSettings shortRun = NewMinorStage("stage-a");
+	StageSettings longRun = NewMinorStage("stage-a");
+	longRun.targetTotalTimesteps = 9000;
+
+	ForgeSettings local;
+	local.stages = {longRun, shortRun};
+
+	ForgeSettings remote;
+	remote.stages = {shortRun, longRun};
+	SaveRequestedSetup(remote.stages[0]);
+	FlipBootstrapToContinueExisting(remote.stages[0], "v1.01");
+
+	EXPECT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 1);
+	EXPECT_TRUE(local.stages[0].createdSegmentId.empty());
+	EXPECT_EQ(local.stages[1].createdSegmentId, "v1.01");
+}
+
+TEST(MergeRecordedSegmentIds, TakesASkippedStagesTargetUnlessItWasEditedHere) {
+	struct Case {
+		uint64_t localTarget;
+		uint64_t expectedTarget;
+	};
+
+	const Case cases[] = {{1000, 400}, {5000, 5000}};
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testCase.localTarget);
+
+		ForgeSettings local;
+		local.stages = {NewMinorStage("stage-a")};
+		local.stages[0].targetTotalTimesteps = testCase.localTarget;
+
+		ForgeSettings remote;
+		remote.stages = {NewMinorStage("stage-a")};
+		SaveRequestedSetup(remote.stages[0]);
+		FlipBootstrapToContinueExisting(remote.stages[0], "v1.01");
+		remote.stages[0].targetTotalTimesteps = 400;
+
+		MergeRecordedSegmentIds(local, remote, nullptr);
+		EXPECT_EQ(local.stages[0].createdSegmentId, "v1.01");
+		EXPECT_EQ(local.stages[0].targetTotalTimesteps, testCase.expectedTarget);
+	}
+}
+
+TEST(MergeRecordedSegmentIds, ANewerFinishedRunReplacesTheListTheLastSyncLeft) {
+	ForgeSettings lastSynced;
+	lastSynced.stages = {NewMinorStage("stage-a")};
+	lastSynced.finishedRunSegmentIds = {"v1.00"};
+
+	ForgeSettings remote = lastSynced;
+	remote.finishedRunSegmentIds = {"v1.01"};
+
+	ForgeSettings local = lastSynced;
+	MergeRecordedSegmentIds(local, remote, &lastSynced);
+	EXPECT_EQ(local.finishedRunSegmentIds, std::vector<std::string>({"v1.01"}));
+
+	// A run that finished here since still has its own segments to upload.
+	local.finishedRunSegmentIds = {"v2.00"};
+	MergeRecordedSegmentIds(local, remote, &lastSynced);
+	EXPECT_EQ(local.finishedRunSegmentIds, std::vector<std::string>({"v2.00", "v1.01"}));
+}
+
+TEST(MergeRecordedSegmentIds, AnArmResetHereStaysReset) {
+	ForgeSettings lastSynced = TwoStageParamTest({"a"});
+	lastSynced.paramTest->arms[0].segmentIds = {"v1.00", ""};
+	lastSynced.paramTest->arms[0].skipped = true;
+
+	ForgeSettings local = TwoStageParamTest({"a"});
+	ExpandParamTest(local);
+
+	EXPECT_EQ(MergeRecordedSegmentIds(local, lastSynced, &lastSynced).updated, 0);
+	EXPECT_FALSE(local.paramTest->arms[0].skipped);
+	EXPECT_FALSE(local.stages.empty());
 }
 
 TEST(MergeRecordedSegmentIds, IgnoresRemoteStagesBeyondTheLocalQueue)
@@ -576,7 +833,7 @@ TEST(MergeRecordedSegmentIds, IgnoresRemoteStagesBeyondTheLocalQueue)
 	ForgeSettings remote;
 	remote.stages = { ContinueStage("stage-a", "v1.00"), ContinueStage("stage-b", "v1.01") };
 
-	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 0);
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 0);
 	ASSERT_EQ(local.stages.size(), 1u);
 }
 
@@ -600,7 +857,7 @@ TEST(MergeRecordedSegmentIds, AdoptsArmProgressByName)
 	remote.paramTest->arms[1].segmentIds = { "v2.00", "" };
 	remote.paramTest->arms[2].segmentIds = { "v3.00", "" };
 
-	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 3);
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 3);
 
 	ASSERT_EQ(ArmNamed(local, "a").segmentIds, std::vector<std::string>({ "v1.00", "v1.01" }));
 	ASSERT_EQ(ArmNamed(local, "b").segmentIds, std::vector<std::string>({ "v2.00", "" }));
@@ -622,7 +879,7 @@ TEST(MergeRecordedSegmentIds, IgnoresASlotWhoseChainStageChanged)
 	ForgeSettings remote = TwoStageParamTest({ "a" });
 	remote.paramTest->arms[0].segmentIds = { "v1.00", "v1.01" };
 
-	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 1);
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 1);
 	ASSERT_EQ(ArmNamed(local, "a").segmentIds, std::vector<std::string>({ "v1.00", "" }));
 }
 
@@ -637,7 +894,7 @@ TEST(MergeRecordedSegmentIds, AdoptsTheSkippedFlag)
 	remote.paramTest->arms[0].skipped = true;
 
 	// One slot and one flag; the remote never clears a local skip.
-	ASSERT_EQ(MergeRecordedSegmentIds(local, remote), 2);
+	ASSERT_EQ(MergeRecordedSegmentIds(local, remote, nullptr).updated, 2);
 	ASSERT_TRUE(ArmNamed(local, "a").skipped);
 	ASSERT_TRUE(ArmNamed(local, "b").skipped);
 	ASSERT_TRUE(local.stages.empty());
@@ -653,11 +910,11 @@ TEST(MergeRecordedSegmentIds, QueueAndParamTestDoNotMix)
 	queue.stages = { ContinueStage("stage-a", "v1.05") };
 
 	ForgeSettings localQueue = queue;
-	ASSERT_EQ(MergeRecordedSegmentIds(localQueue, paramTest), 0);
+	ASSERT_EQ(MergeRecordedSegmentIds(localQueue, paramTest, nullptr).updated, 0);
 	ASSERT_EQ(localQueue.stages[0].createdSegmentId, "v1.05");
 
 	ForgeSettings localParamTest = paramTest;
-	ASSERT_EQ(MergeRecordedSegmentIds(localParamTest, queue), 0);
+	ASSERT_EQ(MergeRecordedSegmentIds(localParamTest, queue, nullptr).updated, 0);
 	ASSERT_EQ(ArmNamed(localParamTest, "a").segmentIds, std::vector<std::string>({ "v1.00", "" }));
 	ASSERT_EQ(localParamTest.stages[0].createdSegmentId, "v1.00");
 }

@@ -23,6 +23,9 @@ namespace RLGC {
 		std::optional<AdaptivePhase> phase;
 
 		double pendingExitSteps = 0.0;
+
+		/** False while the reward has had no sample, so rawRateEma holds no measurement. */
+		bool rateMeasured = true;
 	};
 
 	/**

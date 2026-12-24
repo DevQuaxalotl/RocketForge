@@ -1,23 +1,32 @@
 #include <gtest/gtest.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 
 #include "TestSupport.h"
 
 #include "Storage/BuildStorage.h"
 #include "TrainingSetup/SubmittalExport/SubmittalExport.h"
+#include <RocketForgeInference/Inference/ModelManager.h>
+#include <RocketForgeInference/Networks/Model.h>
+#include <RocketForgeInference/EntityObs/EntityObsLayout.h>
 #include "TrainingSetup/SubmittalExport/SubmittalExportInternal.h"
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentModelConfig.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
 #include <RocketSim/Engine.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 // An export copies the RLBot cpp-interface sources, which a clone without submodules doesn't have.
 #define ROCKETFORGE_REQUIRE_RLBOT_CPP_INTERFACE()                                                                  \
@@ -51,10 +60,15 @@ namespace
 
 	std::string ReadTextFile(const fs::path& path)
 	{
-		std::ifstream input(path, std::ios::binary);
+		std::ifstream input(RocketForgeTests::ExtendedLengthPath(path), std::ios::binary);
 		std::ostringstream contents;
 		contents << input.rdbuf();
 		return contents.str();
+	}
+
+	/** Finds a package's file even when its path under the temp folder passes Windows' 260-character limit. */
+	bool IsPackedFile(const fs::path& path) {
+		return fs::is_regular_file(RocketForgeTests::ExtendedLengthPath(path));
 	}
 
 	bool TreeContainsFileNamed(const fs::path& root, const std::string& fileName)
@@ -66,7 +80,68 @@ namespace
 		return false;
 	}
 
-	/** A registered bot under `root` with one checkpointed segment that trains and predicts with the given engines. **/
+	/**
+	 * Every include of a RocketForge or simulator header in the package's sources, as `file: include`, that the package has no file for
+	 * (the CUDA model kernels' headers aside),
+	 * and every RLGymCPP source left out though its header is in the package.
+	 */
+	std::vector<std::string> UnpackedSources(const fs::path& packageRoot) {
+		// Written when the package is configured, or only for a build with RocketSim v3.
+		const std::set<std::string> notPackaged = { "EngineConfig.h", "rocketsim_ffi.h" };
+		const std::regex include(R"regex(#\s*include\s*(?:"([^"]+\.h)"|<((?:RLGymCPP|RocketForgeInference|RocketSim)/[^>]+)>))regex");
+
+		const fs::path rlgym = packageRoot / "ForgeTraining" / "RLGym";
+		const fs::path inferenceSource = packageRoot / "ForgeTraining" / "Learner" / "Inference" / "src";
+		const std::vector<fs::path> includeFolders = {
+			inferenceSource / "public",
+			inferenceSource / "private",
+			rlgym / "src",
+			rlgym / "Sim" / "include",
+			rlgym / "Sim" / "src",
+			packageRoot / "RocketForgeRLBot" / "src",
+		};
+
+		std::vector<std::string> missing;
+
+		for (const fs::directory_entry& entry : fs::recursive_directory_iterator(packageRoot)) {
+			const std::string extension = entry.path().extension().string();
+			const std::string path = entry.path().generic_string();
+			const bool vendored = path.find("/libsrc/") != std::string::npos || path.find("/cpp-interface/") != std::string::npos;
+
+			if (!entry.is_regular_file() || vendored || (extension != ".h" && extension != ".cpp"))
+				continue;
+
+			const std::string text = ReadTextFile(entry.path());
+
+			for (std::sregex_iterator match(text.begin(), text.end(), include), end; match != end; ++match) {
+				const bool quoted = (*match)[1].matched;
+				const std::string target = (*match)[quoted ? 1 : 2].str();
+
+				// Only a build with the CUDA model kernels includes these, and a package builds without them.
+				if (target.starts_with("RocketForgeInference/Kernels/") && target.ends_with(".cuh"))
+					continue;
+
+				const bool besideSource = quoted && IsPackedFile(entry.path().parent_path() / target);
+				const bool inFolder =
+					std::ranges::any_of(includeFolders, [&](const fs::path& folder) { return IsPackedFile(folder / target); });
+
+				if (!besideSource && !inFolder && !notPackaged.contains(fs::path(target).filename().string()))
+					missing.push_back(entry.path().filename().string() + ": " + target);
+			}
+
+			// A header without its source compiles, and fails only when the package links.
+			fs::path source = entry.path().lexically_relative(packageRoot);
+			source.replace_extension(".cpp");
+			const bool inRLGym = path.starts_with((rlgym / "src").generic_string());
+
+			if (inRLGym && fs::exists(fs::path(FORGE_SOURCE_DIR) / source) && !IsPackedFile(packageRoot / source))
+				missing.push_back(source.generic_string());
+		}
+
+		return missing;
+	}
+
+	/** A registered bot under `root` with one checkpointed segment that trains and predicts with the given engines. */
 	struct EngineTestBot
 	{
 		std::string agentName;
@@ -84,17 +159,23 @@ namespace
 			botRoot / "CMakeLists.txt",
 			"file(GLOB_RECURSE FILES_SRC \"src/*.cpp\" \"src/*.h\")\n"
 			"add_library(EngineTestAgent OBJECT ${FILES_SRC})\n"
-			"target_link_libraries(EngineTestAgent PUBLIC GigaLearnInfer)\n"
-			"target_sources(Agents INTERFACE $<TARGET_OBJECTS:EngineTestAgent>)\n");
+			"target_link_libraries(EngineTestAgent PUBLIC RocketForgeInference)\n"
+			"target_sources(Agents INTERFACE $<TARGET_OBJECTS:EngineTestAgent>)\n"
+		);
 		WriteTextFile(
 			botRoot / "src" / "EngineTestAgent.cpp",
-			"#include <GigaLearnInfer/AgentRegistry.h>\n"
-			"REGISTER_AGENT(\"" + agentName + "\", Agent)\n");
+			"#include <RocketForgeInference/Agents/AgentRegistry.h>\n"
+			"REGISTER_AGENT(\"" +
+				agentName + "\", Agent)\n"
+		);
 
-		AgentRegistry::Register(agentName, [agentName, modelsRoot]() {
+		AgentRegistry::RegisterOrReplace(agentName, [agentName, modelsRoot]() {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = agentName;
 			agent->modelPath = modelsRoot;
+
+			// Matches the saved setup below; the base Agent has a {256} shared head by default.
+			agent->sharedHead.layerSizes = {};
 			return agent;
 		});
 
@@ -120,7 +201,7 @@ namespace
 		setup.stageName = segment.stageName;
 		setup.versionId = segment.segmentId;
 		setup.agentSetup = RocketForge::CaptureAgentSetupSnapshot(savedAgent);
-		GGL::JsonSaveToFile(setup, storage.SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME);
+		RocketForge::JsonSaveToFile(setup, storage.SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME);
 		return bot;
 	}
 
@@ -159,23 +240,26 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		botRoot / "CMakeLists.txt",
 		"file(GLOB_RECURSE FILES_SRC \"src/*.cpp\" \"src/*.h\")\n"
 		"add_library(SubmittalPackageTestAgent OBJECT ${FILES_SRC})\n"
-		"target_link_libraries(SubmittalPackageTestAgent PUBLIC GigaLearnInfer)\n"
-		"target_sources(Agents INTERFACE $<TARGET_OBJECTS:SubmittalPackageTestAgent>)\n");
+		"target_link_libraries(SubmittalPackageTestAgent PUBLIC RocketForgeInference)\n"
+		"target_sources(Agents INTERFACE $<TARGET_OBJECTS:SubmittalPackageTestAgent>)\n"
+	);
 	WriteTextFile(
 		botRoot / "src" / "SubmittalPackageTestAgent.h",
 		"#pragma once\n"
-		"#include <GigaLearnInfer/Agent.h>\n"
+		"#include <RocketForgeInference/Agents/Agent.h>\n"
 		"class SubmittalPackageTestAgent : public Agent {\n"
 		"public:\n"
 		"    std::unique_ptr<Agent> Clone() const override {\n"
 		"        return std::make_unique<SubmittalPackageTestAgent>(*this);\n"
 		"    }\n"
-		"};\n");
+		"};\n"
+	);
 	WriteTextFile(
 		botRoot / "src" / "SubmittalPackageTestAgent.cpp",
 		"#include \"SubmittalPackageTestAgent.h\"\n"
-		"#include <GigaLearnInfer/AgentRegistry.h>\n"
-		"REGISTER_AGENT(\"submittal-package-test-agent\", SubmittalPackageTestAgent)\n");
+		"#include <RocketForgeInference/Agents/AgentRegistry.h>\n"
+		"REGISTER_AGENT(\"submittal-package-test-agent\", SubmittalPackageTestAgent)\n"
+	);
 	WriteTextFile(
 		botRoot / "src" / "SubmittalSelectedObs.h",
 		"#pragma once\n"
@@ -190,10 +274,11 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		botRoot / "src" / "SubmittalSelectedObs.cpp",
 		"#include \"SubmittalSelectedObs.h\"\n"
 		"#include <RLGymCPP/ActionParsers/ActionParser.h>\n"
-		"#include <GigaLearnInfer/AgentComponentRegistry.h>\n"
+		"#include <RocketForgeInference/Agents/AgentComponentRegistry.h>\n"
 		"REGISTER_OBS_BUILDER(\"submittal-selected-obs\", [](const Agent&) {\n"
 		"    return std::make_unique<SubmittalSelectedObs>();\n"
-		"})\n");
+		"})\n"
+	);
 	WriteTextFile(
 		botRoot / "src" / "SubmittalSelectedAction.h",
 		"#pragma once\n"
@@ -209,10 +294,11 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		botRoot / "src" / "SubmittalSelectedAction.cpp",
 		"#include \"SubmittalSelectedAction.h\"\n"
 		"#include <RLGymCPP/ObsBuilders/ObsBuilder.h>\n"
-		"#include <GigaLearnInfer/AgentComponentRegistry.h>\n"
+		"#include <RocketForgeInference/Agents/AgentComponentRegistry.h>\n"
 		"REGISTER_ACTION_PARSER(\"submittal-selected-action\", [](const Agent&) {\n"
 		"    return std::make_unique<SubmittalSelectedAction>();\n"
-		"})\n");
+		"})\n"
+	);
 	WriteTextFile(
 		botRoot / "src" / "SubmittalUnusedObs.h",
 		"#pragma once\n"
@@ -225,10 +311,11 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		botRoot / "src" / "SubmittalUnusedObs.cpp",
 		"#include \"SubmittalUnusedObs.h\"\n"
 		"#include <RLGymCPP/ActionParsers/ActionParser.h>\n"
-		"#include <GigaLearnInfer/AgentComponentRegistry.h>\n"
+		"#include <RocketForgeInference/Agents/AgentComponentRegistry.h>\n"
 		"REGISTER_OBS_BUILDER(\"submittal-unused-obs\", [](const Agent&) {\n"
 		"    return std::make_unique<SubmittalUnusedObs>();\n"
-		"})\n");
+		"})\n"
+	);
 	WriteTextFile(
 		botRoot / "src" / "SubmittalUnusedAction.h",
 		"#pragma once\n"
@@ -242,10 +329,11 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		botRoot / "src" / "SubmittalUnusedAction.cpp",
 		"#include \"SubmittalUnusedAction.h\"\n"
 		"#include <RLGymCPP/ObsBuilders/ObsBuilder.h>\n"
-		"#include <GigaLearnInfer/AgentComponentRegistry.h>\n"
+		"#include <RocketForgeInference/Agents/AgentComponentRegistry.h>\n"
 		"REGISTER_ACTION_PARSER(\"submittal-unused-action\", [](const Agent&) {\n"
 		"    return std::make_unique<SubmittalUnusedAction>();\n"
-		"})\n");
+		"})\n"
+	);
 	WriteTextFile(botRoot / ".git" / "config", "must not be copied");
 	WriteTextFile(botRoot / ".gitattributes", "must not be copied");
 	WriteTextFile(botRoot / ".gitignore", "must not be copied");
@@ -280,7 +368,7 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	WriteTextFile(botRoot / "rlbot" / "logo.jpg", "logo");
 	WriteTextFile(botRoot / "rlbot" / "RLBot.exe", "must not be copied");
 
-	AgentRegistry::Register(agentName, [agentName, modelsRoot]() {
+	AgentRegistry::RegisterOrReplace(agentName, [agentName, modelsRoot]() {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = agentName;
 		agent->modelPath = modelsRoot;
@@ -305,6 +393,7 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 
 	Agent savedAgent;
 	savedAgent.agentName = agentName;
+	savedAgent.sharedHead.layerSizes = { 256 };
 	savedAgent.obsBuilderName = selectedObsName;
 	savedAgent.actionParserName = selectedActionName;
 	savedAgent.tickSkip = 4;
@@ -315,9 +404,8 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	setup.stageName = segment.stageName;
 	setup.versionId = segment.segmentId;
 	setup.agentSetup = RocketForge::CaptureAgentSetupSnapshot(savedAgent);
-	ASSERT_TRUE(GGL::JsonSaveToFile(
-		setup,
-		storage.SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, storage.SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME)
+	);
 
 	SubmittalBotMetadata metadata = GetDefaultSubmittalBotMetadata(
 		agentName,
@@ -327,11 +415,11 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	ASSERT_EQ(metadata.developer, std::string("Test"));
 	ASSERT_TRUE(metadata.hivemind);
 	ASSERT_FALSE(metadata.useGPU);
-	metadata.name = "Kilobyte";
-	metadata.agentId = "TestDeveloper/Kilobyte";
+	metadata.name = "SampleBot";
+	metadata.agentId = "TestDeveloper/SampleBot";
 	metadata.description = "A custom submittal export";
 	metadata.funFact = "Named during export";
-	metadata.sourceLink = "https://example.com/kilobyte";
+	metadata.sourceLink = "https://example.com/samplebot";
 	metadata.developer = "Test Developer";
 	metadata.language = "C++";
 	metadata.tags = { "1v1", "teamplay" };
@@ -345,7 +433,7 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		MakeSubmittalExportFolderName(metadata.name);
 
 	ASSERT_TRUE(result.packageRoot == packageRoot);
-	ASSERT_EQ(result.projectName, std::string("Kilobyte"));
+	ASSERT_EQ(result.projectName, std::string("SampleBot"));
 	ASSERT_EQ(result.latestTimesteps, uint64_t(1234567));
 	ASSERT_TRUE(fs::exists(packageRoot / "bob.toml"));
 	ASSERT_TRUE(fs::exists(packageRoot / "cpp.Dockerfile"));
@@ -462,12 +550,17 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	ASSERT_FALSE(fs::exists(bulletRoot / "LinearMath" / "TaskScheduler" / "btThreadSupportInterface.h"));
 	ASSERT_FALSE(fs::exists(bulletRoot / "LinearMath" / "TaskScheduler" / "btThreadSupportPosix.cpp"));
 	ASSERT_FALSE(fs::exists(bulletRoot / "LinearMath" / "TaskScheduler" / "btThreadSupportWin32.cpp"));
-	const fs::path inferRoot = packageRoot / "ForgeTraining" / "GigaLearn" / "GigaLearnInfer";
-	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "GigaLearnInfer" / "JsonArchive.h"));
-	ASSERT_FALSE(fs::exists(inferRoot / "src" / "private" / "MagSGD.cpp"));
-	ASSERT_FALSE(fs::exists(inferRoot / "src" / "public" / "GigaLearnInfer" / "MagSGD.h"));
-	ASSERT_TRUE(fs::exists(inferRoot / "src" / "private" / "ModelManager.cpp"));
-	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "GigaLearnInfer" / "ModelManager.h"));
+	const fs::path inferRoot = packageRoot / "ForgeTraining" / "Learner" / "Inference";
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "RocketForgeInference" / "Core" / "JsonArchive.h"));
+	ASSERT_FALSE(TreeContainsFileNamed(packageRoot, "MagSGD.h"));
+	EXPECT_EQ(UnpackedSources(packageRoot), std::vector<std::string>{});
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "private" / "RocketForgeInference" / "Inference" / "ModelManager.cpp"));
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "RocketForgeInference" / "EntityObs" / "EntityObs.h"));
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "RocketForgeInference" / "EntityObs" / "EntityObsLayout.h"));
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "private" / "RocketForgeInference" / "EntityObs" / "EntityObs.cpp"));
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "RocketForgeInference" / "Inference" / "ModelManager.h"));
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "ModelNames.h"));
+	ASSERT_TRUE(fs::exists(inferRoot / "src" / "public" / "RocketForgeInference" / "Inference" / "PolicyProbsFromLogits.h"));
 	ASSERT_FALSE(TreeContainsFileNamed(packageRoot, "ModelOptimizer.cpp"));
 	ASSERT_FALSE(TreeContainsFileNamed(packageRoot, "DefaultAgentComponents.cpp"));
 	ASSERT_FALSE(fs::exists(packageRoot / "RocketForgeRLBot" / "src" / "Development"));
@@ -479,11 +572,11 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	ASSERT_FALSE(fs::exists(packageRoot / "RocketForgeRLBot" / "run.bat.in"));
 
 	const std::string botToml = ReadTextFile(packageRoot / "rlbot" / "bot.toml");
-	ASSERT_TRUE(botToml.find("agent_id = \"TestDeveloper/Kilobyte\"") != std::string::npos);
-	ASSERT_TRUE(botToml.find("name = \"Kilobyte\"") != std::string::npos);
+	ASSERT_TRUE(botToml.find("agent_id = \"TestDeveloper/SampleBot\"") != std::string::npos);
+	ASSERT_TRUE(botToml.find("name = \"SampleBot\"") != std::string::npos);
 	ASSERT_TRUE(botToml.find("description = \"A custom submittal export\"") != std::string::npos);
 	ASSERT_TRUE(botToml.find("fun_fact = \"Named during export\"") != std::string::npos);
-	ASSERT_TRUE(botToml.find("source_link = \"https://example.com/kilobyte\"") != std::string::npos);
+	ASSERT_TRUE(botToml.find("source_link = \"https://example.com/samplebot\"") != std::string::npos);
 	ASSERT_TRUE(botToml.find("developer = \"Test Developer\"") != std::string::npos);
 	ASSERT_TRUE(botToml.find("tags = [\"1v1\", \"teamplay\"]") != std::string::npos);
 	ASSERT_TRUE(botToml.find("run_command = \"RLBot.exe --hivemind on\"") != std::string::npos);
@@ -508,13 +601,13 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		false);
 	ASSERT_TRUE(torchOnlyPortable.find("[settings.environment]") == std::string::npos);
 	ASSERT_TRUE(ReadTextFile(packageRoot / "bob.toml").find(
-		"project_name = \"Kilobyte\"") != std::string::npos);
+		"project_name = \"SampleBot\"") != std::string::npos);
 
 	const std::string rootCMake = ReadTextFile(packageRoot / "CMakeLists.txt");
 	ASSERT_TRUE(rootCMake.find("RLBOT_DEFAULT_AGENT=\"submittal-package-test-agent\"") != std::string::npos);
 	ASSERT_TRUE(rootCMake.find("target_compile_definitions(RLBotCore PRIVATE") != std::string::npos);
 	ASSERT_TRUE(rootCMake.find("_GLIBCXX_USE_CXX11_ABI=0") != std::string::npos);
-	ASSERT_TRUE(rootCMake.find("add_subdirectory(ForgeTraining/GigaLearn/GigaLearnInfer)") != std::string::npos);
+	ASSERT_TRUE(rootCMake.find("add_subdirectory(ForgeTraining/Learner/Inference)") != std::string::npos);
 	ASSERT_TRUE(rootCMake.find("add_subdirectory(RocketForgeRLBot)") != std::string::npos);
 	const std::string runtimeRegistration =
 		ReadTextFile(packageRoot / "Bots" / "ExportedRuntimeRegistration.cpp");
@@ -532,23 +625,19 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	const std::string runtimeSetup = ReadTextFile(packageRoot / "rlbot" / "agent_setup.json");
 	ASSERT_TRUE(runtimeSetup.find("\"critic\"") == std::string::npos);
 	ASSERT_TRUE(runtimeSetup.find("\"optim_type\"") == std::string::npos);
-	const std::string runtimeModelConfig = ReadTextFile(
-		inferRoot / "src" / "public" / "GigaLearnInfer" / "ModelConfig.h");
-	ASSERT_TRUE(runtimeModelConfig.find("ModelOptimType") != std::string::npos);
-	ASSERT_TRUE(runtimeModelConfig.find("optimType") != std::string::npos);
-	const std::string runtimeAgent = ReadTextFile(
-		inferRoot / "src" / "public" / "GigaLearnInfer" / "Agent.h");
+	const std::string runtimeModelConfig =
+		ReadTextFile(inferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "ModelConfig.h");
+	ASSERT_TRUE(runtimeModelConfig.find("PartialModelConfig") != std::string::npos);
+	const std::string runtimeAgent = ReadTextFile(inferRoot / "src" / "public" / "RocketForgeInference" / "Agents" / "Agent.h");
 	ASSERT_TRUE(runtimeAgent.find("critic") != std::string::npos);
-	ASSERT_TRUE(runtimeAgent.find("MakeInferenceModels") != std::string::npos);
+	ASSERT_TRUE(runtimeAgent.find("MakeInferenceNetworks") != std::string::npos);
 	ASSERT_TRUE(runtimeAgent.find("inferenceOnly") != std::string::npos);
-	const std::string runtimeSnapshot = ReadTextFile(
-		inferRoot / "src" / "private" / "AgentSetupSnapshot.cpp");
+	const std::string runtimeSnapshot =
+		ReadTextFile(inferRoot / "src" / "private" / "RocketForgeInference" / "Agents" / "AgentSetupSnapshot.cpp");
 	ASSERT_TRUE(runtimeSnapshot.find("critic") != std::string::npos);
-	ASSERT_TRUE(runtimeSnapshot.find("optim") != std::string::npos);
 	ASSERT_TRUE(runtimeSnapshot.find("DiffAgentSetupSnapshots") != std::string::npos);
 	ASSERT_TRUE(runtimeSnapshot.find("AgentSetupSnapshotToJson") != std::string::npos);
-	const std::string runtimeModels = ReadTextFile(
-		inferRoot / "src" / "public" / "GigaLearnInfer" / "Models.h");
+	const std::string runtimeModels = ReadTextFile(inferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "Model.h");
 	ASSERT_TRUE(runtimeModels.find("Save(") != std::string::npos);
 	ASSERT_TRUE(runtimeModels.find("Clone") != std::string::npos);
 	ASSERT_TRUE(runtimeModels.find("CopyParams") != std::string::npos);
@@ -559,23 +648,29 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	ASSERT_TRUE(runtimeModels.find("StepOptim") == std::string::npos);
 	ASSERT_TRUE(runtimeModels.find("saveOptim") == std::string::npos);
 	ASSERT_TRUE(runtimeModels.find("loadOptim") == std::string::npos);
-	ASSERT_TRUE(runtimeModels.find("GIGALEARN_INFERENCE_ONLY") == std::string::npos);
-	const std::string runtimeModelsCpp = ReadTextFile(
-		inferRoot / "src" / "private" / "Models.cpp");
+	ASSERT_TRUE(
+		fs::is_regular_file(inferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "Layers" / "LinearInitialization.h")
+	);
+	const std::string runtimeModelsCpp = ReadTextFile(inferRoot / "src" / "private" / "RocketForgeInference" / "Networks" / "Model.cpp");
 	ASSERT_TRUE(runtimeModelsCpp.find("torch::optim") == std::string::npos);
 	ASSERT_TRUE(runtimeModelsCpp.find("ModelOptimizer") == std::string::npos);
-	ASSERT_TRUE(runtimeModelsCpp.find("GIGALEARN_INFERENCE_ONLY") == std::string::npos);
-	const std::string runtimeGigaCMake = ReadTextFile(inferRoot / "CMakeLists.txt");
-	ASSERT_TRUE(runtimeGigaCMake.find("GIGALEARN_INFERENCE_ONLY") == std::string::npos);
-	const fs::path sourceInferRoot = fs::path(FORGE_SOURCE_DIR) /
-		"ForgeTraining" / "GigaLearn" / "GigaLearnInfer";
+	const std::string runtimeInferenceCMake = ReadTextFile(inferRoot / "CMakeLists.txt");
+	ASSERT_TRUE(fs::is_regular_file(inferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "NetworkSet.h"));
+	ASSERT_TRUE(fs::is_regular_file(inferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "NetworkSetConfig.h"));
+	ASSERT_TRUE(fs::is_regular_file(inferRoot / "src" / "private" / "RocketForgeInference" / "Networks" / "NetworkSet.cpp"));
+	ASSERT_TRUE(runtimeInferenceCMake.find("src/private/RocketForgeInference/Networks/NetworkSet.cpp") != std::string::npos);
+	const fs::path projection = "src/private/RocketForgeInference/Networks/Layers/ProjectionBias.cpp";
+	EXPECT_TRUE(fs::is_regular_file(inferRoot / projection));
+	EXPECT_TRUE(fs::is_regular_file(inferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "Layers" / "ProjectionBias.h"));
+	EXPECT_NE(runtimeInferenceCMake.find(projection.generic_string()), std::string::npos);
+
+	const fs::path sourceInferRoot = fs::path(FORGE_SOURCE_DIR) / "ForgeTraining" / "Learner" / "Inference";
 	ASSERT_EQ(
-		ReadTextFile(inferRoot / "src" / "private" / "Agent.cpp"),
-		ReadTextFile(sourceInferRoot / "src" / "private" / "Agent.cpp"));
-	ASSERT_EQ(runtimeModels, ReadTextFile(
-		sourceInferRoot / "src" / "public" / "GigaLearnInfer" / "Models.h"));
-	const std::string runtimeInfer = ReadTextFile(
-		inferRoot / "src" / "public" / "GigaLearnInfer" / "InferUnit.h");
+		ReadTextFile(inferRoot / "src" / "private" / "RocketForgeInference" / "Agents" / "Agent.cpp"),
+		ReadTextFile(sourceInferRoot / "src" / "private" / "RocketForgeInference" / "Agents" / "Agent.cpp")
+	);
+	ASSERT_EQ(runtimeModels, ReadTextFile(sourceInferRoot / "src" / "public" / "RocketForgeInference" / "Networks" / "Model.h"));
+	const std::string runtimeInfer = ReadTextFile(inferRoot / "src" / "public" / "RocketForgeInference" / "Inference" / "InferUnit.h");
 	ASSERT_TRUE(runtimeInfer.find("captureDiagnostics") != std::string::npos);
 	ASSERT_TRUE(runtimeInfer.find("BatchInfer") != std::string::npos);
 	const std::string runtimePolicy = ReadTextFile(
@@ -594,6 +689,38 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 		ReadTextFile(sourceRLBotRuntime / "RLBotLauncher.cpp"));
 	const std::string runtimeCMake = ReadTextFile(packageRoot / "RocketForgeRLBot" / "CMakeLists.txt");
 	ASSERT_TRUE(runtimeCMake.find("add_executable(RLBotCore") != std::string::npos);
+
+	// The package names the runner's files one by one, so a source added to the runner must be added there too.
+	const std::string runnerCMake = ReadTextFile(fs::path(FORGE_SOURCE_DIR) / "RLBot" / "CMakeLists.txt");
+	const size_t sourceListStart = runnerCMake.find("set(RLBOT_RUNTIME_SOURCES");
+	ASSERT_NE(sourceListStart, std::string::npos);
+	const std::string sourceList = runnerCMake.substr(sourceListStart, runnerCMake.find(')', sourceListStart) - sourceListStart);
+	const std::regex runtimeSourcePattern(R"(src/Runtime/\w+\.cpp)");
+	const fs::path packagedRuntime = packageRoot / "RocketForgeRLBot" / "src" / "Runtime";
+	int runtimeSourceCount = 0;
+
+	for (std::sregex_iterator it(sourceList.begin(), sourceList.end(), runtimeSourcePattern), end; it != end; ++it) {
+		const std::string source = it->str();
+		ASSERT_TRUE(fs::exists(packageRoot / "RocketForgeRLBot" / source)) << source;
+		ASSERT_NE(runtimeCMake.find(source), std::string::npos) << source;
+		runtimeSourceCount++;
+	}
+
+	ASSERT_GT(runtimeSourceCount, 0);
+
+	// A packaged file can only include the runner headers that were packaged with it.
+	const std::regex localIncludePattern(R"re(#include "(\w+\.h)")re");
+
+	for (const fs::directory_entry& packagedFile : fs::directory_iterator(packagedRuntime)) {
+		const std::string text = ReadTextFile(packagedFile.path());
+
+		for (std::sregex_iterator it(text.begin(), text.end(), localIncludePattern), end; it != end; ++it) {
+			const std::string header = (*it)[1].str();
+
+			if (fs::exists(sourceRLBotRuntime / header))
+				ASSERT_TRUE(fs::exists(packagedRuntime / header)) << packagedFile.path().filename() << " includes " << header;
+		}
+	}
 	ASSERT_TRUE(runtimeCMake.find("add_executable(RLBot src/Runtime/RLBotLauncher.cpp)") != std::string::npos);
 	ASSERT_TRUE(runtimeCMake.find("target_link_libraries(RLBot PRIVATE shell32)") != std::string::npos);
 	ASSERT_EQ(ReadTextFile(packageRoot / "rlbot/device.txt"), "cpu\n");
@@ -642,9 +769,8 @@ TEST(SubmittalExport, WritesPortableBobPackage)
 	// Policy-only agents do not produce a SHARED_HEAD.lt checkpoint artifact.
 	savedAgent.sharedHead.layerSizes = {};
 	setup.agentSetup = RocketForge::CaptureAgentSetupSnapshot(savedAgent);
-	ASSERT_TRUE(GGL::JsonSaveToFile(
-		setup,
-		storage.SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, storage.SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME)
+	);
 	ASSERT_TRUE(fs::remove(checkpoint / "SHARED_HEAD.lt"));
 
 	ExportVersionForSubmittal(agentName, buildName, segment.segmentId, outputParent, metadata, true);
@@ -657,13 +783,14 @@ TEST(SubmittalExport, CommentNamingRegistrationMacroIsNotARegistration)
 	TempFolder temp{ RocketForgeTests::TestTempDir() };
 	WriteTextFile(
 		temp.path / "src" / "CommentedAgent.cpp",
-		"#include <GigaLearnInfer/AgentRegistry.h>\n"
+		"#include <RocketForgeInference/Agents/AgentRegistry.h>\n"
 		"REGISTER_AGENT(\"commented-agent\", Agent)\n"
 		"// A custom builder needs REGISTER_OBS_BUILDER in its own source file.\n"
-		"const char* obsName = \"AdvancedObs\";\n");
+		"const char* obsName = \"AdvancedObs\";\n"
+	);
 
 	const RocketForgeTraining::SubmittalExportInternal::BotSourceExport exported =
-		RocketForgeTraining::SubmittalExportInternal::ResolveBotSourceExport(temp.path, "commented-agent", "AdvancedObs", "");
+		RocketForgeTraining::SubmittalExportInternal::ResolveBotSourceExport(temp.path, "commented-agent", "AdvancedObs", "", {});
 	EXPECT_EQ(exported.rlgymFiles.count("src/RLGymCPP/ObsBuilders/AdvancedObs.cpp"), size_t(1));
 }
 
@@ -672,16 +799,319 @@ TEST(SubmittalExport, AdvancedObsPaddedShipsItsBaseBuilder)
 	TempFolder temp{ RocketForgeTests::TestTempDir() };
 	WriteTextFile(
 		temp.path / "src" / "PaddedAgent.cpp",
-		"#include <GigaLearnInfer/AgentRegistry.h>\n"
-		"REGISTER_AGENT(\"padded-agent\", Agent)\n");
+		"#include <RocketForgeInference/Agents/AgentRegistry.h>\n"
+		"REGISTER_AGENT(\"padded-agent\", Agent)\n"
+	);
 
 	const RocketForgeTraining::SubmittalExportInternal::BotSourceExport exported =
-		RocketForgeTraining::SubmittalExportInternal::ResolveBotSourceExport(temp.path, "padded-agent", "AdvancedObsPadded", "");
+		RocketForgeTraining::SubmittalExportInternal::ResolveBotSourceExport(temp.path, "padded-agent", "AdvancedObsPadded", "", {});
 	EXPECT_EQ(exported.rlgymFiles.count("src/RLGymCPP/ObsBuilders/AdvancedObsPadded.cpp"), size_t(1));
 	EXPECT_EQ(exported.rlgymFiles.count("src/RLGymCPP/ObsBuilders/AdvancedObsPadded.h"), size_t(1));
 	EXPECT_EQ(exported.rlgymFiles.count("src/RLGymCPP/ObsBuilders/AdvancedObs.cpp"), size_t(1));
 	EXPECT_EQ(exported.rlgymFiles.count("src/RLGymCPP/ObsBuilders/AdvancedObs.h"), size_t(1));
-	EXPECT_NE(exported.registrationSource.find("RLGC::AdvancedObsPadded>(agent.maxTeamSize)"), std::string::npos);
+	EXPECT_EQ(exported.rlgymFiles.count("src/RLGymCPP/ObsBuilders/CarSlots.h"), size_t(1));
+	const std::string versionedBuilder = "RocketForge::MakeForBehaviorVersion<RLGC::AdvancedObsPadded, RLGC::AdvancedObsPaddedV1>(\n"
+										 "        agent.behaviorVersion, agent.maxTeamSize)";
+	EXPECT_NE(exported.registrationSource.find(versionedBuilder), std::string::npos);
+	EXPECT_NE(exported.registrationSource.find("RocketForge::EntityObs>(agent.maxTeamSize)"), std::string::npos);
+}
+
+TEST(SubmittalExport, EveryBuiltInObsBuilderShipsTheSourcesItIncludes) {
+	const fs::path botRoot = RocketForgeTests::TestTempDir("bot");
+	WriteTextFile(
+		botRoot / "src" / "ObsAgent.cpp",
+		"#include <RocketForgeInference/Agents/AgentRegistry.h>\nREGISTER_AGENT(\"obs-agent\", Agent)\n"
+	);
+
+	const fs::path rlgymRoot = fs::path(FORGE_SOURCE_DIR) / "ForgeTraining" / "RLGym";
+	const std::set<std::string> shippedByEveryPackage = {"ObsBuilder.h", "ActionParser.h"};
+	const std::regex includePattern(R"re(^\s*#\s*include\s*[<"]([^>"]+)[>"])re");
+
+	for (const std::string builder : {"DefaultObs", "DefaultObsPadded", "AdvancedObs", "AdvancedObsPadded", "EntityObs"}) {
+		SCOPED_TRACE(builder);
+		const RocketForgeTraining::SubmittalExportInternal::BotSourceExport exported =
+			RocketForgeTraining::SubmittalExportInternal::ResolveBotSourceExport(botRoot, "obs-agent", builder, "", {});
+		int includesChecked = 0;
+
+		for (const fs::path& file : exported.rlgymFiles) {
+			std::istringstream lines(ReadTextFile(rlgymRoot / file));
+			std::string line;
+			std::smatch match;
+
+			while (std::getline(lines, line)) {
+				if (!std::regex_search(line, match, includePattern))
+					continue;
+
+				// Every package ships the other RLGym headers; only the observation builders and DefaultAction are chosen one by one.
+				const fs::path included = file.parent_path() / fs::path(match[1].str()).filename();
+				if (shippedByEveryPackage.contains(included.filename().string()) || !fs::is_regular_file(rlgymRoot / included))
+					continue;
+
+				++includesChecked;
+				EXPECT_TRUE(exported.rlgymFiles.contains(included)) << file.generic_string() << " includes " << included.generic_string();
+
+				fs::path source = included;
+				source.replace_extension(".cpp");
+				if (fs::is_regular_file(rlgymRoot / source))
+					EXPECT_TRUE(exported.rlgymFiles.contains(source)) << source.generic_string();
+			}
+		}
+
+		EXPECT_GT(includesChecked, 0);
+	}
+}
+
+TEST(SubmittalExport, ACustomEncoderShipsWithTheSourcesItIncludes) {
+	using RocketForgeTraining::SubmittalExportInternal::ResolveBotSourceExport;
+	TempFolder temp{RocketForgeTests::TestTempDir()};
+	WriteTextFile(
+		temp.path / "src" / "EncoderAgent.cpp",
+		"#include <RocketForgeInference/Agents/AgentRegistry.h>\n"
+		"REGISTER_AGENT(\"encoder-agent\", Agent)\n"
+	);
+	WriteTextFile(temp.path / "src" / "Encoders" / "RowEncoder.h", "#include \"RowMath.h\"\n");
+	WriteTextFile(temp.path / "src" / "Encoders" / "RowMath.h", "");
+	WriteTextFile(temp.path / "src" / "Encoders" / "RowKernel.cu", "");
+	WriteTextFile(
+		temp.path / "src" / "Encoders" / "RowEncoder.cpp",
+		"#include \"RowEncoder.h\"\n"
+		"REGISTER_ENCODER(\"RowEncoder\", RowEncoder)\n"
+	);
+
+	const auto exported = ResolveBotSourceExport(temp.path, "encoder-agent", "AdvancedObs", "", {"RowEncoder"});
+
+	const std::set<fs::path> expected = {"src/Encoders/RowEncoder.cpp", "src/Encoders/RowEncoder.h", "src/Encoders/RowMath.h"};
+	EXPECT_EQ(exported.botFiles, expected);
+	EXPECT_THROW(ResolveBotSourceExport(temp.path, "encoder-agent", "AdvancedObs", "", {"MissingEncoder"}), std::runtime_error);
+}
+
+TEST(SubmittalExport, AnEncoderRegisteredInTheAgentSourceIsRefused) {
+	using RocketForgeTraining::SubmittalExportInternal::ResolveBotSourceExport;
+	TempFolder temp{RocketForgeTests::TestTempDir()};
+	WriteTextFile(
+		temp.path / "src" / "EncoderAgent.cpp",
+		"#include <RocketForgeInference/Agents/AgentRegistry.h>\n"
+		"REGISTER_AGENT(\"encoder-agent\", Agent)\n"
+		"REGISTER_ENCODER(\"RowEncoder\", RowEncoder)\n"
+	);
+
+	EXPECT_THROW(ResolveBotSourceExport(temp.path, "encoder-agent", "AdvancedObs", "", {"RowEncoder"}), std::runtime_error);
+}
+
+enum class ExportEncoder { CustomPreset, DefaultPreset, Modular };
+
+static void CheckEntityPolicyRoundTrip(ExportEncoder encoder) {
+	using namespace RocketForge;
+	using namespace RocketForgeTraining;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	const bool useDefaultPreset = encoder == ExportEncoder::DefaultPreset;
+	const EngineTestBot bot = MakeEngineTestBot(root, useDefaultPreset ? "test-default-entity-export" : "test-entity-export", 2, 0);
+	const auto agent = AgentRegistry::Create(bot.agentName);
+
+	if (encoder == ExportEncoder::Modular) {
+		using namespace RocketForge::Entity;
+		agent->ConfigureEntityEncoder(
+			{.width = 16, .layers = {TransformerBlock{Tokens::All, 4, 32}}, .readout = {SelfToken{}, AttentionPool{Tokens::Field, 4}}}
+		);
+		agent->policy.layerSizes = {24};
+	} else if (useDefaultPreset) {
+		using namespace RocketForge::Entity;
+		agent->ConfigureEntityEncoder({.width = 192, .layers = {CrossAttention{Tokens::Self, Tokens::Field, 6}, Normalize{Tokens::Self}}});
+	} else {
+		using namespace RocketForge::Entity;
+		agent->ConfigureEntityEncoder(
+			{.width = 96, .layers = {Repeat(2, {SelfAttention{Tokens::All, 4}}), Repeat(2, {FeedForward{Tokens::All, 160}})}}
+		);
+		agent->policy.activationType = RocketForge::ModelActivationType::SWIGLU;
+		agent->addLayerNorm = false;
+		agent->policy.layerSizes = {80, 48};
+	}
+	agent->trainingEngineVersion = 2;
+	BuildStorage storage(root / "EngineBot" / "Models", bot.buildName);
+	const auto segment = storage.LoadSegmentById(bot.segmentId).value();
+	const auto setupPath = storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME;
+	auto setup = RocketForge::LoadTrainingSetupSnapshot(setupPath).value();
+	setup.agentSetup = CaptureAgentSetupSnapshot(*agent);
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, setupPath));
+	const int width = RocketForge::EntityObsLayout::Width(1);
+	auto built = agent->MakeInferenceNetworks(width, 90, torch::kCPU);
+	const auto checkpoint = storage.SegmentCheckpointsRoot(segment.folderName) / "1000";
+	const int prefix = RocketForge::EntityObsLayout::CARS_BEGIN;
+	const auto affine = torch::stack({torch::linspace(-0.4f, 0.4f, prefix), torch::linspace(0.7f, 1.3f, prefix)});
+	built->Policy().SetInputAffine(affine);
+	built->Save(checkpoint);
+
+	// An explicit output directory lets a separate build test compile and evaluate these exact package sources and weights.
+	const char* artifacts = std::getenv("ROCKETFORGE_ATTENTION_EXPORT_DIR");
+	fs::path parent = artifacts ? fs::path(artifacts) : root / "E";
+	if (artifacts && useDefaultPreset)
+		parent /= "default";
+	if (artifacts && encoder == ExportEncoder::Modular)
+		parent /= "modular";
+	const fs::path package = ExportEngineTestBot(bot, parent);
+	ASSERT_TRUE(IsPackedFile(package / "ForgeTraining/Learner/Inference/src/public/RocketForgeInference/Networks/Layers/ModelActivation.h")
+	);
+	ASSERT_TRUE(
+		IsPackedFile(package / "ForgeTraining/Learner/Inference/src/private/RocketForgeInference/Networks/Encoders/EntityEncoder.cpp")
+	);
+	ASSERT_TRUE(IsPackedFile(package / "ForgeTraining/RLGym/src/RLGymCPP/TypeName.cpp"));
+	ASSERT_TRUE(IsPackedFile(package / "ForgeTraining/RLGym/src/RLGymCPP/ObsBuilders/AdvancedObsPadded.cpp"));
+	ASSERT_FALSE(fs::exists(package / "rlbot" / "SHARED_HEAD.lt"));
+	auto packedSetup = AgentSetupSnapshotFromJson(nlohmann::json::parse(ReadTextFile(package / "rlbot" / "agent_setup.json")));
+	ASSERT_TRUE(packedSetup);
+	Agent runtime;
+	ApplyAgentSetupSnapshot(runtime, *packedSetup);
+	auto loaded = runtime.MakeInferenceNetworks(width, 90, torch::kCPU);
+	loaded->Load(package / "rlbot");
+	const auto rows = torch::linspace(-1.f, 1.f, 2 * width).reshape({2, width});
+	rows.select(1, width - 1).copy_(torch::tensor({0.f, 1.f}));
+	const auto expected = built->Policy().Forward(rows);
+	ASSERT_TRUE(expected.equal(loaded->Policy().Forward(rows)));
+	if (artifacts) {
+		const nlohmann::json reference = {
+			{"width", width},
+			{"rows", RocketForge::TENSOR_TO_VEC<float>(rows.flatten())},
+			{"logits", RocketForge::TENSOR_TO_VEC<float>(expected.detach().flatten())},
+			{"package", package.string()}
+		};
+		WriteTextFile(parent / "reference.json", reference.dump());
+	}
+}
+
+TEST(SubmittalExport, EntityPolicyRoundTrip) {
+	ROCKETFORGE_REQUIRE_RLBOT_CPP_INTERFACE();
+	CheckEntityPolicyRoundTrip(ExportEncoder::CustomPreset);
+}
+
+TEST(SubmittalExport, DefaultEntityPolicyRoundTrip) {
+	ROCKETFORGE_REQUIRE_RLBOT_CPP_INTERFACE();
+	CheckEntityPolicyRoundTrip(ExportEncoder::DefaultPreset);
+}
+
+TEST(SubmittalExport, ModularEntityPolicyRoundTrip) {
+	ROCKETFORGE_REQUIRE_RLBOT_CPP_INTERFACE();
+	CheckEntityPolicyRoundTrip(ExportEncoder::Modular);
+}
+
+TEST(SubmittalExport, OmitsASwiGLUCritic) {
+	ROCKETFORGE_REQUIRE_RLBOT_CPP_INTERFACE();
+	using namespace RocketForge;
+	using namespace RocketForgeTraining;
+	using namespace RocketForge;
+
+	torch::NoGradGuard guard;
+	TempFolder temp{RocketForgeTests::TestTempDir()};
+	const auto bot = MakeEngineTestBot(temp.path, "critic-swiglu-export", 2, 0);
+	const auto agent = AgentRegistry::Create(bot.agentName);
+
+	agent->trainingEngineVersion = 2;
+	agent->ConfigureDenseNetwork({6});
+	agent->policy.layerSizes = {5};
+	agent->critic.layerSizes = {5};
+	agent->critic.activationType = ModelActivationType::SWIGLU;
+	agent->modelActivationType = ModelActivationType::TANH;
+	agent->addLayerNorm = false;
+
+	BuildStorage storage(temp.path / "EngineBot" / "Models", bot.buildName);
+	const auto segment = storage.LoadSegmentById(bot.segmentId).value();
+	const auto setupPath = storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME;
+	auto setup = LoadTrainingSetupSnapshot(setupPath).value();
+
+	setup.agentSetup = CaptureAgentSetupSnapshot(*agent);
+	ASSERT_TRUE(JsonSaveToFile(setup, setupPath));
+
+	RocketForge::NetworkSet trained(
+		{.policy = ResolveModelConfig(*agent, agent->policy),
+		 .critic = ResolveModelConfig(*agent, agent->critic),
+		 .sharedHead = ResolveModelConfig(*agent, agent->sharedHead),
+		 .addLayerNorm = agent->addLayerNorm},
+		{4, 3, 1, 1},
+		torch::kCPU
+	);
+
+	const auto checkpoint = storage.SegmentCheckpointsRoot(segment.folderName) / "1000";
+	trained.Save(checkpoint);
+
+	const auto rows = torch::linspace(-1.f, 1.f, 8).reshape({2, 4});
+	const auto logits = [&](RocketForge::NetworkSet& models) { return models.Policy().Forward(models.SharedHead()->Forward(rows)); };
+	const auto expected = logits(trained);
+
+	const auto package = ExportEngineTestBot(bot, temp.path / "E") / "rlbot";
+	const auto metadata = nlohmann::json::parse(ReadTextFile(package / "agent_setup.json"));
+	EXPECT_FALSE(metadata.contains("critic"));
+	const auto packedSetup = AgentSetupSnapshotFromJson(metadata);
+	ASSERT_TRUE(packedSetup);
+	Agent runtime;
+	ApplyAgentSetupSnapshot(runtime, *packedSetup);
+	const auto checkPolicy = [&](const Agent& source, const fs::path& weights) {
+		auto loaded = source.MakeInferenceNetworks(4, 3, torch::kCPU);
+		loaded->Load(weights);
+		EXPECT_TRUE(expected.equal(logits(*loaded)));
+	};
+	checkPolicy(*agent, checkpoint);
+	checkPolicy(runtime, package);
+}
+
+// The package names its inference files one by one, so a file that a shipped file starts to need is easy to leave out.
+TEST(SubmittalExport, InferenceFilesShipWhatTheyIncludeAndDefine) {
+	const fs::path sourceRoot = fs::path(FORGE_SOURCE_DIR) / "ForgeTraining" / "Learner" / "Inference" / "src";
+	const fs::path packageRoot = RocketForgeTests::TestTempDir();
+	RocketForgeTraining::SubmittalExportInternal::CopyMinimalInference(FORGE_SOURCE_DIR, packageRoot);
+	const fs::path packagedRoot = packageRoot / "Learner" / "Inference" / "src";
+	const std::regex includePattern(R"re(^\s*#\s*include\s*[<"]([^>"]+)[>"])re");
+	int includesChecked = 0;
+
+	for (const auto& entry : fs::recursive_directory_iterator(packagedRoot)) {
+		if (!entry.is_regular_file())
+			continue;
+
+		const fs::path file = fs::relative(entry.path(), packagedRoot);
+		SCOPED_TRACE(file.generic_string());
+
+		// A header's functions are defined in the source file of the same name, which the package must then build.
+		fs::path source = fs::path("private") / fs::relative(file, *file.begin());
+		source.replace_extension(".cpp");
+		if (file.extension() == ".h" && fs::is_regular_file(sourceRoot / source))
+			EXPECT_TRUE(fs::is_regular_file(packagedRoot / source)) << source.generic_string();
+
+		// A package builds without the model kernels, so includes only a kernel build compiles need not ship.
+		std::vector<bool> kernelOnlyBlocks;
+		std::istringstream lines(ReadTextFile(entry.path()));
+		std::string line;
+
+		while (std::getline(lines, line)) {
+			const size_t first = line.find_first_not_of(" \t");
+			const std::string directive = first == std::string::npos ? "" : line.substr(first);
+
+			if (directive.starts_with("#if")) {
+				kernelOnlyBlocks.push_back(directive.find("defined(RG_CUDA_MODEL_KERNELS)") != std::string::npos);
+			} else if (directive.starts_with("#else") || directive.starts_with("#elif")) {
+				ASSERT_FALSE(kernelOnlyBlocks.empty());
+				kernelOnlyBlocks.back() = false;
+			} else if (directive.starts_with("#endif")) {
+				ASSERT_FALSE(kernelOnlyBlocks.empty());
+				kernelOnlyBlocks.pop_back();
+			}
+
+			std::smatch match;
+			const bool kernelOnly = std::find(kernelOnlyBlocks.begin(), kernelOnlyBlocks.end(), true) != kernelOnlyBlocks.end();
+			if (kernelOnly || !std::regex_search(line, match, includePattern))
+				continue;
+
+			const fs::path included = match[1].str();
+
+			for (const fs::path& candidate : {"public" / included, "private" / included, file.parent_path() / included}) {
+				if (!fs::is_regular_file(sourceRoot / candidate))
+					continue;
+
+				++includesChecked;
+				EXPECT_TRUE(fs::is_regular_file(packagedRoot / candidate)) << candidate.generic_string();
+				break;
+			}
+		}
+	}
+
+	EXPECT_GT(includesChecked, 50);
 }
 
 TEST(SubmittalExport, PredictionEngineAloneNeedsV3)
@@ -881,12 +1311,14 @@ TEST(SubmittalExport, SegmentSetupPicksEngine)
 
 	// A segment saved before setups were recorded trained on v2, though the agent now defaults to v3.
 	fs::remove(setupPath);
-	WriteTextFile(setupPath.parent_path() / "checkpoints" / "1000" / "SHARED_HEAD.lt", "shared head");
 	const fs::path packageRoot = ExportEngineTestBot(bot, temp.path / "L");
 	const nlohmann::json runtimeSetup = nlohmann::json::parse(ReadTextFile(packageRoot / "rlbot" / "agent_setup.json"));
 	EXPECT_EQ(runtimeSetup.at("training_engine_version"), 2);
 	EXPECT_EQ(runtimeSetup.at("ball_prediction_engine_version"), 2);
 	EXPECT_FALSE(fs::exists(packageRoot / "ForgeTraining" / "RLGym" / "RocketSimV3"));
+
+	WriteTextFile(setupPath.parent_path() / "checkpoints" / "1000" / "SHARED_HEAD.lt", "shared head");
+	EXPECT_THROW(ExportEngineTestBot(bot, temp.path / "Mismatch"), std::runtime_error);
 }
 
 TEST(SubmittalExport, KeepsHivemindAndPortableCommandsConsistent)
@@ -933,6 +1365,28 @@ TEST(SubmittalExport, KeepsHivemindAndPortableCommandsConsistent)
 
 	WriteTextFile(source, "[settings]\nhivemind = true # grouped\n[details]\nhivemind = false\n");
 	ASSERT_TRUE(ReadSubmittalBotMetadata(source, metadata.name).hivemind);
+}
+
+TEST(SubmittalExport, TheShadowArenaTravelsInTheLaunchCommands) {
+	using RocketForgeTraining::SubmittalExportInternal::MakePortableBotToml;
+
+	const fs::path source = RocketForgeTests::TestTempDir() / "bot.toml";
+	WriteTextFile(source, "[settings]\nrun_command = \"old.exe\"\nrun_command_linux = \"old\"\n[details]\n");
+	const bool hasLoadout = false;
+
+	for (const bool useShadowArena : {false, true}) {
+		SCOPED_TRACE(useShadowArena);
+		RocketForgeTraining::SubmittalBotMetadata metadata;
+		metadata.useShadowArena = useShadowArena;
+		const std::string options = useShadowArena ? " --hivemind on --shadow on\"" : " --hivemind on\"";
+
+		// A bot without a bot.toml gets a generated one.
+		for (const fs::path& input : {fs::path{}, source}) {
+			const std::string output = MakePortableBotToml(input, metadata, hasLoadout);
+			EXPECT_NE(output.find("run_command = \"RLBot.exe" + options), std::string::npos) << output;
+			EXPECT_NE(output.find("run_command_linux = \"./RLBot" + options), std::string::npos) << output;
+		}
+	}
 }
 
 TEST(SubmittalExport, DefaultsToCpuWhateverTheLocalDeviceSelection)

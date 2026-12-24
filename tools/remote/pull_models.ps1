@@ -8,15 +8,17 @@
   (non-destructive: never deletes local files, never overwrites a newer local file).
   Safe to run repeatedly.
 
+  A preset's settings file that exists here is never replaced:
+  with -Agent, it only gets the progress a remote run recorded in R2's copy, and every other local edit stays.
+  To take R2's queue instead, delete or rename the local file first.
+  A checkpoint whose upload was cut off is skipped and named.
+
   With no arguments it pulls the entire Bots tree.
-  -Agent pulls that agent's whole Models tree plus the preset's settings file.
+  -Agent pulls that agent's whole Models tree.
   -Agent -TrainingOnly pulls only what the agent's stage queue needs,
   as listed by the built ForgeConsoleTrainer (`sync-manifest`):
-  the preset's settings file first (it names the segments a remote run created),
-  then the build's metadata, then the queue's segments,
+  the build's metadata, then the queue's segments,
   the lineage's recent-policy and skill-benchmark pools, and the static opponents.
-  It then copies the segment ids the remote run recorded into the local settings file,
-  keeping every other local edit.
 
   The preset is always named explicitly (-Preset, else main) rather than following the GUI's selection,
   and the settings file is whatever the trainer's `settings-path` reports for it.
@@ -30,7 +32,7 @@
 
 .PARAMETER TrainingOnly
   With -Agent: pull only the files the agent's stage queue needs
-  (three passes: the preset's settings file, build metadata, then the full manifest).
+  (two passes: build metadata, then the full manifest).
 
 .PARAMETER TempCheckpoints
   With -TrainingOnly: also pull the newest remote autosave (temp_checkpoints/) of each queue segment,
@@ -78,6 +80,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+
+. (Join-Path $PSScriptRoot "SyncCommon.ps1")
 
 # --stats lines log at INFO by default, below rclone's NOTICE log level, so raise them to NOTICE.
 # The outer @() keeps a one-element result an array: an if returning @('-P') yields the string '-P', which splats as '-' and 'P'.
@@ -135,38 +139,67 @@ function Resolve-BuildFolder {
     return ConvertTo-BuildFolderName $BuildName
 }
 
-# Writes rclone filter lines to a temp file and returns its path.
-# rclone reads the file byte-for-byte, so it must be UTF-8 without a BOM.
-function Write-FilterFile {
-    param([string[]]$Lines)
-
-    if (-not $Lines) { throw "Filter list is empty." }
-
-    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("rocketforge_sync_" + [System.IO.Path]::GetRandomFileName() + ".txt")
-    [System.IO.File]::WriteAllText($path, (($Lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
-    return $path
-}
-
-# Consumes and deletes the filter file, whether or not rclone succeeded.
-function Invoke-FilteredPull {
-    param([string]$FilterFile, [string]$Label)
-
-    try {
-        $localBots = Join-Path $RepoRoot "Bots"
-        Write-Host "==> Pulling $Label`: r2:$Bucket/Bots -> $localBots" -ForegroundColor Cyan
-        rclone copy "r2:$Bucket/Bots" $localBots --filter-from $FilterFile --update --transfers 8 --checkers 16 @RcloneProgress
-        if ($LASTEXITCODE -ne 0) { throw "rclone copy ($Label) failed (exit $LASTEXITCODE)." }
-    }
-    finally {
-        Remove-Item $FilterFile -ErrorAction SilentlyContinue
-    }
-}
-
 # rclone filter patterns treat these characters as glob syntax.
 function ConvertTo-RcloneGlobLiteral {
     param([string]$Path)
 
     return ($Path -replace '([\\*?\[\]{}])', '\$1')
+}
+
+# Lists the remote files the filter rules select, relative to Bots/.
+function Get-RemoteFiles {
+    param([string[]]$Rules)
+
+    $filterFile = Write-RcloneListFile $Rules
+    try {
+        $files = @(rclone lsf -R --files-only --filter-from $filterFile "r2:$Bucket/Bots")
+        if ($LASTEXITCODE -ne 0) { throw "rclone lsf failed (exit $LASTEXITCODE)." }
+    }
+    finally {
+        Remove-Item -LiteralPath $filterFile -ErrorAction SilentlyContinue
+    }
+
+    return $files
+}
+
+# Returns the segment checkpoint folders in a remote listing whose upload was cut off.
+function Get-IncompleteCheckpoints {
+    param([string[]]$RemoteFiles)
+
+    $complete = @{}
+    foreach ($file in $RemoteFiles) {
+        if ($file -notmatch '^(?<folder>.+/segments/[^/]+/(temp_)?checkpoints/\d+)/(?<name>.+)$') { continue }
+
+        $complete[$matches.folder] = $complete[$matches.folder] -or $matches.name -eq $CheckpointLastFile
+    }
+
+    return @($complete.Keys | Where-Object { -not $complete[$_] } | Sort-Object)
+}
+
+# Copies the files the filter rules select from R2 to the local Bots folder, leaving out half-uploaded checkpoints,
+# which training and the GUI would otherwise load.
+function Invoke-FilteredPull {
+    param([string[]]$Rules, [string]$Label)
+
+    $localBots = Join-Path $RepoRoot "Bots"
+    Write-Host "==> Pulling $Label`: r2:$Bucket/Bots -> $localBots" -ForegroundColor Cyan
+
+    $remoteFiles = @(Get-RemoteFiles $Rules)
+    $incomplete = @(Get-IncompleteCheckpoints $remoteFiles)
+    foreach ($folder in $incomplete) { Write-Warning "Skipping half-uploaded checkpoint $folder" }
+
+    $files = @($remoteFiles | Where-Object { $incomplete -notcontains ($_ -replace '/[^/]+$', '') })
+    if (-not $files) { return }
+
+    # Copies the files just checked: a checkpoint whose upload starts after the listing would otherwise slip in half-done.
+    $listFile = Write-RcloneListFile $files
+    try {
+        rclone copy "r2:$Bucket/Bots" $localBots --files-from-raw $listFile --update --transfers 8 --checkers 16 @RcloneProgress
+        if ($LASTEXITCODE -ne 0) { throw "rclone copy ($Label) failed (exit $LASTEXITCODE)." }
+    }
+    finally {
+        Remove-Item -LiteralPath $listFile -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-NewestLocalCheckpoint {
@@ -180,14 +213,14 @@ function Get-NewestLocalCheckpoint {
 }
 
 # Groups autosave timesteps by temp_checkpoints root from `rclone lsf -R --files-only` output, each list ascending.
-# Files, not directories: a folder only counts once POLICY.lt has landed,
+# Files, not directories: a folder only counts once its last file has landed,
 # which skips folders the pod has only started uploading.
 function Get-TempCheckpointsByRoot {
     param([string[]]$RemoteFiles)
 
     $timestepsByRoot = @{}
     foreach ($file in $RemoteFiles) {
-        if ($file -notmatch '^(?<root>.+/temp_checkpoints)/(?<ts>\d+)/POLICY\.lt$') { continue }
+        if ($file -notmatch '^(?<root>.+/temp_checkpoints)/(?<ts>\d+)/(?<name>[^/]+)$' -or $matches.name -ne $CheckpointLastFile) { continue }
 
         if (-not $timestepsByRoot.ContainsKey($matches.root)) {
             $timestepsByRoot[$matches.root] = [System.Collections.Generic.List[UInt64]]::new()
@@ -207,24 +240,14 @@ function Get-TempCheckpointsByRoot {
 function Invoke-TempCheckpointPull {
     param([string]$Exe, [string[]]$ManifestArgs, [bool]$All)
 
-    $tempFilter = & $Exe sync-manifest @ManifestArgs --temp-checkpoints
-    if ($LASTEXITCODE -ne 0) { throw "sync-manifest --temp-checkpoints failed (exit $LASTEXITCODE)." }
+    $tempFilter = Get-SyncManifest $Exe ($ManifestArgs + "--temp-checkpoints")
 
     # The manifest escapes glob characters in ids; undo that to get the literal segment id.
     $segmentIds = @($tempFilter | ForEach-Object {
         if ($_ -match '/segments/(?<id>[^/]+)_\*/temp_checkpoints/') { $matches.id -replace '\\(.)', '$1' }
     })
 
-    $listFilter = Write-FilterFile $tempFilter
-    try {
-        $remoteFiles = rclone lsf -R --files-only --filter-from $listFilter "r2:$Bucket/Bots"
-        if ($LASTEXITCODE -ne 0) { throw "rclone lsf (temp checkpoints) failed (exit $LASTEXITCODE)." }
-    }
-    finally {
-        Remove-Item $listFilter -ErrorAction SilentlyContinue
-    }
-
-    $timestepsByRoot = Get-TempCheckpointsByRoot @($remoteFiles)
+    $timestepsByRoot = Get-TempCheckpointsByRoot (Get-RemoteFiles $tempFilter)
 
     if ($timestepsByRoot.Count -gt 0) {
         $rules = @($timestepsByRoot.Keys | Sort-Object | ForEach-Object {
@@ -234,7 +257,7 @@ function Invoke-TempCheckpointPull {
         })
         $rules += "- **"
         $label = if ($All) { "all autosaves" } else { "newest autosaves" }
-        Invoke-FilteredPull (Write-FilterFile $rules) $label
+        Invoke-FilteredPull $rules $label
     }
 
     foreach ($segmentId in $segmentIds) {
@@ -288,12 +311,19 @@ try {
     }
 
     if ([string]::IsNullOrWhiteSpace($Agent)) {
-        $rel = "Bots"
-        $localPath = Join-Path $RepoRoot $rel
-        Write-Host "==> Pulling r2:$Bucket/$rel -> $rel" -ForegroundColor Cyan
-        rclone copy "r2:$Bucket/$rel" $localPath --update --transfers 8 --checkers 16 @RcloneProgress
-        if ($LASTEXITCODE -ne 0) { throw "rclone copy failed (exit $LASTEXITCODE)." }
-        Write-Host "Done. Local checkpoints updated for: $rel" -ForegroundColor Green
+        Invoke-FilteredPull @("- forge_settings.json", "- presets/*.json", "+ **") "all bots"
+
+        $settingsFilter = Write-RcloneListFile @("+ forge_settings.json", "+ presets/*.json", "- **")
+        try {
+            rclone copy "r2:$Bucket/Bots" (Join-Path $RepoRoot "Bots") --filter-from $settingsFilter --ignore-existing @RcloneProgress
+            if ($LASTEXITCODE -ne 0) { throw "rclone copy (settings files) failed (exit $LASTEXITCODE)." }
+        }
+        finally {
+            Remove-Item -LiteralPath $settingsFilter -ErrorAction SilentlyContinue
+        }
+
+        Write-Host "Done. Local checkpoints updated for: Bots" -ForegroundColor Green
+        Write-Host "Settings files that already existed here were left as they are; pull with -Agent to take over a remote run's progress."
         return
     }
 
@@ -315,17 +345,28 @@ try {
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($settingsRel)) {
         throw "settings-path did not return a settings file for agent '$Agent' preset '$presetName'."
     }
-    $botsRelativeModels   = $modelsRel   -replace '^Bots/', ''
-    $botsRelativeSettings = $settingsRel -replace '^Bots/', ''
+    $botsRelativeModels = $modelsRel -replace '^Bots/', ''
 
-    # The settings file first: it carries createdSegmentId (the segment a remote run created or continued),
-    # which sync-manifest reads to decide what the queue needs. It may not exist remotely yet, so no hard-fail.
+    # The settings file first: it names the segments a remote run created or continued,
+    # and the merge stops the pull while a training run holds the preset.
     $localSettings = Join-Path $RepoRoot ($settingsRel -replace '/', '\')
-    Write-Host "==> Pulling r2:$Bucket/$settingsRel" -ForegroundColor Cyan
-    rclone copyto "r2:$Bucket/$settingsRel" $localSettings --update @RcloneProgress
+    Write-Host "==> Pulling the progress recorded in r2:$Bucket/$settingsRel" -ForegroundColor Cyan
+    $remoteSettings = Get-RemoteSettings $Bucket $settingsRel
+
+    if (-not $remoteSettings) {
+        Write-Warning "No remote $settingsRel; using the local settings."
+    }
+    elseif (Test-Path -LiteralPath $localSettings) {
+        Merge-RemoteProgress $exe.FullName $Agent $presetName $remoteSettings
+    }
+    else {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $localSettings) | Out-Null
+        Copy-Item -LiteralPath $remoteSettings -Destination $localSettings
+        Merge-RemoteProgress $exe.FullName $Agent $presetName $remoteSettings -MarkSynced
+    }
 
     if (-not $TrainingOnly) {
-        $rules = @("+ /$botsRelativeSettings")
+        $rules = @()
         if ([string]::IsNullOrWhiteSpace($Build)) {
             $rules += "+ /$botsRelativeModels/**"
         }
@@ -340,7 +381,7 @@ try {
         }
         $rules += "- **"
 
-        Invoke-FilteredPull (Write-FilterFile $rules) "agent '$Agent'"
+        Invoke-FilteredPull $rules "agent '$Agent'"
         Write-Host "Done. Local checkpoints updated for agent: $Agent" -ForegroundColor Green
         return
     }
@@ -351,46 +392,21 @@ try {
         Write-Host "==> Using build override '$Build'" -ForegroundColor Cyan
     }
 
-    # The manifest must follow the remote settings, which record the segments the remote run created.
-    # The --update pull above keeps a local copy that was re-saved after the push (e.g. by the GUI),
-    # and that copy still predicts segment ids instead of naming the real ones.
-    $remoteSettings = Join-Path ([System.IO.Path]::GetTempPath()) ("rocketforge_settings_" + [System.IO.Path]::GetRandomFileName() + ".json")
-    rclone copyto "r2:$Bucket/$settingsRel" $remoteSettings
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $remoteSettings)) {
-        $manifestArgs += @("--file", $remoteSettings)
-    }
-    else {
-        Write-Warning "No remote $settingsRel; building the manifest from the local settings."
-    }
+    # The manifest follows the remote settings: the local queue may have been edited since the remote run started.
+    if ($remoteSettings) { $manifestArgs += @("--file", $remoteSettings) }
 
-    try {
-        # Metadata pass first:
-        # the full manifest walks parent chains through segment.json files a remote run may have created since the last pull.
-        $metadata = & $exe.FullName sync-manifest @manifestArgs --metadata-only
-        if ($LASTEXITCODE -ne 0) { throw "sync-manifest --metadata-only failed (exit $LASTEXITCODE)." }
-        Invoke-FilteredPull (Write-FilterFile $metadata) "build metadata"
+    # Metadata pass first:
+    # the full manifest walks parent chains through segment.json files a remote run may have created since the last pull.
+    Invoke-FilteredPull (Get-SyncManifest $exe.FullName ($manifestArgs + @("--no-settings", "--metadata-only"))) "build metadata"
+    Invoke-FilteredPull (Get-SyncManifest $exe.FullName ($manifestArgs + "--no-settings")) "training manifest"
 
-        $full = & $exe.FullName sync-manifest @manifestArgs
-        if ($LASTEXITCODE -ne 0) { throw "sync-manifest failed (exit $LASTEXITCODE)." }
-        Invoke-FilteredPull (Write-FilterFile $full) "training manifest"
-
-        if ($TempCheckpoints) {
-            Invoke-TempCheckpointPull $exe.FullName $manifestArgs $AllTempCheckpoints.IsPresent
-        }
-
-        # The local settings stay on disk when they are newer, so give them the segments the remote run recorded;
-        # otherwise the local queue would not treat the pulled segments as its own.
-        if ($manifestArgs -contains "--file") {
-            & $exe.FullName merge-segment-ids --agent $Agent --preset $presetName --from $remoteSettings
-            if ($LASTEXITCODE -ne 0) { throw "merge-segment-ids failed (exit $LASTEXITCODE)." }
-        }
-    }
-    finally {
-        Remove-Item -LiteralPath $remoteSettings -ErrorAction SilentlyContinue
+    if ($TempCheckpoints) {
+        Invoke-TempCheckpointPull $exe.FullName $manifestArgs $AllTempCheckpoints.IsPresent
     }
 
     Write-Host "Done. Local files updated for the stage queue of agent: $Agent" -ForegroundColor Green
 }
 finally {
+    Remove-RemoteSettings $remoteSettings $settingsRel
     Pop-Location
 }

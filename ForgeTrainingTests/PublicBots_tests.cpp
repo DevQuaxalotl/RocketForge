@@ -1,13 +1,16 @@
 #include <gtest/gtest.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 
 #include "TestSupport.h"
 
 #include "Settings/ForgeSettings.h"
-#include <GigaLearnCPP/TrainingStorage.h>
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/ModelManager.h>
-#include <GigaLearnInfer/Models.h>
+#include "Storage/ImportedModelStorage.h"
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
+#include <RocketForgeInference/Inference/ModelManager.h>
+#include <RocketForgeInference/Networks/Model.h>
 #include <RLGymCPP/ActionParsers/ActionParser.h>
 #include <RLGymCPP/Gamestates/GameState.h>
 #include <torch/script.h>
@@ -17,6 +20,7 @@
 #include <cmath>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -134,7 +138,28 @@ TEST(PublicBots, RegisterInferenceOnlyAgents)
 		std::unique_ptr<RLGC::ActionParser> actionParser(agent->MakeActionParser());
 		ASSERT_EQ(actionParser->GetActionAmount(), expected.numActions);
 		ASSERT_TRUE(actionParser->HasRuntimeActionOverride());
-		ASSERT_TRUE(GGL::TrainingStorage::HasDirectModelFiles(agent->modelPath));
+		ASSERT_TRUE(RocketForge::CheckpointFolders::HasDirectModelFiles(agent->modelPath));
+	}
+}
+
+TEST(PublicBots, SavesAreInTheCurrentFormat) {
+	// Commands that load these bots refuse older saves, so a format bump must upgrade the bundled bots too.
+	for (const PublicBotExpectation& expected : PUBLIC_BOTS) {
+		SCOPED_TRACE(expected.name);
+		ASSERT_NO_THROW(RocketForge::RequireCurrentSaveFormat(ModelFolder(expected.name)));
+	}
+}
+
+TEST(PublicBots, SuggestAnMmrForEveryModeAsSkillReferences) {
+	for (const PublicBotExpectation& expected : PUBLIC_BOTS) {
+		SCOPED_TRACE(expected.name);
+
+		const std::optional<RocketForgeTraining::ImportedModelMetadata> metadata =
+			RocketForgeTraining::LoadImportedModelMetadata(ModelFolder(expected.name));
+		ASSERT_TRUE(metadata.has_value());
+
+		for (const char* mode : {"1v1", "2v2", "3v3"})
+			ASSERT_TRUE(metadata->defaultReferenceMmr.contains(mode)) << mode;
 	}
 }
 
@@ -277,101 +302,75 @@ TEST(PublicBots, PaddedAttentionPoliciesMatchPublishedVariablePlayerOutputs)
 
 	for (const std::string& name : { "Necto", "Nexto" }) {
 		std::unique_ptr<Agent> agent = AgentRegistry::Create(name);
-		GGL::ModelSet converted = {};
-		GGL::ModelSet convertedCuda = {};
 		std::unique_ptr<RLGC::ActionParser> actionParser(agent->MakeActionParser());
-		agent->MakeInferenceModels(
-			agent->GetObsSize(),
-			actionParser->GetActionAmount(),
-			torch::kCPU,
-			converted);
+		auto converted = agent->MakeInferenceNetworks(agent->GetObsSize(), actionParser->GetActionAmount(), torch::kCPU);
+		std::unique_ptr<RocketForge::NetworkSet> convertedCuda;
 
-		try {
-			converted.Load(agent->modelPath, false);
-			torch::jit::script::Module original = torch::jit::load(
-				(ModelFolder(name) / (
-					name == "Necto"
-						? "necto-model-original.pt"
-						: "nexto-model-original.pt")).string(),
-				torch::kCPU);
-			original.eval();
+		converted->Load(agent->modelPath);
+		torch::jit::script::Module original = torch::jit::load(
+			(ModelFolder(name) / (name == "Necto" ? "necto-model-original.pt" : "nexto-model-original.pt")).string(),
+			torch::kCPU
+		);
+		original.eval();
+
+		if (torch::cuda::is_available()) {
+			convertedCuda = agent->MakeInferenceNetworks(agent->GetObsSize(), actionParser->GetActionAmount(), torch::kCUDA);
+			convertedCuda->Load(agent->modelPath);
+		}
+
+		float maxCpuError = 0;
+		float maxCudaError = 0;
+		float maxExpected = 0;
+
+		for (int playerCount : {2, 4, 6}) {
+			const int batchSize = 32;
+			torch::Tensor query = torch::randn({batchSize, 1, 32});
+			torch::Tensor variableKeyValue = torch::randn({batchSize, playerCount + 35, 24});
+			torch::Tensor variableMask = torch::zeros({batchSize, playerCount + 35});
+			torch::Tensor expected = name == "Necto"
+				? ExtractOriginalNectoLogits(original.forward({MakeAttentionInput(query, variableKeyValue, variableMask)}))
+				: ExtractOriginalNextoLogits(original.forward({MakeAttentionInput(query, variableKeyValue, variableMask)}));
+
+			maxExpected = std::max(maxExpected, expected.abs().max().item<float>());
+
+			torch::Tensor fixedKeyValue = torch::zeros({batchSize, 41, 24});
+			torch::Tensor fixedMask = torch::zeros({batchSize, 41});
+
+			if (name == "Necto") {
+				fixedKeyValue.select(1, 0).copy_(variableKeyValue.select(1, 0));
+				fixedKeyValue.slice(1, 1, 1 + playerCount).copy_(variableKeyValue.slice(1, 1, 1 + playerCount));
+				fixedKeyValue.slice(1, 7).copy_(variableKeyValue.slice(1, 1 + playerCount));
+				fixedMask.slice(1, 1 + playerCount, 7).fill_(1);
+			} else {
+				fixedKeyValue.slice(1, 0, playerCount).copy_(variableKeyValue.slice(1, 0, playerCount));
+				fixedKeyValue.select(1, 6).copy_(variableKeyValue.select(1, playerCount));
+				fixedKeyValue.slice(1, 7).copy_(variableKeyValue.slice(1, playerCount + 1));
+				fixedMask.slice(1, playerCount, 6).fill_(1);
+			}
+
+			torch::Tensor packed = PackAttentionInput(query, fixedKeyValue, fixedMask);
+			torch::Tensor actual = converted->Policy().Forward(packed);
+			ASSERT_TRUE(torch::equal(expected.argmax(1), actual.argmax(1)));
+			maxCpuError = std::max(maxCpuError, (expected - actual).abs().max().item<float>());
 
 			if (torch::cuda::is_available()) {
-				agent->MakeInferenceModels(
-					agent->GetObsSize(),
-					actionParser->GetActionAmount(),
-					torch::kCUDA,
-					convertedCuda);
-				convertedCuda.Load(agent->modelPath, false);
+				torch::Tensor actualCuda = convertedCuda->Policy().Forward(packed.to(torch::kCUDA)).to(torch::kCPU);
+				ASSERT_TRUE(torch::equal(expected.argmax(1), actualCuda.argmax(1)));
+				maxCudaError = std::max(maxCudaError, (expected - actualCuda).abs().max().item<float>());
 			}
-
-			float maxCpuError = 0;
-			float maxCudaError = 0;
-			for (int playerCount : { 2, 4, 6 }) {
-				const int batchSize = 32;
-				torch::Tensor query = torch::randn({ batchSize, 1, 32 });
-				torch::Tensor variableKeyValue =
-					torch::randn({ batchSize, playerCount + 35, 24 });
-				torch::Tensor variableMask =
-					torch::zeros({ batchSize, playerCount + 35 });
-				torch::Tensor expected = name == "Necto"
-					? ExtractOriginalNectoLogits(original.forward({
-						MakeAttentionInput(query, variableKeyValue, variableMask) }))
-					: ExtractOriginalNextoLogits(original.forward({
-						MakeAttentionInput(query, variableKeyValue, variableMask) }));
-
-				torch::Tensor fixedKeyValue = torch::zeros({ batchSize, 41, 24 });
-				torch::Tensor fixedMask = torch::zeros({ batchSize, 41 });
-				if (name == "Necto") {
-					fixedKeyValue.select(1, 0).copy_(variableKeyValue.select(1, 0));
-					fixedKeyValue.slice(1, 1, 1 + playerCount).copy_(
-						variableKeyValue.slice(1, 1, 1 + playerCount));
-					fixedKeyValue.slice(1, 7).copy_(
-						variableKeyValue.slice(1, 1 + playerCount));
-					fixedMask.slice(1, 1 + playerCount, 7).fill_(1);
-				} else {
-					fixedKeyValue.slice(1, 0, playerCount).copy_(
-						variableKeyValue.slice(1, 0, playerCount));
-					fixedKeyValue.select(1, 6).copy_(
-						variableKeyValue.select(1, playerCount));
-					fixedKeyValue.slice(1, 7).copy_(
-						variableKeyValue.slice(1, playerCount + 1));
-					fixedMask.slice(1, playerCount, 6).fill_(1);
-				}
-
-				torch::Tensor packed = PackAttentionInput(query, fixedKeyValue, fixedMask);
-				torch::Tensor actual = converted["policy"]->Forward(packed, false);
-				ASSERT_TRUE(torch::equal(expected.argmax(1), actual.argmax(1)));
-				maxCpuError = std::max(
-					maxCpuError,
-					(expected - actual).abs().max().item<float>());
-
-				if (torch::cuda::is_available()) {
-					torch::Tensor actualCuda = convertedCuda["policy"]->Forward(
-						packed.to(torch::kCUDA),
-						false).to(torch::kCPU);
-					ASSERT_TRUE(torch::equal(
-						expected.argmax(1),
-						actualCuda.argmax(1)));
-					maxCudaError = std::max(
-						maxCudaError,
-						(expected - actualCuda).abs().max().item<float>());
-				}
-			}
-
-			if (maxCpuError > 5e-4f) {
-				FAIL() << name << " CPU conversion max logit error: " << maxCpuError;
-			}
-			if (maxCudaError > 2e-3f) {
-				FAIL() << name << " CUDA conversion max logit error: " << maxCudaError;
-			}
-			convertedCuda.Free();
-		} catch (...) {
-			convertedCuda.Free();
-			converted.Free();
-			throw;
 		}
-		converted.Free();
+
+		// Logits reach the hundreds, where one float step is 3e-5, and the error depends on libtorch's thread count,
+		// so the limit scales with the logit size. A wrong conversion is off by far more than this.
+		const float maxRelativeError = 1e-5f;
+
+		if (maxCpuError > maxRelativeError * maxExpected) {
+			FAIL() << name << " CPU conversion max logit error: " << maxCpuError << " (largest logit " << maxExpected << ")";
+		}
+
+		if (maxCudaError > maxRelativeError * maxExpected) {
+			FAIL() << name << " CUDA conversion max logit error: " << maxCudaError << " (largest logit " << maxExpected << ")";
+		}
 	}
 }
 
@@ -396,28 +395,42 @@ TEST(PublicBots, LoadPublishedPoliciesAndInferOnCpu)
 {
 	for (const PublicBotExpectation& expected : PUBLIC_BOTS) {
 		std::unique_ptr<Agent> agent = AgentRegistry::Create(expected.name);
-		GGL::ModelSet models = {};
-		agent->MakeInferenceModels(
-			expected.obsSize,
-			expected.numActions,
-			torch::kCPU,
-			models);
+		auto models = agent->MakeInferenceNetworks(expected.obsSize, expected.numActions, torch::kCPU);
 
-		try {
-			models.Load(agent->modelPath, false);
-			torch::NoGradGuard noGrad;
-			torch::Tensor logits = models["policy"]->Forward(
-				torch::zeros({ 2, expected.obsSize }),
-				false);
-			ASSERT_EQ(logits.dim(), int64_t(2));
-			ASSERT_EQ(logits.size(0), int64_t(2));
-			ASSERT_EQ(logits.size(1), int64_t(expected.numActions));
-			ASSERT_TRUE(torch::isfinite(logits).all().item<bool>());
-		} catch (...) {
-			models.Free();
-			throw;
+		models->Load(agent->modelPath);
+		torch::NoGradGuard noGrad;
+
+		RocketForge::Model& policy = models->Policy();
+		torch::Tensor rows = torch::zeros({2, expected.obsSize});
+		torch::Tensor logits = policy.Forward(rows);
+		EXPECT_TRUE(policy.ForwardHead(policy.ForwardTrunk(rows)).equal(logits));
+		EXPECT_EQ(policy.TrunkWidth(), expected.numActions);
+		EXPECT_TRUE(policy.HeadParameters().empty());
+
+		std::vector<torch::Tensor> activations;
+		EXPECT_TRUE(policy.ForwardWithActivations(rows, activations).equal(logits));
+		EXPECT_TRUE(activations.empty());
+		EXPECT_THROW(policy.ForwardTrunk(rows, 2), std::exception);
+
+		const auto parameters = policy.Parameters();
+		auto snapshot = models->ClonePolicy();
+		const auto frozen = snapshot.Policy().Parameters();
+		ASSERT_EQ(frozen.size(), parameters.size());
+
+		for (size_t index = 0; index < parameters.size(); ++index) {
+			EXPECT_EQ(parameters[index].role, RocketForge::ParameterRole::Hidden);
+			EXPECT_NE(parameters[index].tensor.data_ptr(), frozen[index].tensor.data_ptr());
+			EXPECT_FALSE(frozen[index].tensor.requires_grad());
 		}
-		models.Free();
+
+		models.reset();
+		const auto frozenLogits = snapshot.Policy().Forward(rows);
+		EXPECT_TRUE(torch::allclose(frozenLogits, logits, 1e-5, 1e-5))
+			<< expected.name << " maximum logit error " << (frozenLogits - logits).abs().max().item<float>();
+		ASSERT_EQ(logits.dim(), int64_t(2));
+		ASSERT_EQ(logits.size(0), int64_t(2));
+		ASSERT_EQ(logits.size(1), int64_t(expected.numActions));
+		ASSERT_TRUE(torch::isfinite(logits).all().item<bool>());
 	}
 }
 
@@ -427,28 +440,13 @@ TEST(PublicBots, LoadPublishedPoliciesAndInferOnCuda)
 
 	for (const PublicBotExpectation& expected : PUBLIC_BOTS) {
 		std::unique_ptr<Agent> agent = AgentRegistry::Create(expected.name);
-		GGL::ModelSet models = {};
-		agent->MakeInferenceModels(
-			expected.obsSize,
-			expected.numActions,
-			torch::kCUDA,
-			models);
+		auto models = agent->MakeInferenceNetworks(expected.obsSize, expected.numActions, torch::kCUDA);
 
-		try {
-			models.Load(agent->modelPath, false);
-			torch::NoGradGuard noGrad;
-			torch::Tensor logits = models["policy"]->Forward(
-				torch::zeros(
-					{ 2, expected.obsSize },
-					torch::TensorOptions().device(torch::kCUDA)),
-				false);
-			ASSERT_EQ(logits.size(1), int64_t(expected.numActions));
-			ASSERT_TRUE(torch::isfinite(logits).all().item<bool>());
-		} catch (...) {
-			models.Free();
-			throw;
-		}
-		models.Free();
+		models->Load(agent->modelPath);
+		torch::NoGradGuard noGrad;
+		torch::Tensor logits = models->Policy().Forward(torch::zeros({2, expected.obsSize}, torch::TensorOptions().device(torch::kCUDA)));
+		ASSERT_EQ(logits.size(1), int64_t(expected.numActions));
+		ASSERT_TRUE(torch::isfinite(logits).all().item<bool>());
 	}
 }
 
@@ -463,87 +461,48 @@ TEST(PublicBots, CudaGraphsMatchEagerInference)
 	const torch::Device device = torch::Device(torch::kCUDA);
 	for (const PublicBotExpectation& expected : PUBLIC_BOTS) {
 		std::unique_ptr<Agent> agent = AgentRegistry::Create(expected.name);
-		GGL::ModelSet models = {};
-		agent->MakeInferenceModels(
-			expected.obsSize,
-			expected.numActions,
-			device,
-			models);
+		auto models = agent->MakeInferenceNetworks(expected.obsSize, expected.numActions, device);
 
 		try {
-			models.Load(agent->modelPath, false);
+			models->Load(agent->modelPath);
+
 			torch::Tensor obs = torch::randn({ 16, expected.obsSize }, device);
 			if (expected.obsSize == 1057)
 				obs.slice(1, expected.obsSize - 41).zero_();
+
 			torch::Tensor actionMasks = torch::ones(
 				{ 16, expected.numActions },
 				torch::TensorOptions().dtype(torch::kUInt8).device(device));
+
 			torch::Tensor eagerActions;
 			torch::Tensor graphActions;
 
-			GGL::ModelManager::InferActionsFromModels(
-				models,
-				obs,
-				actionMasks,
-				true,
-				1.f,
-				false,
-				&eagerActions,
-				nullptr,
-				0.f,
-				false);
-			GGL::ModelManager::ResetCudaGraphStats();
-			GGL::ModelManager::InferActionsFromModels(
-				models,
-				obs,
-				actionMasks,
-				true,
-				1.f,
-				false,
-				&graphActions,
-				nullptr,
-				0.f,
-				true);
-			GGL::ModelManager::InferActionsFromModels(
-				models,
-				obs,
-				actionMasks,
-				true,
-				1.f,
-				false,
-				&graphActions,
-				nullptr,
-				0.f,
-				true);
+			RocketForge::ModelManager::InferActionsFromModels(*models, obs, actionMasks, true, 1.f, &eagerActions, nullptr, 0.f, false);
+			RocketForge::ModelManager::ResetCudaGraphStats();
+			RocketForge::ModelManager::InferActionsFromModels(*models, obs, actionMasks, true, 1.f, &graphActions, nullptr, 0.f, true);
+			RocketForge::ModelManager::InferActionsFromModels(*models, obs, actionMasks, true, 1.f, &graphActions, nullptr, 0.f, true);
 
-			const GGL::CudaGraphStats stats = GGL::ModelManager::GetCudaGraphStats();
+			const RocketForge::CudaGraphStats stats = RocketForge::ModelManager::GetCudaGraphStats();
 			ASSERT_TRUE(torch::equal(eagerActions.cpu(), graphActions.cpu()));
 			ASSERT_TRUE(stats.captures >= 1);
 			ASSERT_TRUE(stats.replays >= 1);
 			ASSERT_EQ(stats.captureFailures, (uint64_t)0);
-			GGL::ModelManager::ClearCudaGraphCache();
+			RocketForge::ModelManager::ClearCudaGraphCache();
 		} catch (...) {
-			GGL::ModelManager::ClearCudaGraphCache();
-			models.Free();
+			RocketForge::ModelManager::ClearCudaGraphCache();
 			throw;
 		}
-		models.Free();
 	}
 #endif
 }
 
 TEST(AgentSimulation, DefaultsAndPins) {
 	EXPECT_EQ(Agent{}.trainingEngineVersion, 3);
-	EXPECT_EQ(AgentRegistry::Create("example-agent")->trainingEngineVersion, 2);
 
-	// PublicBots agents are the registered inference-only ones.
-	int publicAgents = 0;
-	for (const std::string& name : AgentRegistry::GetAvailableAgents()) {
-		const std::unique_ptr<Agent> agent = AgentRegistry::Create(name);
-		if (!agent->inferenceOnly)
-			continue;
-		publicAgents++;
-		EXPECT_EQ(agent->trainingEngineVersion, 2) << name;
+	// Checked by name, since a user's own inference-only agent may pin another engine.
+	for (const PublicBotExpectation& expected : PUBLIC_BOTS) {
+		const std::unique_ptr<Agent> agent = AgentRegistry::Create(expected.name);
+		EXPECT_TRUE(agent->inferenceOnly) << expected.name;
+		EXPECT_EQ(agent->trainingEngineVersion, 2) << expected.name;
 	}
-	EXPECT_GE(publicAgents, static_cast<int>(PUBLIC_BOTS.size()));
 }

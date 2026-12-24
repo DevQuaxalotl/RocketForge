@@ -1,5 +1,18 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 20c635d..1efd5d7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -22,7 +22,7 @@ FetchContent_Populate(flatbuffers)
+ 
+ FetchContent_Declare(flatbuffers_schema
+ 	GIT_REPOSITORY https://github.com/RLBot/flatbuffers-schema.git
+-	GIT_TAG 70bcb31eb8e9093ca9200c913f5e1a2d57fdd025
++	GIT_TAG e27de77b4ae2cd9fef5bfea53994be7e24454b47
+ )
+ FetchContent_Populate(flatbuffers_schema)
+ 
 diff --git a/library/BotManager.cpp b/library/BotManager.cpp
-index dafa03d..77b390a 100755
+index dafa03d..0535601 100755
 --- a/library/BotManager.cpp
 +++ b/library/BotManager.cpp
 @@ -129,7 +129,7 @@ void BotManagerImpl::spawnBots () noexcept
@@ -20,6 +33,63 @@ index dafa03d..77b390a 100755
  	{
  		auto bot = spawn (botIndices, team, std::move (name));
  
+@@ -180,13 +180,11 @@ void BotManagerImpl::spawnBots () noexcept
+ 		    connection);
+ 	}
+ 
+-	// handle the first bot on the reader thread
+-	for (auto &bot : bots | std::views::drop (1))
++	// Every bot runs on its own service thread and takes the newest stored packet,
++	// so a slow update never leaves a bot working through a backlog of stale packets.
++	for (auto &bot : bots)
+ 		bot.startService ();
+ 
+-	if (!bots.empty ())
+-		std::begin (bots)->initialize ();
+-
+ 	for (auto &bot : bots)
+ 		bot.waitInitialized ();
+ 
+@@ -196,7 +194,7 @@ void BotManagerImpl::spawnBots () noexcept
+ /// @brief Clear bots
+ void BotManagerImpl::clearBots () noexcept
+ {
+-	for (auto &bot : bots | std::views::drop (1))
++	for (auto &bot : bots)
+ 		bot.terminate ();
+ 
+ 	bots.clear ();
+@@ -322,14 +320,9 @@ void BotManagerBase::handleMessage (detail::Message &message_) noexcept
+ 		FrameMark;
+ 		ZoneScopedNS ("handle GamePacket", 16);
+ 
+-		for (auto &bot : m_impl->bots | std::views::drop (1))
++		for (auto &bot : m_impl->bots)
+ 			bot.setGamePacket (message_, true);
+ 
+-		// handle the first bot on the reader thread
+-		auto &bot = m_impl->bots.front ();
+-		bot.setGamePacket (message_, false);
+-		bot.loopOnce ();
+-
+ 		return;
+ 	}
+ 
+@@ -360,13 +353,9 @@ void BotManagerBase::handleMessage (detail::Message &message_) noexcept
+ 			info ("\tTeam %" PRIu32 " Index %" PRIu32 ": %s\n", team, index, p);
+ 		}
+ 
+-		for (auto &bot : m_impl->bots | std::views::drop (1))
++		for (auto &bot : m_impl->bots)
+ 			bot.addMatchComm (message_, true);
+ 
+-		// handle the first bot on the reader thread
+-		auto &bot = m_impl->bots.front ();
+-		bot.loopOnce ();
+-
+ 		return;
+ 	}
+ }
 diff --git a/library/Client.cpp b/library/Client.cpp
 index 0b16ddc..7e2de07 100644
 --- a/library/Client.cpp
@@ -81,9 +151,9 @@ index 1406c4f..64d6e16 100644
  class RLBotCPP_API Client
  {
  public:
-+	/** Borrowed wire payload; outgoing means queued for transport, not consumed by the game. **/
++	/** Borrowed wire payload; outgoing means queued for transport, not consumed by the game. */
 +	using PacketObserver = std::function<void(bool, std::span<const std::uint8_t>)>;
-+	/** Set before connect; callbacks may run concurrently and must not throw or block on disk. **/
++	/** Set before connect; callbacks may run concurrently and must not throw or block on disk. */
 +	void setPacketObserver(PacketObserver observer);
 +
  	virtual ~Client () noexcept;

@@ -20,7 +20,7 @@ class QTableWidget;
 class QTabWidget;
 class QThread;
 
-/** Saved benchmark-library browser embedded in the Model Benchmark tab. **/
+/** Saved benchmark-library browser embedded in the Model Benchmark tab. */
 class ModelBenchmarkSavedResultsWidget : public QWidget
 {
     Q_OBJECT
@@ -29,14 +29,14 @@ public:
     explicit ModelBenchmarkSavedResultsWidget(QWidget* parent = nullptr);
     ~ModelBenchmarkSavedResultsWidget() override;
 
-    /** Embeds only the result views; the parent owns the single shared roster. **/
+    /** Embeds only the result views; the parent owns the single shared roster. */
     void SetWorkspaceMode();
 
-    /** Keeps run diagnostics available alongside the combined result tabs. **/
+    /** Keeps run diagnostics available alongside the combined result tabs. */
     void AddRunConsole(QWidget* console);
     void SetWorkspaceSelection(const std::vector<ModelBenchmarkLibrarySelection>& selection, const ModelBenchmarkLibraryFilter& filter);
 
-    /** Uses a fixed saved baseline while cumulative live snapshots arrive. **/
+    /** Uses a fixed saved baseline while cumulative live snapshots arrive. */
     void BeginLiveComparison(
         const std::vector<ModelBenchmarkLibrarySelection>& selection,
         const std::vector<ModelBenchmarkLibraryModel>& additionalModels,
@@ -76,6 +76,12 @@ private:
     bool SaveComparisonSet(bool saveAs);
     void ChooseLibrary(bool createNew);
     void ImportExcel();
+
+    /** Asks about saved models whose checkpoints differ from the incoming ones. Returns false when the user cancels or it can't check. */
+    bool ConfirmReplacements(const std::vector<ModelBenchmarkLibraryModel>& models, bool ask, std::set<qint64>& replacements);
+
+    /** Reloads the library after a save and shows the saved models. */
+    void ShowSavedModels(const std::vector<ModelBenchmarkLibraryModel>& models);
     void RefreshModels();
     void ApplyKnownModels(
         const std::vector<ModelBenchmarkLibraryModel>& saved,
@@ -93,7 +99,7 @@ private:
     void PopulateResults(const ModelBenchmarkLibraryAggregate& aggregate);
     void PopulateEnvironmentCoverage(const ModelBenchmarkLibraryAggregate& aggregate);
 
-    /** Refreshes only the selected result view from the latest snapshot. **/
+    /** Refreshes only the selected result view from the latest snapshot. */
     void PopulateCurrentResultTab();
     void PopulateCoverageTable();
     void PopulateStatsTable();
@@ -156,6 +162,8 @@ private:
     QLabel* m_environmentSummaryLabel = nullptr;
     QTableWidget* m_environmentCoverageTable = nullptr;
     std::map<std::string, ModelBenchmarkLibraryEnvironment> m_displayedEnvironments;
+    std::vector<ModelBenchmarkLibraryModel> m_displayedModels;
+    std::vector<ModelBenchmarkLibrarySourceRun> m_displayedSourceRuns;
     QTabWidget* m_resultTabs = nullptr;
     QTableWidget* m_rankingTable = nullptr;
     QTableWidget* m_breakdownTable = nullptr;

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <DebugSettings.h>            // ForgeDebug::DebugSettings
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <filesystem>
 #include <string>
@@ -26,11 +26,11 @@ namespace RocketForgeTraining {
         ForgeDebug::DebugSettings debug;       // viz + game-control options
 
         /** Serializes all fields to/from JSON via the shared JsonArchive. */
-        void Serialize(GGL::JsonArchive& ar);
+        void Serialize(RocketForge::JsonArchive& ar);
     };
 
     /** Result of loading the debug settings file: ok with 'value' populated, or 'errors'. */
-    using ForgeDebugSettingsLoadResult = GGL::JsonFileLoadResult<ForgeDebugSettings>;
+    using ForgeDebugSettingsLoadResult = RocketForge::JsonFileLoadResult<ForgeDebugSettings>;
 
     /** Loads from an explicit path. Missing file => ok=false with a descriptive error.
         Path-parameterized so a future presets feature can point at alternate files. */

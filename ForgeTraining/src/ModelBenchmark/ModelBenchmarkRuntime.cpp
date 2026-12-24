@@ -1,6 +1,7 @@
 #include "ModelBenchmarkInternal.h"
 
-#include <GigaLearnInfer/ModelManager.h>
+#include <RocketForgeInference/Agents/AgentModelConfig.h>
+#include <RocketForgeInference/Inference/ModelManager.h>
 
 #include <algorithm>
 #include <iomanip>
@@ -9,11 +10,6 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-
-#ifdef RG_CUDA_SUPPORT
-#include <c10/cuda/CUDACachingAllocator.h>
-#include <torch/cuda.h>
-#endif
 
 namespace RocketForgeTraining::ModelBenchmarkInternal
 {
@@ -36,14 +32,6 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 				&& SameWheelPairConfig(a.backWheels, b.backWheels)
 				&& a.threeWheels == b.threeWheels
 				&& a.dodgeDeadzone == b.dodgeDeadzone;
-		}
-
-		bool SamePartialModelConfig(const GGL::PartialModelConfig& a, const GGL::PartialModelConfig& b) {
-			return a.layerSizes == b.layerSizes
-				&& a.activationType == b.activationType
-				&& a.optimType == b.optimType
-				&& a.addLayerNorm == b.addLayerNorm
-				&& a.addOutputLayer == b.addOutputLayer;
 		}
 
 		std::string VecSignature(const Vec& vec) {
@@ -73,25 +61,26 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			return out.str();
 		}
 
-		std::string PartialModelConfigSignature(const GGL::PartialModelConfig& config) {
+		std::string PartialModelConfigSignature(const RocketForge::PartialModelConfig& config, bool addLayerNorm) {
 			std::ostringstream out;
 			for (int layerSize : config.layerSizes)
 				out << layerSize << ",";
-			out << "|"
-				<< (int)config.activationType << "|"
-				<< (int)config.optimType << "|"
-				<< config.addLayerNorm << "|"
-				<< config.addOutputLayer;
+			out << "|" << (int)config.Activation() << "|" << addLayerNorm << "|" << config.addOutputLayer;
+			if (!config.denseNormAffine)
+				out << "|fixed_dense_norm";
+			if (config.HasEncoder())
+				out << "|encoder|" << config.EncoderIdentity();
 			return out.str();
 		}
-	}
 
-	void BenchmarkModelSetDeleter::operator()(GGL::ModelSet* modelSet) const noexcept {
-		if (modelSet == nullptr)
-			return;
-
-		modelSet->Free();
-		delete modelSet;
+		std::string PolicyConfigSignature(const Agent& agent) {
+			std::string signature =
+				PartialModelConfigSignature(RocketForge::ResolveModelConfig(agent, agent.sharedHead), agent.addLayerNorm) + "/" +
+				PartialModelConfigSignature(RocketForge::ResolveModelConfig(agent, agent.policy), agent.addLayerNorm);
+			if (agent.gameMode != RocketSim::GameMode::SOCCAR)
+				signature += "/mode=" + std::to_string(static_cast<int>(agent.gameMode));
+			return signature;
+		}
 	}
 
 	BenchmarkCudaCleanupGuard::~BenchmarkCudaCleanupGuard() noexcept {
@@ -107,17 +96,14 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		// being unwound. Keep graph and allocator cleanup independent so one failure
 		// cannot prevent the other cleanup attempt.
 		try {
-			GGL::ModelManager::ClearCudaGraphCache();
+			RocketForge::ModelManager::ClearCudaGraphCache();
 		} catch (...) {
 		}
 
-#ifdef RG_CUDA_SUPPORT
 		try {
-			if (torch::cuda::is_available())
-				c10::cuda::CUDACachingAllocator::emptyCache();
+			RocketForge::ModelManager::FreeDestroyedCudaGraphPools();
 		} catch (...) {
 		}
-#endif
 	}
 
 	ModelBenchmarkRuntimeSignature RuntimeSignature(const LoadedModel& model) {
@@ -132,10 +118,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		signature.obsBuilderType = model.obsBuilderType;
 		signature.actionParserType = model.actionParserType;
 		signature.carConfigSignature = CarConfigSignature(model.carConfig);
-		signature.policyConfigSignature =
-			PartialModelConfigSignature(model.agent->sharedHead)
-			+ "/"
-			+ PartialModelConfigSignature(model.agent->policy);
+		signature.policyConfigSignature = PolicyConfigSignature(*model.agent);
 		return signature;
 	}
 
@@ -152,6 +135,8 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 				return "selected models use different tick skips or action delays";
 			if (model.agentName != first.agentName)
 				return "selected models use different agents";
+			if (model.agent->gameMode != first.agent->gameMode)
+				return "selected models use different game modes";
 			if (model.obsSize != first.obsSize)
 				return "selected models use different observation sizes";
 			if (model.numActions != first.numActions)
@@ -164,25 +149,17 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 				return "selected models support different max team sizes";
 			if (!SameCarConfig(model.carConfig, first.carConfig))
 				return "selected models use different car hitbox configs";
-			if (!SamePartialModelConfig(model.agent->sharedHead, first.agent->sharedHead)
-				|| !SamePartialModelConfig(model.agent->policy, first.agent->policy)) {
+			if (PolicyConfigSignature(*model.agent) != PolicyConfigSignature(*first.agent))
 				return "selected models use different policy network configs";
-			}
 		}
 
 		return {};
 	}
 
-	BenchmarkModelSetPtr LoadModelSet(const LoadedModel& model, torch::Device device) {
-		BenchmarkModelSetPtr modelSet(new GGL::ModelSet());
-		model.agent->MakeInferenceModels(
-			model.obsSize,
-			model.numActions,
-			device,
-			*modelSet);
-		const bool allowNotExist = false;
-		modelSet->Load(model.checkpointPath, allowNotExist);
-		return modelSet;
+	std::unique_ptr<RocketForge::NetworkSet> LoadNetworks(const LoadedModel& model, torch::Device device) {
+		auto networks = model.agent->MakeInferenceNetworks(model.obsSize, model.numActions, device);
+		networks->Load(model.checkpointPath);
+		return networks;
 	}
 
 	std::vector<int> SelectedModes(const ModelBenchmarkConfig& config, int maxTeamSize) {
@@ -191,7 +168,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		if (config.run2v2 && maxTeamSize >= 2) modes.push_back(2);
 		if (config.run3v3 && maxTeamSize >= 3) modes.push_back(3);
 		if (modes.empty())
-			throw std::runtime_error("ModelBenchmark: select at least one supported benchmark mode.");
+			throw std::runtime_error("ModelBenchmark: select at least one team size.");
 		return modes;
 	}
 
@@ -328,24 +305,18 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			[mode](const PairKey& pairMode) { return pairMode.mode == mode; });
 	}
 
-	double OverallOutcomeWeightForPair(
-		const std::vector<PairKey>& pairModes,
-		int modelA,
-		int modelB) {
-		std::map<std::pair<int, int>, int> modeCountsByPair;
+	std::map<std::pair<int, int>, double> BuildOverallOutcomeWeights(const std::vector<PairKey>& pairModes) {
+		std::map<std::pair<int, int>, double> weights;
 		for (const PairKey& pairMode : pairModes)
-			modeCountsByPair[{ pairMode.a, pairMode.b }]++;
+			++weights[{pairMode.a, pairMode.b}];
 
-		const int a = std::min(modelA, modelB);
-		const int b = std::max(modelA, modelB);
-		const auto modeCount = modeCountsByPair.find({ a, b });
-		if (modeCount == modeCountsByPair.end())
-			throw std::invalid_argument("ModelBenchmark: cannot weight an ineligible model pair.");
-
-		int minimumModeCount = std::numeric_limits<int>::max();
-		for (const auto& entry : modeCountsByPair)
+		// A pair that supports extra team sizes splits its weight across those modes.
+		double minimumModeCount = std::numeric_limits<double>::infinity();
+		for (const auto& entry : weights)
 			minimumModeCount = std::min(minimumModeCount, entry.second);
-		return (double)minimumModeCount / modeCount->second;
+		for (auto& entry : weights)
+			entry.second = minimumModeCount / entry.second;
+		return weights;
 	}
 }
 

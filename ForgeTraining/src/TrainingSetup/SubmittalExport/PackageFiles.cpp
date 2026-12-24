@@ -1,5 +1,7 @@
 #include "SubmittalExportInternal.h"
 
+#include <Storage/StagedPath.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -201,10 +203,15 @@ namespace RocketForgeTraining::SubmittalExportInternal
 		throw std::runtime_error("Unable to reserve a temporary submittal export folder.");
 	}
 
+	static void RenamePackage(const fs::path& source, const fs::path& destination) {
+		if (const std::error_code error = RenameWithRetry(source, destination))
+			throw fs::filesystem_error("rename package", source, destination, error);
+	}
+
 	void CommitPackage(const fs::path& temporaryRoot, const fs::path& packageRoot, bool overwrite)
 	{
 		if (!fs::exists(packageRoot)) {
-			fs::rename(temporaryRoot, packageRoot);
+			RenamePackage(temporaryRoot, packageRoot);
 			return;
 		}
 
@@ -212,12 +219,18 @@ namespace RocketForgeTraining::SubmittalExportInternal
 			throw std::runtime_error("Submittal export already exists: " + packageRoot.string());
 
 		const fs::path backupRoot = MakeScratchRoot(packageRoot.parent_path(), ".rfb-");
-		fs::rename(packageRoot, backupRoot);
+		RenamePackage(packageRoot, backupRoot);
 		try {
-			fs::rename(temporaryRoot, packageRoot);
-		} catch (...) {
-			std::error_code restoreError;
-			fs::rename(backupRoot, packageRoot, restoreError);
+			RenamePackage(temporaryRoot, packageRoot);
+		} catch (const std::exception& commitError) {
+			// The commit's error is the one to report; the user also needs to know where the old package was left.
+			if (const std::error_code restoreError = RenameWithRetry(backupRoot, packageRoot)) {
+				throw std::runtime_error(
+					std::string(commitError.what()) + "\nThe previous package could not be restored (" + restoreError.message() +
+					"); it is in the hidden folder " + backupRoot.string()
+				);
+			}
+
 			throw;
 		}
 

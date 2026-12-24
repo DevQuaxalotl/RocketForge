@@ -20,7 +20,7 @@ struct CarState : public PhysState {
 	// True if the grounded air-state was active at any point in the current step
 	bool wasOnGroundDuringStep = true;
 
-	/** True while the current grounded state is the one-tick post-contact grace frame. **/
+	/** True while the current grounded state is the one-tick post-contact grace frame. */
 	bool groundContactGraceUsed = false;
 
 	// False as soon as a jump starts to match RLBot behavior
@@ -46,8 +46,10 @@ struct CarState : public PhysState {
 	// Forward flip will have positive Y
 	Vec flipRelTorque = { 0, 0, 0 };
 
-	float jumpTime = 0; // When currently jumping, the time since we started jumping, else 0
-	float flipTime = 0; // When currently flipping, the time since we started flipping, else 0
+	// Seconds since the car last started to jump or flip. Read them with isJumping and isFlipping, because they don't stop there:
+	// v2 counts until the car lands, and v3 always counts and starts over when the jump or the flip's torque ends.
+	float jumpTime = 0;
+	float flipTime = 0;
 
 	// True during a flip (not an auto-flip, and not after a flip)
 	bool isFlipping = false;
@@ -103,7 +105,7 @@ struct CarState : public PhysState {
 	// Controls from last tick, set to this->controls after simulation
 	CarControls lastControls = CarControls();
 
-	/** Blocks jump and dodge edges through the packet after a grounded hasJumped reset. **/
+	/** Blocks jump and dodge edges through the packet after a grounded hasJumped reset. */
 	int jumpResetBlockTicks = 0;
 
 	CarState() : PhysState() {

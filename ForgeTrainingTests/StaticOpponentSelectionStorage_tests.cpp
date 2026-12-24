@@ -7,13 +7,17 @@
 
 #include "AgentModelPaths.h"
 #include "Storage/BuildStorage.h"
+#include "Storage/ImportedModelStorage.h"
 
-#include <GigaLearnCPP/SkillReferenceRatings.h>
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeLearner/Ratings/SkillReferenceRatings.h>
+#include <RocketForgeLearner/Ratings/MmrScale.h>
+#include <RocketForgeLearner/Ratings/SkillTrackerConfig.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -44,13 +48,25 @@ namespace {
 		return std::string(std::istreambuf_iterator<char>(fIn), std::istreambuf_iterator<char>());
 	}
 
+	// A checkpoint's stats: 1v1 and 2v2 were measured, and 3v3 still has the tracker's starting values.
+	nlohmann::json MeasuredStats() {
+		const RocketForge::SkillTrackerConfig defaults;
+		return {
+			{RocketForge::MMR_SCALE_KEY, RocketForge::MMR_SCALE_VERSION},
+			{"skill_ratings",
+			 {{"1v1", {{"mu", 1500.0}, {"sigma", 30.0}}},
+			  {"2v2", {{"mu", 1700.0}, {"sigma", 30.0}}},
+			  {"3v3", {{"mu", defaults.initialMu}, {"sigma", defaults.initialSigma}}}}},
+		};
+	}
+
 	/** Registers the test agent over a fresh temp Models folder holding segment v1.0 with a checkpoint at 500 and an imported model folder. */
 	BuildStorage MakeHandWrittenModels(const std::string& label)
 	{
 		const fs::path modelsRoot = RocketForgeTests::TestTempDir(label) / "Agent" / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(HAND_WRITTEN_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(HAND_WRITTEN_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = HAND_WRITTEN_AGENT;
 			agent->modelPath = modelsRoot;
@@ -318,6 +334,80 @@ TEST(SkillReferenceSelection, InvalidRatingsLoadAsPending)
 	fs::remove(path);
 }
 
+TEST(SkillReferenceSelection, UnknownRatingScaleLoadsAsPending) {
+	fs::path path = TempSelectionPath("skill_reference_unknown_scale");
+	fs::remove(path);
+
+	std::ofstream fOut(path);
+	fOut << R"({
+		"schema_version": 1,
+		"skill_references": [
+			{
+				"source_agent": "example-agent",
+				"source_build": "V1",
+				"source_stage": "starter",
+				"source_version_id": "v1.00",
+				"checkpoint_path": "C:/models/example/checkpoints/500",
+				"mmr_scale_version": 3,
+				"skill_ratings": { "1v1": 1200 }
+			}
+		]
+	})";
+	fOut.close();
+
+	std::vector<SkillReferenceEntry> loaded = LoadSkillReferencesFromPath(path);
+
+	ASSERT_EQ(loaded.size(), size_t(1));
+	ASSERT_EQ(loaded[0].selection.sourceVersionId, std::string("v1.00"));
+	ASSERT_TRUE(loaded[0].skillRatings.empty());
+
+	fs::remove(path);
+}
+
+TEST(SkillReferenceSelection, EditingAnEntryWithoutAScaleStampsItAndKeepsItsRatings) {
+	fs::path path = TempSelectionPath("skill_reference_unstamped_edit");
+	fs::remove(path);
+
+	std::ofstream fOut(path);
+	fOut << R"({
+		"schema_version": 1,
+		"skill_references": [
+			{
+				"source_agent": "example-agent",
+				"source_build": "V1",
+				"source_stage": "starter",
+				"source_version_id": "v1.00",
+				"checkpoint_path": "C:/models/example/checkpoints/500",
+				"skill_ratings": { "1v1": 1000, "2v2": 500 }
+			}
+		]
+	})";
+	fOut.close();
+
+	std::vector<SkillReferenceEntry> onDisk = LoadSkillReferencesFromPath(path);
+	ASSERT_EQ(onDisk.size(), size_t(1));
+
+	// Saving needs the source's agent setup, which the picker resolves before it saves.
+	onDisk[0].selection.agentSetup = RocketForge::CaptureAgentSetupSnapshot(Agent{});
+
+	SkillReferenceEdit edit = {};
+	edit.selection = onDisk[0].selection;
+	edit.editedRatings["2v2"] = 700.0f;
+	SaveSkillReferencesToPath(path, "target-agent", "V1", MergeSkillReferenceEdits(onDisk, {edit}));
+
+	std::ifstream fIn(path);
+	const nlohmann::json saved = nlohmann::json::parse(fIn);
+	fIn.close();
+	ASSERT_EQ(saved.at("skill_references").at(0).at(RocketForge::MMR_SCALE_KEY), RocketForge::MMR_SCALE_VERSION);
+
+	const std::vector<SkillReferenceEntry> reloaded = LoadSkillReferencesFromPath(path);
+	ASSERT_EQ(reloaded.size(), size_t(1));
+	ASSERT_NEAR(reloaded[0].skillRatings.at("1v1"), 1000.0f, 1e-3f);
+	ASSERT_NEAR(reloaded[0].skillRatings.at("2v2"), 700.0f, 1e-3f);
+
+	fs::remove(path);
+}
+
 TEST(SkillReferenceRatings, DropsNonFiniteValuesAndKeepsNegativeOnes)
 {
 	nlohmann::json ratings = {
@@ -328,11 +418,79 @@ TEST(SkillReferenceRatings, DropsNonFiniteValuesAndKeepsNegativeOnes)
 		{ "5v5", 1e300 }
 	};
 
-	std::map<std::string, float> parsed = GGL::ReadSkillReferenceRatings(ratings, "test reference");
+	std::map<std::string, float> parsed = RocketForge::ReadSkillReferenceRatings(ratings, "test reference");
 
 	ASSERT_EQ(parsed.size(), size_t(2));
 	ASSERT_NEAR(parsed.at("1v1"), -5.0f, 1e-6f);
 	ASSERT_NEAR(parsed.at("4v4"), 0.0f, 1e-6f);
+}
+
+TEST(StaticOpponentCandidates, ImportedModelCarriesItsDefaultReferenceMmr) {
+	MakeHandWrittenModels("candidate_default_reference_mmr");
+
+	ImportedModelMetadata metadata = {};
+	metadata.folderName = "PackModel";
+	metadata.defaultReferenceMmr = {{"2v2", 1331.f}};
+	SaveImportedModelMetadata(ResolveImportedModelRoot(HAND_WRITTEN_AGENT, metadata.folderName), metadata);
+
+	std::vector<StaticOpponentCandidate> candidates = {};
+	AppendDirectStaticCandidates(HAND_WRITTEN_AGENT, {}, candidates);
+
+	const auto packModel = std::find_if(candidates.begin(), candidates.end(), [](const StaticOpponentCandidate& candidate) {
+		return candidate.selection.sourceAgentName == HAND_WRITTEN_AGENT && candidate.selection.sourceVersionId == "PackModel";
+	});
+	ASSERT_TRUE(packModel != candidates.end());
+	ASSERT_EQ(packModel->defaultReferenceMmr.size(), size_t(1));
+	ASSERT_NEAR(packModel->defaultReferenceMmr.at("2v2"), 1331.f, 1e-3f);
+}
+
+TEST(StaticOpponentCandidates, ImportedCheckpointStartsFromItsMeasuredRatings) {
+	MakeHandWrittenModels("candidate_measured_ratings");
+	const fs::path importedModel = ResolveImportedModelRoot(HAND_WRITTEN_AGENT, "PackModel");
+	WriteTextFile(importedModel / RocketForge::RUNNING_STATS_FILE_NAME, MeasuredStats().dump());
+
+	std::vector<StaticOpponentCandidate> candidates = {};
+	AppendDirectStaticCandidates(HAND_WRITTEN_AGENT, {}, candidates);
+
+	const auto packModel = std::find_if(candidates.begin(), candidates.end(), [](const StaticOpponentCandidate& candidate) {
+		return candidate.selection.sourceAgentName == HAND_WRITTEN_AGENT && candidate.selection.sourceVersionId == "PackModel";
+	});
+	ASSERT_TRUE(packModel != candidates.end());
+
+	const std::map<std::string, float> measured = {{"1v1", 1500.f}, {"2v2", 1700.f}};
+	EXPECT_EQ(packModel->defaultReferenceMmr, measured);
+	EXPECT_TRUE(packModel->hasSkillRating);
+	EXPECT_NEAR(packModel->skillRating, 1600.0, 1e-6);
+}
+
+TEST(StaticOpponentCandidates, RatingsFromUnconvertedSavesAreNoDefault) {
+	const fs::path folder = RocketForgeTests::TestTempDir("candidate_unscaled_ratings");
+	nlohmann::json stats = MeasuredStats();
+	stats.erase(RocketForge::MMR_SCALE_KEY);
+	WriteTextFile(folder / RocketForge::RUNNING_STATS_FILE_NAME, stats.dump());
+
+	StaticOpponentCandidate unconverted;
+	AddMeasuredRatings(unconverted, folder);
+
+	EXPECT_TRUE(unconverted.defaultReferenceMmr.empty());
+}
+
+TEST(StaticOpponentCandidates, MeasuredRatingsNeverMixWithTheOnesGivenByHand) {
+	const fs::path folder = RocketForgeTests::TestTempDir("candidate_given_ratings");
+	WriteTextFile(folder / RocketForge::RUNNING_STATS_FILE_NAME, MeasuredStats().dump());
+
+	StaticOpponentCandidate given;
+	given.defaultReferenceMmr = {{"2v2", 1331.f}};
+	AddMeasuredRatings(given, folder);
+
+	const std::map<std::string, float> unchanged = {{"2v2", 1331.f}};
+	EXPECT_EQ(given.defaultReferenceMmr, unchanged);
+	EXPECT_NEAR(given.skillRating, 1600.0, 1e-6);
+
+	StaticOpponentCandidate unmeasured;
+	AddMeasuredRatings(unmeasured, folder / "no stats here");
+	EXPECT_TRUE(unmeasured.defaultReferenceMmr.empty());
+	EXPECT_FALSE(unmeasured.hasSkillRating);
 }
 
 TEST(SkillReferenceSelection, RelocateKeepsPinnedCheckpointUnderLocalSource)

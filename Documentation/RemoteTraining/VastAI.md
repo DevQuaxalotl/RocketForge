@@ -67,17 +67,19 @@ Instead, you pass credentials as Docker `-e` environment variables on the instan
    so that you can confirm that the run continued the right stage.
    The periodic backup prints `[entrypoint] Periodic backup to R2 ...` at every interval.
 
-1. To stop the run, click the instance's **Stop** button in the Vast.ai console.
+1. To stop the run, [connect over SSH](#connect-over-ssh) and run `stop-training`.
 
-   You don't need a shell.
-   **Stop** runs `docker stop`, which sends `SIGTERM` to the entrypoint, process 1,
-   and starts the same save, R2 export, and self-termination sequence as `stop-training`.
+   The trainer saves, and the entrypoint exports to R2 and destroys the instance.
+   While the instance is still seeding, `stop-training` ends the seed and destroys the instance without training.
+   If the disk holds checkpoints from an earlier start of the same instance, they're exported first.
+   To skip the current stage and continue with the next queued one, run `kill -USR1 1` instead.
    A bounded queue also stops on its own.
 
-### Connect over SSH
+   Use the instance's **Stop** button only when you have no shell.
+   It sends the same signal through `docker stop`, but the host kills the container after a grace period,
+   10 seconds by Docker's default, which can cut off the save or the export.
 
-As an alternative to the **Stop** button, you can connect over SSH and run `stop-training`.
-To skip the current stage and continue with the next queued one, run `kill -USR1 1` instead.
+### Connect over SSH
 
 Entrypoint mode replaces Vast.ai's own SSH setup script,
 so `sshd` starts only if you add an SSH key in **Account > SSH Keys** before you deploy.

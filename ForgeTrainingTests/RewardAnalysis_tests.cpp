@@ -4,8 +4,12 @@
 
 #include <RewardAnalysis/RewardAnalysis.h>
 #include <RewardAnalysis/RewardAnalysisJson.h>
+#include <TrainingSetup/TrainingSetupSnapshot.h>
+#include <TrainingStage.h>
 
 #include <cmath>
+#include <filesystem>
+#include <memory>
 #include <vector>
 
 using namespace RocketForge;
@@ -194,4 +198,63 @@ TEST(RewardAnalysis, SaveLoad_PerStageFilesCoexist) {
     ASSERT_EQ(lb->timestepsPerTeamSize, 222);
 
     fs::remove_all(dir);
+}
+
+namespace {
+    RewardImpactEntry ImpactEntry(const std::string& name, float meanReturn, float perFire) {
+        RewardImpactEntry entry;
+        entry.name = name;
+        entry.meanDiscountedReturn = meanReturn;
+        entry.meanWeightedPerFire = perFire;
+        return entry;
+    }
+}
+
+TEST(RewardAnalysis, AverageMatchesRewardsByNameAcrossTeamSizes) {
+    TeamSizeImpactResult ones;
+    ones.weight = 1.f;
+    ones.rewards = {ImpactEntry("Goal", 4.f, 10.f), ImpactEntry("Air", 2.f, 0.f)};
+
+    TeamSizeImpactResult twos;
+    twos.weight = 3.f;
+    twos.rewards = {ImpactEntry("Pass", 8.f, 6.f), ImpactEntry("Goal", 8.f, 10.f), ImpactEntry("Goal", 1.f, 2.f)};
+
+    const TeamSizeImpactResult average = AverageTeamSizes({ones, twos});
+
+    struct Expected {
+        const char* name;
+        float meanReturn;
+        float perFire;
+    };
+
+    // The 1v1 games are a quarter of the weight. A second reward of the same name is a reward of its own.
+    const std::vector<Expected> expected = {{"Goal", 7.f, 10.f}, {"Air", 0.5f, 0.f}, {"Pass", 6.f, 6.f}, {"Goal", 0.75f, 2.f}};
+    ASSERT_EQ(average.rewards.size(), expected.size());
+
+    for (size_t i = 0; i < expected.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(average.rewards[i].name, expected[i].name);
+        EXPECT_FLOAT_EQ(average.rewards[i].meanDiscountedReturn, expected[i].meanReturn);
+        EXPECT_FLOAT_EQ(average.rewards[i].meanWeightedPerFire, expected[i].perFire);
+    }
+
+    EXPECT_TRUE(AverageTeamSizes({}).rewards.empty());
+}
+
+TEST(RewardAnalysis, StageUsesTheOverridesItsSegmentTrainedWith) {
+    const std::filesystem::path segmentRoot = RocketForgeTests::TestTempDir("analysis_stage");
+    const std::string trainedStage = "example-basic-score";
+
+    TrainingSetupSnapshot saved;
+    saved.stageName = trainedStage;
+    saved.parameterOverrides = {{.group = "Training", .name = "GAE Gamma", .value = "0.9"}};
+    ASSERT_TRUE(JsonSaveToFile(saved, segmentRoot / TrainingSetupSnapshot::FILE_NAME));
+
+    const std::unique_ptr<TrainingStage> trained = CreateRewardAnalysisStage("example-agent", trainedStage, segmentRoot);
+    ASSERT_NE(trained, nullptr);
+    EXPECT_FLOAT_EQ(trained->learnerConfig.advantages.gamma, 0.9f);
+
+    const std::unique_ptr<TrainingStage> other = CreateRewardAnalysisStage("example-agent", "example-weight-tuning", segmentRoot);
+    ASSERT_NE(other, nullptr);
+    EXPECT_NE(other->learnerConfig.advantages.gamma, 0.9f) << "the overrides belong to the segment's own stage";
 }

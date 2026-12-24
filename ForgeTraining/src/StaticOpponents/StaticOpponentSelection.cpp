@@ -7,11 +7,14 @@
 #include "ForgeTraining.h"
 #include "StageQueue/SyncManifest.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 #include <StageRegistry.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <set>
 
@@ -22,10 +25,32 @@ std::string RocketForgeTraining::MakeStaticOpponentSelectionKey(const StaticOppo
 	return StaticOpponentSelectionInternal::MakeSelectionKey(entry);
 }
 
+namespace {
+	/** AddMeasuredRatings for every segment's checkpoint, on a few threads because each stats file takes about 10 ms to parse. */
+	void AddSegmentRatings(std::vector<RocketForgeTraining::StaticOpponentCandidate>& segments) {
+		constexpr size_t MAX_READERS = 8;
+		const size_t readerCount = std::min(MAX_READERS, segments.size());
+		std::vector<std::future<void>> readers;
+
+		for (size_t reader = 0; reader < readerCount; ++reader) {
+			readers.push_back(std::async(std::launch::async, [&segments, reader, readerCount] {
+				for (size_t i = reader; i < segments.size(); i += readerCount)
+					RocketForgeTraining::StaticOpponentSelectionInternal::AddMeasuredRatings(
+						segments[i],
+						segments[i].selection.checkpointPath
+					);
+			}));
+		}
+
+		for (std::future<void>& reader : readers)
+			reader.get();
+	}
+}
+
 std::vector<RocketForgeTraining::StaticOpponentCandidate> RocketForgeTraining::ListStaticOpponentCandidates(
 	const std::string& targetAgentName)
 {
-	return ListStaticOpponentCandidates(targetAgentName, GGL::DEFAULT_BUILD_NAME);
+	return ListStaticOpponentCandidates(targetAgentName, RocketForge::DEFAULT_BUILD_NAME);
 }
 
 std::vector<RocketForgeTraining::StaticOpponentCandidate> RocketForgeTraining::ListStaticOpponentCandidates(
@@ -42,13 +67,13 @@ std::vector<RocketForgeTraining::StaticOpponentCandidate> RocketForgeTraining::L
 	std::vector<StaticOpponentCandidate> candidates = {};
 	for (const std::string& agentName : AgentRegistry::GetAvailableAgents()) {
 		const fs::path agentModelsFolder = ResolveAgentModelsFolder(agentName);
-		BuildStorage probe(agentModelsFolder, GGL::DEFAULT_BUILD_NAME);
+		BuildStorage probe(agentModelsFolder, RocketForge::DEFAULT_BUILD_NAME);
 		std::vector<BuildSummary> builds = probe.ListBuilds();
 
 		if (builds.empty()) {
 			BuildSummary defaultBuild = {};
-			defaultBuild.buildName = GGL::DEFAULT_BUILD_NAME;
-			defaultBuild.folderName = GGL::DEFAULT_BUILD_NAME;
+			defaultBuild.buildName = RocketForge::DEFAULT_BUILD_NAME;
+			defaultBuild.folderName = RocketForge::DEFAULT_BUILD_NAME;
 			defaultBuild.active = true;
 			builds.push_back(defaultBuild);
 		}
@@ -56,8 +81,8 @@ std::vector<RocketForgeTraining::StaticOpponentCandidate> RocketForgeTraining::L
 		for (const BuildSummary& build : builds) {
 			BuildStorage buildStorage(agentModelsFolder, build.buildName);
 			for (const TrainingSegmentMetadata& segment : buildStorage.ListSegments()) {
-				const fs::path latestCheckpoint = GGL::TrainingStorage::GetMostRecentCheckpointIn(
-					buildStorage.SegmentCheckpointsRoot(segment.folderName));
+				const fs::path latestCheckpoint =
+					RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(buildStorage.SegmentCheckpointsRoot(segment.folderName));
 
 				if (latestCheckpoint.empty())
 					continue;
@@ -77,6 +102,7 @@ std::vector<RocketForgeTraining::StaticOpponentCandidate> RocketForgeTraining::L
 		}
 	}
 
+	AddSegmentRatings(candidates);
 	AppendDirectStaticCandidates(targetAgentName, selectedKeys, candidates);
 
 	std::sort(candidates.begin(), candidates.end(), [](const StaticOpponentCandidate& a, const StaticOpponentCandidate& b) {
@@ -94,16 +120,6 @@ std::vector<RocketForgeTraining::StaticOpponentCandidate> RocketForgeTraining::L
 	return candidates;
 }
 
-std::vector<std::string> RocketForgeTraining::ListStaticOpponentSyncPaths(
-	const std::string& targetAgentName,
-	const std::string& targetBuildName)
-{
-	using namespace RocketForgeTraining::StaticOpponentSelectionInternal;
-
-	BuildStorage storage(ResolveAgentModelsFolder(targetAgentName), targetBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : targetBuildName);
-	return ListSelectionSyncPaths(LoadRawSelectionFromPath(storage.StaticOpponentsPath()));
-}
-
 std::vector<std::string> RocketForgeTraining::StaticOpponentSelectionInternal::ListSelectionSyncPaths(
 	const std::vector<StaticOpponentSelectionEntry>& entries)
 {
@@ -117,7 +133,7 @@ std::vector<std::string> RocketForgeTraining::StaticOpponentSelectionInternal::L
 		if (modelsRel.empty())
 			continue;
 
-		const std::string buildName = entry.sourceBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : entry.sourceBuildName;
+		const std::string buildName = entry.sourceBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : entry.sourceBuildName;
 		const BuildStorage sourceStorage(ResolveAgentModelsFolder(entry.sourceAgentName), buildName);
 
 		std::string path = MakeStaticOpponentSyncPath(entry, modelsRel, sourceStorage);
@@ -138,7 +154,7 @@ std::string RocketForgeTraining::StaticOpponentSelectionInternal::MakeStaticOppo
 
 	const std::string modelsGlob = RcloneGlobLiteral(sourceModelsRel);
 	if (IsImportedModelEntry(entry))
-		return modelsGlob + "/" + GGL::TrainingStorage::IMPORTED_MODELS_FOLDER_NAME + "/" + RcloneGlobLiteral(entry.sourceVersionId);
+		return modelsGlob + "/" + BuildStorage::IMPORTED_MODELS_FOLDER_NAME + "/" + RcloneGlobLiteral(entry.sourceVersionId);
 
 	const std::optional<TrainingSegmentMetadata> segment = sourceStorage.LoadSegmentById(entry.sourceVersionId);
 	std::string segmentFolderGlob = {};
@@ -157,7 +173,7 @@ std::string RocketForgeTraining::StaticOpponentSelectionInternal::MakeStaticOppo
 std::vector<RocketForgeTraining::StaticOpponentSelectionEntry> RocketForgeTraining::LoadStaticOpponentSelection(
 	const std::string& targetAgentName)
 {
-	return LoadStaticOpponentSelection(targetAgentName, GGL::DEFAULT_BUILD_NAME);
+	return LoadStaticOpponentSelection(targetAgentName, RocketForge::DEFAULT_BUILD_NAME);
 }
 
 std::vector<RocketForgeTraining::StaticOpponentSelectionEntry> RocketForgeTraining::LoadStaticOpponentSelection(
@@ -166,7 +182,10 @@ std::vector<RocketForgeTraining::StaticOpponentSelectionEntry> RocketForgeTraini
 {
 	using namespace RocketForgeTraining::StaticOpponentSelectionInternal;
 
-	BuildStorage storage(ResolveAgentModelsFolder(targetAgentName), targetBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : targetBuildName);
+	BuildStorage storage(
+		ResolveAgentModelsFolder(targetAgentName),
+		targetBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : targetBuildName
+	);
 	return DeduplicateEntries(FillHandWrittenEntries(LoadRawSelectionFromPath(storage.StaticOpponentsPath())));
 }
 
@@ -174,7 +193,7 @@ void RocketForgeTraining::SaveStaticOpponentSelection(
 	const std::string& targetAgentName,
 	const std::vector<StaticOpponentSelectionEntry>& rawEntries)
 {
-	SaveStaticOpponentSelection(targetAgentName, GGL::DEFAULT_BUILD_NAME, rawEntries);
+	SaveStaticOpponentSelection(targetAgentName, RocketForge::DEFAULT_BUILD_NAME, rawEntries);
 }
 
 void RocketForgeTraining::SaveStaticOpponentSelection(
@@ -184,23 +203,47 @@ void RocketForgeTraining::SaveStaticOpponentSelection(
 {
 	using namespace RocketForgeTraining::StaticOpponentSelectionInternal;
 
-	BuildStorage storage(ResolveAgentModelsFolder(targetAgentName), targetBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : targetBuildName);
+	BuildStorage storage(
+		ResolveAgentModelsFolder(targetAgentName),
+		targetBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : targetBuildName
+	);
 	const fs::path selectionPath = storage.StaticOpponentsPath();
 	const std::vector<StaticOpponentSelectionEntry> savedEntries = ResolveEntriesForSave(DeduplicateEntries(rawEntries));
 
-	SaveSelectionToPath(selectionPath, targetAgentName, targetBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : targetBuildName, savedEntries);
+	SaveSelectionToPath(
+		selectionPath,
+		targetAgentName,
+		targetBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : targetBuildName,
+		savedEntries
+	);
+}
+
+void RocketForgeTraining::SaveStaticOpponentSelectionToPath(
+	const fs::path& path,
+	const std::string& targetAgentName,
+	const std::string& targetBuildName,
+	const std::vector<StaticOpponentSelectionEntry>& entries
+) {
+	using namespace RocketForgeTraining::StaticOpponentSelectionInternal;
+
+	SaveSelectionToPath(
+		path,
+		targetAgentName,
+		targetBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : targetBuildName,
+		ResolveEntriesForSave(DeduplicateEntries(entries))
+	);
 }
 
 void RocketForgeTraining::SyncStaticOpponentSelection(const std::string& targetAgentName)
 {
-	SyncStaticOpponentSelection(targetAgentName, GGL::DEFAULT_BUILD_NAME);
+	SyncStaticOpponentSelection(targetAgentName, RocketForge::DEFAULT_BUILD_NAME);
 }
 
 void RocketForgeTraining::SyncStaticOpponentSelection(const std::string& targetAgentName, const std::string& targetBuildName)
 {
 	using namespace RocketForgeTraining::StaticOpponentSelectionInternal;
 
-	const std::string buildName = targetBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : targetBuildName;
+	const std::string buildName = targetBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : targetBuildName;
 	BuildStorage storage(ResolveAgentModelsFolder(targetAgentName), buildName);
 	const fs::path selectionPath = storage.StaticOpponentsPath();
 
@@ -226,7 +269,7 @@ std::vector<RocketSim::EngineId> RocketForgeTraining::ResolveStaticOpponentEngin
 	using namespace RocketForgeTraining::StaticOpponentSelectionInternal;
 
 	std::vector<RocketSim::EngineId> engines;
-	const std::string buildName = targetBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : targetBuildName;
+	const std::string buildName = targetBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : targetBuildName;
 
 	for (const SourceVersionSnapshot& source : ResolveSourceVersions(LoadStaticOpponentSelection(targetAgentName, buildName))) {
 		for (RocketSim::EngineId engine : RocketForge::RequiredEngines(source.entry.agentSetup.value())) {

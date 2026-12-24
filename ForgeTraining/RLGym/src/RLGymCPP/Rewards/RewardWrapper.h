@@ -45,6 +45,7 @@ namespace RLGC {
 			return child->GetName();
 		}
 
+		std::string DescribeSettings() const override { return child->DescribeSettings(); }
 		RewardCategory GetCategory() const override { return child->GetCategory(); }
 		RewardValueRange GetValueRange() const override { return child->GetValueRange(); }
 		std::vector<DebugLine> GetDebugLines(const Player& player, const GameState& state) const override {

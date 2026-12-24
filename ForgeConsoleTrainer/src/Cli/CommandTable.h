@@ -32,6 +32,12 @@ inline const std::vector<std::string> COMMAND_GROUPS = { "Bots", "Training", "In
 const std::vector<CliCommand>& AllCommands();
 
 /**
+ * Whether a run of `command` writes a run log: the commands that run for long enough to crash partway.
+ * Quick commands such as `list` and `reward-table` leave no file.
+ */
+bool WritesRunLog(const CliCommand& command);
+
+/**
  * Dispatches argv to its command and returns the process exit code.
  * No arguments, or a first argument that is an option and not a command name, runs `train`.
  * Usage errors print `<command>: <message>` and return 2; runtime failures do the same and return 1.

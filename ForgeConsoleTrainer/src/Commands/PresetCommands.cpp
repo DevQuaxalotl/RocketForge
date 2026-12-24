@@ -8,9 +8,10 @@
 #include "ParamTesting/ParamTestExpansion.h"
 #include "Settings/ForgeSettings.h"
 #include "StageQueue/StageQueueRunner.h"
+#include "Storage/SettingsFileLock.h"
 #include "Storage/TrainingBuildLock.h"
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -42,8 +43,8 @@ namespace {
 		const ForgeSettingsLoadResult loaded = LoadForgeSettings(settingsPath);
 		if (!loaded.ok) {
 			string message = "could not load " + settingsPath.string();
-			for (const string& error : loaded.errors)
-				message += "\n  " + error;
+			for (const JsonError& error : loaded.errors)
+				message += "\n  " + error.ToString();
 
 			throw CliRuntimeError(message);
 		}
@@ -146,7 +147,7 @@ namespace {
 		"For a param test, the recorded segments and skipped flag of every arm (or of --arm) are cleared.\n"
 		"Trained segments stay in the build, and the preset's other settings are untouched.\n"
 		"Confirms first, and refuses without --yes when stdin is not a terminal.\n"
-		"Refused while a trainer holds the build.\n"
+		"Refused while a trainer holds the build or the preset.\n"
 		"\n"
 		"Options:\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
@@ -192,9 +193,10 @@ int RocketForge::Cli::RunResetProgressCommand(const CliArgs& args, bool interact
 		return 0;
 	}
 
-	const unique_ptr<TrainingBuildLock> lock = LockAgentBuild(agentName, buildName);
+	const unique_ptr<TrainingBuildLock> buildLock = LockAgentBuild(agentName, buildName);
+	const SettingsFileLock settingsLock(settingsPath);
 
-	// Read again under the lock: a trainer may have recorded progress before the lock was free.
+	// Read again under the locks: a trainer may have recorded progress before they were free.
 	settings = LoadExistingPreset(settingsPath, agentName);
 
 	PrintResolved(out, resolved);
@@ -218,7 +220,7 @@ int RocketForge::Cli::RunResetProgressCommand(const CliArgs& args, bool interact
 		ResetQueueProgress(settings);
 
 	string saveError;
-	if (!GGL::JsonSaveToFile(settings, settingsPath, &saveError))
+	if (!RocketForge::JsonSaveToFile(settings, settingsPath, &saveError))
 		throw CliRuntimeError("failed to save " + settingsPath.string() + ": " + saveError);
 
 	out << (paramTest ? "Reset " + to_string(progress.affectedCount) + " arm(s).\n" : "Reset " + to_string(progress.affectedCount) + " entries.\n");
@@ -247,6 +249,9 @@ int RocketForge::Cli::RunParamTestCommand(const CliArgs& args, const fs::path& b
 
 	const ParamTestBenchmarkSetup setup = BuildParamTestBenchmarkSetup(settings);
 
+	for (const string& excluded : setup.excludedArms)
+		out << "Excluded " << excluded << "\n";
+
 	const string blocker = ParamTestBenchmarkSetupBlocker(setup);
 	if (!blocker.empty())
 		throw CliRuntimeError(blocker);
@@ -257,9 +262,6 @@ int RocketForge::Cli::RunParamTestCommand(const CliArgs& args, const fs::path& b
 
 	for (const ModelBenchmarkSelectedModelSettings& model : setup.models)
 		out << model.sourceLabel << "  " << model.versionId << "  " << model.latestTimesteps << "\n";
-
-	for (const string& excluded : setup.excludedArms)
-		out << "Excluded " << excluded << "\n";
 
 	out << "Wrote " << benchmarkSettingsPath.string() << "\n";
 

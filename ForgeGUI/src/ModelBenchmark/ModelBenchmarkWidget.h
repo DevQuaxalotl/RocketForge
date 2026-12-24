@@ -6,9 +6,10 @@
 #include "Common/WorkerThreadHost.h"
 #include "Widgets/RunProgressPanel.h"
 
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <TrainingSetup/SegmentVersioning.h>
 #include <ModelBenchmark/ModelBenchmark.h>
 #include <Settings/ForgeSettings.h>
+#include <TrainingSetup/BuildRename.h>
 
 #include <QWidget>
 
@@ -32,7 +33,6 @@ class QPushButton;
 class QSplitter;
 class QSpinBox;
 class QTableWidget;
-class QTabWidget;
 class QWidget;
 class ModelBenchmarkWorker;
 class ModelBenchmarkSavedResultsWidget;
@@ -42,7 +42,7 @@ class QTableWidgetItem;
 /**
  * Model benchmarking workflow widget.
  * Lets users select saved model versions, run pairwise benchmarks, and inspect/export results.
- **/
+ */
 class ModelBenchmarkWidget : public QWidget
 {
     Q_OBJECT
@@ -52,12 +52,31 @@ public:
     ~ModelBenchmarkWidget() override;
     bool IsRunning() const;
     void SetTrainingActive(bool active);
+
+    /** Saves a setup change that is still waiting for the auto-save. */
+    void FlushPendingSetup();
+
+    /**
+     * Updates the open library's presets after a build was renamed.
+     * Returns why each preset that still names the old build couldn't be saved.
+     */
+    QStringList RenameBuildInPresets(const RocketForgeTraining::RenamedBuild& renamed);
+
+    /** Saves a pending change, then shows what the settings file holds. */
     void ReloadPersistedSetup();
+
+    /** Browses the agent that was just picked for training. */
     void FollowTrainingAgent(const QString& agentName);
     void StartPersistedBenchmark();
 
+    /** Stops the running benchmark, which saves the games it finished; RunEnded reports when that is done. */
+    void StopAndSave();
+
 signals:
     void RunningChanged(bool running);
+
+    /** Sent once a run's games have been handled. gamesUnsaved is true when it finished games that could not be saved. */
+    void RunEnded(bool gamesUnsaved);
 
 private slots:
     void RefreshVersions();
@@ -69,7 +88,9 @@ private slots:
     void OnToggleSetupClicked();
     void OnRunClicked();
     void OnCancelClicked();
-    void OnExportResultsClicked();
+
+    /** Asks for a file and writes the combined result to it as a workbook. */
+    void ExportResults(const ModelBenchmarkLibraryAggregate& aggregate);
     void OnSaveResultsClicked();
     void OnProgressUpdated();
     void OnBenchmarkComplete(const RocketForgeTraining::ModelBenchmarkResult& result);
@@ -87,7 +108,7 @@ private:
         std::string buildName;
         std::string stageName;
         std::string sourceLabel;
-        GGL::SegmentVersionSummary version;
+        RocketForge::SegmentVersionSummary version;
         std::filesystem::path checkpointPath;
         std::filesystem::path trainingSetupPath;
         RocketForgeTraining::ModelBenchmarkAgentSetupSource agentSetupSource =
@@ -98,8 +119,14 @@ private:
         qint64 libraryModelId = -1;
         QString fingerprint;
         std::string agentSetupJson;
+
+        /** The mode this version plays, from its saved setup or the current agent; discovery fills it for the model picker. */
+        RocketSim::GameMode gameMode = RocketSim::GameMode::SOCCAR;
         int colorIndex = -1;
         bool hasSavedAgentSetup = false;
+
+        /** The saved setup can't be used, so a run on Trained fails with the reason. It never switches to Current on its own. */
+        bool savedSetupUnreadable = false;
         std::vector<RocketForge::AgentSetupDiff> agentSetupDiffs;
     };
 
@@ -107,6 +134,10 @@ private:
     struct VersionCatalog {
         std::vector<std::string> builds;
         std::vector<BenchmarkVersionEntry> entries;
+
+        /** What the scan couldn't read, for the status line. */
+        size_t problemCount = 0;
+        QString problemText;
     };
 
     static VersionCatalog ScanVersionCatalog(const std::string& agentName, std::shared_ptr<const ModelCatalogSnapshot> snapshot);
@@ -124,6 +155,8 @@ private:
     void RefreshStageSelector();
     void RefreshAvailableBranchFilter();
     RocketForgeTraining::ModelBenchmarkConfig BuildConfig() const;
+
+    /** A model on another agent setup than its trained one gets an identity and name of its own. */
     static std::vector<ModelBenchmarkLibraryModel> BuildLibraryModels(
         const std::vector<BenchmarkVersionEntry>& entries, bool allowCached = false);
     void RefreshSavedKnownModels();
@@ -172,7 +205,13 @@ private:
     void LoadLegacyComparison();
     void AddSavedModel(const ModelBenchmarkLibraryModel& model, bool resultsOnly = false);
     void AddOpponents();
+
+    /** Loads a setup, keeping what the other game modes remember; settings names only its own mode's models. */
     void ApplyWorkspaceSettings(const RocketForgeTraining::ModelBenchmarkSettings& settings);
+
+    /** Shows another game mode's models, preset and results, remembering the current ones. */
+    void SwitchGameMode(RocketSim::GameMode gameMode);
+    QString GameModeName() const;
     ModelBenchmarkLibraryFilter WorkspaceFilter() const;
     void UpdateCompatibilityControls();
     void ShowCompatibilityEnvironments(int engine);
@@ -185,6 +224,7 @@ private:
     QDialog* m_modelPickerDialog = nullptr;
     QTableWidget* m_savedModelPicker = nullptr;
     QTableWidget* m_scheduleTable = nullptr;
+    QComboBox* m_gameModeCombo = nullptr;
     QComboBox* m_presetCombo = nullptr;
     QPushButton* m_renamePresetButton = nullptr;
     QPushButton* m_makeAllButton = nullptr;
@@ -200,6 +240,8 @@ private:
     QTimer* m_workspaceRefreshTimer = nullptr;
     QWidget* m_presetControls = nullptr;
     QWidget* m_modelControls = nullptr;
+    RocketSim::GameMode m_gameMode = RocketSim::GameMode::SOCCAR;
+    std::vector<RocketForgeTraining::ModelBenchmarkSettings> m_otherGameModes;
     QString m_presetName;
     QString m_savedPresetJson;
     QString m_runSettingsJson;
@@ -231,7 +273,6 @@ private:
     ModelBenchmarkLibraryFilter m_loadedWorkspaceFilter;
     std::vector<ModelBenchmarkLibraryCoverage> m_discoveryCoverage;
     ModelBenchmarkLibraryFilter m_coverageFilter;
-    ModelBenchmarkLibraryAggregate m_exportEnvironmentCoverage;
     std::vector<ModelBenchmarkLibraryCoverage> m_coverage;
     std::vector<ModelBenchmarkLibraryModel> m_libraryModels;
     std::vector<int> m_plannedModelIndices;
@@ -279,11 +320,9 @@ private:
     QPushButton* m_exportResultsButton = nullptr;
     QPushButton* m_saveResultsButton = nullptr;
     RunProgressPanel* m_progressPanel = nullptr;
-    QTabWidget* m_workflowTabs = nullptr;
     ModelBenchmarkSavedResultsWidget* m_savedResultsWidget = nullptr;
     QPlainTextEdit* m_consoleText = nullptr;
     QString m_latestProgressTitle = "Ready";
-    QString m_latestModeSummary = "--";
     int64_t m_latestProgressGames = 0;
     int m_latestDrawGames = 0;
     int64_t m_latestProgressMaxGames = 0;
@@ -313,9 +352,6 @@ private:
     /** Test widgets must never read or overwrite the user's last-used setup. */
     const bool m_persistSetup;
     std::filesystem::path m_settingsPath;
-
-    /** forge_app_state.json, where a persisting widget records the agent it shows. */
-    std::filesystem::path m_appStatePath = RocketForgeTraining::GetAppStatePath();
 
     bool m_loadingPersistedSetup = false;
     bool m_hasLastResult = false;

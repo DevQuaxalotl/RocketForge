@@ -29,14 +29,8 @@ namespace ForgeDebug {
 		return maxDecay;
 	}
 
-	float EventDecayTracker::GetDisplayValue() const {
-		if (activeFirings.empty())
-			return 0.f;
-
-		// Use the most recent firing
-		const auto& latest = activeFirings.back();
-		const float decay = std::max(0.f, 1.f - latest.timeElapsed / decayDuration);
-		return latest.initialValue * decay;
+	float EventDecayTracker::GetLastValue() const {
+		return activeFirings.empty() ? 0.f : activeFirings.back().initialValue;
 	}
 
 	void EventDecayTracker::Reset() {

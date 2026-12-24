@@ -11,6 +11,6 @@ add_library(ExampleAgent OBJECT ${FILES_SRC})
 set_target_properties(ExampleAgent PROPERTIES LINKER_LANGUAGE CXX)
 set_target_properties(ExampleAgent PROPERTIES CXX_STANDARD 20)
 
-target_link_libraries(ExampleAgent PUBLIC GigaLearnInfer)
+target_link_libraries(ExampleAgent PUBLIC RocketForgeInference)
 
 target_compile_definitions(ExampleAgent PRIVATE EXAMPLE_AGENT_MODELS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Models")

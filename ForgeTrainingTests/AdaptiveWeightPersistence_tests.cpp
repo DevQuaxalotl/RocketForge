@@ -1,21 +1,21 @@
 #include <gtest/gtest.h>
 
-#include <GigaLearnCPP/AdaptiveWeightPersistence.h>
+#include <RocketForgeLearner/Checkpoints/AdaptiveWeightPersistence.h>
 
 #include <nlohmann/json.hpp>
 
 namespace {
-	// GGL::JsonSave/JsonLoad require a member Serialize; the entry uses the free SerializeFields overload.
+	// RocketForge::JsonSave/JsonLoad require a member Serialize; the entry uses the free SerializeFields overload.
 	nlohmann::json SaveEntry(RLGC::AdaptivePersistEntry entry) {
 		nlohmann::json j = nlohmann::json::object();
-		GGL::JsonArchive ar = GGL::JsonArchive::MakeSaver(j);
+		RocketForge::JsonArchive ar = RocketForge::JsonArchive::MakeSaver(j);
 		RLGC::SerializeFields(ar, entry);
 		return j;
 	}
 
 	RLGC::AdaptivePersistEntry LoadEntry(const nlohmann::json& j) {
 		RLGC::AdaptivePersistEntry entry;
-		GGL::JsonArchive ar = GGL::JsonArchive::MakeLoader(j);
+		RocketForge::JsonArchive ar = RocketForge::JsonArchive::MakeLoader(j);
 		RLGC::SerializeFields(ar, entry);
 		return entry;
 	}
@@ -49,6 +49,21 @@ TEST(AdaptiveWeightPersistence, PrePhaseEntryLoadsWithoutPhase) {
 	ASSERT_EQ(loaded.pendingExitSteps, 0.0);
 }
 
+TEST(AdaptiveWeightPersistence, KeepsWhetherTheRateWasMeasured) {
+	RLGC::AdaptivePersistEntry entry = {"Flip", 2, 3.f, 0.f};
+	entry.rateMeasured = true;
+	EXPECT_TRUE(LoadEntry(SaveEntry(entry)).rateMeasured) << "a measured rate of 0";
+	entry.rateMeasured = false;
+	EXPECT_FALSE(LoadEntry(SaveEntry(entry)).rateMeasured);
+
+	// Older checkpoints don't say, and an average that has moved off 0 was measured.
+	nlohmann::json older = SaveEntry(entry);
+	older.erase("rate_measured");
+	EXPECT_FALSE(LoadEntry(older).rateMeasured);
+	older["raw_rate_ema"] = 0.4;
+	EXPECT_TRUE(LoadEntry(older).rateMeasured);
+}
+
 TEST(AdaptiveWeightPersistence, PhaselessEntrySavesNoPhaseKey) {
 	RLGC::AdaptivePersistEntry entry = { "Flip", 2, 3.f, 1.f };
 
@@ -59,7 +74,7 @@ TEST(AdaptiveWeightPersistence, UnknownPhaseIsReportedAndLeftEmpty) {
 	nlohmann::json j = nlohmann::json::parse(R"({"name":"Flip","player_count":2,"weight":3.0,"raw_rate_ema":1.0,"phase":"Pinned"})");
 
 	RLGC::AdaptivePersistEntry loaded;
-	GGL::JsonArchive ar = GGL::JsonArchive::MakeLoader(j);
+	RocketForge::JsonArchive ar = RocketForge::JsonArchive::MakeLoader(j);
 	RLGC::SerializeFields(ar, loaded);
 
 	ASSERT_FALSE(loaded.phase.has_value());

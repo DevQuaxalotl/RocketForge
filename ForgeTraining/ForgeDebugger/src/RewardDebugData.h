@@ -33,6 +33,12 @@ namespace ForgeDebug {
 		/** True if the event fired on this exact frame */
 		bool eventFiredThisFrame;
 
+		/** The newest event that hasn't faded yet, weighted; 0 for continuous rewards and when there is none. */
+		float lastEventWeightedValue;
+
+		/** lastEventWeightedValue, normalized like normalizedValue. */
+		float lastEventNormalizedValue;
+
 		/** 3D debug lines from the reward */
 		std::vector<RLGC::DebugLine> debugLines;
 	};

@@ -18,6 +18,7 @@ namespace RocketForge
 /**
  * Cheap dependency identity for cached display data.
  * Windows change time and file identity also detect replacements which preserve size and modification time.
+ * Linux change time is only as fine as the kernel tick (a few ms), so such a replacement within one tick goes unseen.
  * An empty result means missing; access errors must not mean deletion.
  */
 inline std::string FileRevision(const std::filesystem::path& path)

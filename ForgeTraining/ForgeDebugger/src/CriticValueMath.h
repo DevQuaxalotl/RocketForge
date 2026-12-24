@@ -6,7 +6,9 @@
 #include <string>
 #include <vector>
 
-namespace GGL { class JsonArchive; }
+namespace RocketForge {
+	class JsonArchive;
+}
 
 namespace ForgeDebug {
 
@@ -19,8 +21,8 @@ namespace ForgeDebug {
 		/** Running mean of squared targets; the head's spread is sqrt(meanSq - mean²). */
 		double meanSq = 0.0;
 
-		/** Same keys as GGL::PopArtHeadState. Defined in ForgeTraining, which can see JsonArchive. */
-		void Serialize(GGL::JsonArchive& ar);
+		/** Same keys as RocketForge::PopArtHeadState. Defined in ForgeTraining, which can see JsonArchive. */
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
 
 	/** A decomposed-critic head with everything needed to turn its output into a debug value. */
@@ -31,7 +33,7 @@ namespace ForgeDebug {
 
 	/**
 	 * Raw value σ·n + μ of one PopArt-normalized head output.
-	 * Mirrors GGL::PopArtStats, which this module can't link:
+	 * Mirrors RocketForge::PopArtStats, which this module can't link:
 	 * an uninitialized head uses μ = 0 and σ = 1, otherwise σ never drops below sigmaFloor.
 	 */
 	float DenormalizeHeadValue(float normalized, const ValueHeadStats& stats, float sigmaFloor);
@@ -43,6 +45,6 @@ namespace ForgeDebug {
 	/** Builds the estimate from a single-output critic, which is trained on returns divided by returnStd. */
 	CriticDebugData MakeSingleCriticEstimate(float output, float returnStd);
 
-	/** Return std the way GGL::WelfordStat::GetSTD derives it from its saved fields; 1 when unknown. */
+	/** Return std the way RocketForge::WelfordStat::GetSTD derives it from its saved fields; 1 when unknown. */
 	float WelfordStd(double runningVariance, int64_t count);
 }

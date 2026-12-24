@@ -5,11 +5,15 @@
 #include "ParamTesting/ParamTestBenchmarkSetup.h"
 #include "Settings/ForgeSettings.h"
 #include "Storage/BuildStorage.h"
+#include "TrainingSetup/TrainingSetupSnapshot.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -32,7 +36,7 @@ namespace {
 		BenchmarkSetupBuild()
 		{
 			const fs::path modelsRoot = root / "Models";
-			AgentRegistry::Register(BENCHMARK_AGENT, [modelsRoot] {
+			AgentRegistry::RegisterOrReplace(BENCHMARK_AGENT, [modelsRoot] {
 				std::unique_ptr<Agent> agent = std::make_unique<Agent>();
 				agent->agentName = BENCHMARK_AGENT;
 				agent->modelPath = modelsRoot;
@@ -52,7 +56,21 @@ namespace {
 			storage.SaveSegment(segment);
 
 			if (checkpointTimesteps > 0)
-				fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(checkpointTimesteps));
+				RocketForgeTests::MakeCheckpointFolder(
+					storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(checkpointTimesteps)
+				);
+		}
+
+		/** Records the game mode a segment trained in, as a stage's override would. */
+		void SetGameMode(const std::string& segmentId, RocketSim::GameMode gameMode) const {
+			Agent agent;
+			agent.gameMode = gameMode;
+
+			RocketForge::TrainingSetupSnapshot setup;
+			setup.agentSetup = RocketForge::CaptureAgentSetupSnapshot(agent);
+
+			const fs::path root = storage.SegmentRoot(storage.MakeSegmentFolderName(segmentId, BENCHMARK_STAGE));
+			EXPECT_TRUE(RocketForge::JsonSaveToFile(setup, root / RocketForge::TrainingSetupSnapshot::FILE_NAME));
 		}
 	};
 
@@ -173,6 +191,80 @@ TEST(ParamTestBenchmarkSetup, LeavesOutSkippedAndUnfinishedArms)
 	}
 }
 
+TEST(ParamTestBenchmarkSetup, ComparesOnlyTheArmsGameMode) {
+	const BenchmarkSetupBuild build;
+	AddTwoFinishedArms(build);
+	build.AddSegment("v0.01", 50);
+	build.SetGameMode("v1.01", RocketSim::GameMode::DROPSHOT);
+	build.SetGameMode("v2.01", RocketSim::GameMode::HOOPS);
+
+	ParamTestStart start;
+	start.mode = ParamTestStart::Mode::Segment;
+	start.sourceStage = BENCHMARK_STAGE;
+	start.sourceSegmentId = "v0.01";
+
+	const ForgeSettings settings = MakeParamTest({MakeArm("arm-a", {"v1.00", "v1.01"}), MakeArm("arm-b", {"v2.00", "v2.01"})}, start);
+	const ParamTestBenchmarkSetup setup = BuildParamTestBenchmarkSetup(settings);
+
+	// The start segment has no saved setup, so it plays the agent's own mode, Soccar.
+	EXPECT_EQ(setup.gameMode, RocketSim::GameMode::DROPSHOT);
+	EXPECT_EQ(setup.finishedArms, size_t(1));
+	EXPECT_EQ(SourceLabels(setup), (std::vector<std::string>{"arm-a"}));
+	EXPECT_EQ(
+		setup.excludedArms,
+		(std::vector<std::string>{
+			"start: plays Soccar, and the benchmark compares Dropshot models",
+			"arm-b: plays Hoops, and the benchmark compares Dropshot models",
+		})
+	);
+
+	// The Soccar models already chosen for the benchmark stay remembered.
+	const fs::path path = build.root / "benchmark_settings.json";
+	ModelBenchmarkSettings existing;
+	existing.selectedModels.emplace_back().sourceLabel = "soccar model";
+	std::string error;
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(existing, path, &error)) << error;
+	ASSERT_TRUE(WriteParamTestBenchmarkSetup(setup, path, &error)) << error;
+
+	ModelBenchmarkSettings written = LoadModelBenchmarkSettings(path).value;
+	EXPECT_EQ(written.gameMode, RocketSim::GameMode::DROPSHOT);
+	ASSERT_EQ(written.selectedModels.size(), size_t(1));
+	EXPECT_EQ(written.selectedModels[0].sourceLabel, "arm-a");
+
+	written.SwitchGameMode(RocketSim::GameMode::SOCCAR);
+	ASSERT_EQ(written.selectedModels.size(), size_t(1));
+	EXPECT_EQ(written.selectedModels[0].sourceLabel, "soccar model");
+}
+
+TEST(ParamTestBenchmarkSetup, LeavesOutAnArmWhoseSavedSetupCannotBeRead) {
+	const BenchmarkSetupBuild build;
+	AddTwoFinishedArms(build);
+
+	const std::string folder = build.storage.MakeSegmentFolderName("v1.01", BENCHMARK_STAGE);
+	const fs::path setupPath = build.storage.SegmentRoot(folder) / RocketForge::TrainingSetupSnapshot::FILE_NAME;
+	std::ofstream(setupPath) << "damaged";
+
+	const ForgeSettings settings = MakeParamTest({MakeArm("arm-a", {"v1.00", "v1.01"}), MakeArm("arm-b", {"v2.00", "v2.01"})});
+	const ParamTestBenchmarkSetup setup = BuildParamTestBenchmarkSetup(settings);
+
+	EXPECT_EQ(setup.finishedArms, size_t(1));
+	EXPECT_EQ(SourceLabels(setup), (std::vector<std::string>{"arm-b"}));
+	EXPECT_EQ(setup.excludedArms, (std::vector<std::string>{"arm-a: Cannot read model setup: " + setupPath.string()}));
+
+	const std::optional<TrainingSegmentMetadata> damaged = build.storage.LoadSegmentById("v1.01");
+	ASSERT_TRUE(damaged);
+	EXPECT_FALSE(damaged->eligibleBenchmark);
+}
+
+TEST(ParamTestBenchmarkSetup, RefusesAGameModeTheBenchmarkCannotPlay) {
+	const BenchmarkSetupBuild build;
+	AddTwoFinishedArms(build);
+	build.SetGameMode("v1.01", RocketSim::GameMode::THE_VOID);
+
+	const ParamTestBenchmarkSetup setup = BuildParamTestBenchmarkSetup(MakeParamTest({MakeArm("arm-a", {"v1.00", "v1.01"})}));
+	EXPECT_EQ(ParamTestBenchmarkSetupBlocker(setup), "the benchmark doesn't play The Void");
+}
+
 TEST(ParamTestBenchmarkSetup, MarksTheSegmentsEligible)
 {
 	const BenchmarkSetupBuild build;
@@ -218,7 +310,7 @@ TEST(ParamTestBenchmarkSetup, KeepsTheOtherBenchmarkSettings)
 	unrelated.sourceLabel = "unrelated";
 	existing.selectedModels.push_back(unrelated);
 	std::string error;
-	ASSERT_TRUE(GGL::JsonSaveToFile(existing, path, &error)) << error;
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(existing, path, &error)) << error;
 
 	ParamTestBenchmarkSetup setup;
 	ModelBenchmarkSelectedModelSettings model;
@@ -258,7 +350,7 @@ TEST(ParamTestBenchmarkSetup, WriteRefusesASetupWithNoFinishedArm)
 	chosen.sourceLabel = "chosen by hand";
 	existing.selectedModels.push_back(chosen);
 	std::string error;
-	ASSERT_TRUE(GGL::JsonSaveToFile(existing, path, &error)) << error;
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(existing, path, &error)) << error;
 
 	ParamTestBenchmarkSetup startOnly;
 	ModelBenchmarkSelectedModelSettings start;
@@ -278,7 +370,7 @@ TEST(ParamTestBenchmarkSetup, WriteRefusesASetupWithNoFinishedArm)
 TEST(ParamTestBenchmarkSetup, UsesTheDefaultBuildWhenTheBuildNameIsEmpty)
 {
 	const BenchmarkSetupBuild build;
-	BuildStorage defaultStorage(build.root / "Models", GGL::DEFAULT_BUILD_NAME);
+	BuildStorage defaultStorage(build.root / "Models", RocketForge::DEFAULT_BUILD_NAME);
 	defaultStorage.EnsureBuildExists();
 
 	TrainingSegmentMetadata segment;
@@ -286,14 +378,14 @@ TEST(ParamTestBenchmarkSetup, UsesTheDefaultBuildWhenTheBuildNameIsEmpty)
 	segment.stageName = BENCHMARK_STAGE;
 	segment.folderName = defaultStorage.MakeSegmentFolderName(segment.segmentId, BENCHMARK_STAGE);
 	defaultStorage.SaveSegment(segment);
-	fs::create_directories(defaultStorage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(FINAL_TARGET));
+	RocketForgeTests::MakeCheckpointFolder(defaultStorage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(FINAL_TARGET));
 
 	ForgeSettings settings = MakeParamTest({ MakeArm("arm-a", { "v1.00", "v1.01" }) });
 	settings.buildName.clear();
 	const ParamTestBenchmarkSetup setup = BuildParamTestBenchmarkSetup(settings);
 
 	ASSERT_EQ(setup.models.size(), size_t(1));
-	EXPECT_EQ(setup.models[0].buildName, GGL::DEFAULT_BUILD_NAME);
+	EXPECT_EQ(setup.models[0].buildName, RocketForge::DEFAULT_BUILD_NAME);
 	EXPECT_EQ(setup.models[0].versionId, "v1.01");
 }
 

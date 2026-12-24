@@ -2,11 +2,14 @@
 
 #include "TestSupport.h"
 
-#include <GigaLearnCPP/Optimizers/Muon.h>
+#include <RocketForgeLearner/Optimizers/Muon.h>
+#include <RocketForgeLearner/Training/TrainableGroup.h>
+#include <torch/optim/adamw.h>
+#include <RocketForgeInference/EntityObs/EntityObsLayout.h>
 
 namespace {
 	constexpr float TEST_LEARNING_RATE = 1e-2f;
-	constexpr int NEWTON_SCHULZ_STEPS = GGL::MuonConfig{}.newtonSchulzSteps;
+	constexpr int NEWTON_SCHULZ_STEPS = RocketForge::MuonConfig{}.newtonSchulzSteps;
 
 	void ExpectSingularValuesNearOne(const torch::Tensor& matrix) {
 		torch::Tensor singularValues = torch::linalg_svdvals(matrix);
@@ -22,27 +25,33 @@ namespace {
 		return matrix.detach().clone().requires_grad_(true);
 	}
 
-	void StepWithGradient(GGL::Muon& muon, torch::Tensor& matrix, const torch::Tensor& gradient) {
+	void StepWithGradient(RocketForge::Muon& muon, torch::Tensor& matrix, const torch::Tensor& gradient) {
 		matrix.mutable_grad() = gradient.clone();
 		muon.Step();
 	}
 
-	GGL::Model MakeModel(std::vector<int> layerSizes, bool addOutputLayer) {
-		GGL::PartialModelConfig partialConfig = {};
+	RocketForge::Model MakeModel(std::vector<int> layerSizes, bool addOutputLayer, bool readsObservation, bool attention = false) {
+		RocketForge::PartialModelConfig partialConfig = {};
 		partialConfig.layerSizes = std::move(layerSizes);
 		partialConfig.addOutputLayer = addOutputLayer;
 
-		GGL::ModelConfig config = partialConfig;
-		config.numInputs = 6;
+		RocketForge::ModelConfig config(partialConfig);
+		config.readsObservation = readsObservation;
+
+		if (attention) {
+			using namespace RocketForge::Entity;
+			config.encoder = EncoderPlan{.width = 8, .layers = {CrossAttention{Tokens::Self, Tokens::Field, 2}}};
+		}
+		config.numInputs = attention ? RocketForge::EntityObsLayout::Width(1) : 6;
 		config.numOutputs = 4;
-		return GGL::Model("policy", config, torch::Device(torch::kCPU));
+		return RocketForge::Model("policy", config, torch::Device(torch::kCPU));
 	}
 }
 
 TEST(Muon, OrthogonalizeBringsSingularValuesNearOne) {
 	torch::manual_seed(0);
 
-	torch::Tensor result = GGL::Muon::Orthogonalize(torch::randn({ 8, 16 }), NEWTON_SCHULZ_STEPS);
+	torch::Tensor result = RocketForge::Muon::Orthogonalize(torch::randn({8, 16}), NEWTON_SCHULZ_STEPS);
 
 	ExpectSingularValuesNearOne(result);
 }
@@ -50,7 +59,7 @@ TEST(Muon, OrthogonalizeBringsSingularValuesNearOne) {
 TEST(Muon, OrthogonalizeKeepsTheShapeOfTallMatrices) {
 	torch::manual_seed(0);
 
-	torch::Tensor result = GGL::Muon::Orthogonalize(torch::randn({ 16, 8 }), NEWTON_SCHULZ_STEPS);
+	torch::Tensor result = RocketForge::Muon::Orthogonalize(torch::randn({16, 8}), NEWTON_SCHULZ_STEPS);
 
 	ASSERT_EQ(result.sizes(), torch::IntArrayRef({ 16, 8 }));
 	ExpectSingularValuesNearOne(result);
@@ -62,8 +71,8 @@ TEST(Muon, StepIsInvariantToGradientScale) {
 	torch::Tensor largeGradMatrix = CloneMatrix(smallGradMatrix);
 	torch::Tensor gradient = torch::randn({ 8, 8 });
 
-	GGL::Muon smallGradMuon({ smallGradMatrix }, GGL::MuonConfig{});
-	GGL::Muon largeGradMuon({ largeGradMatrix }, GGL::MuonConfig{});
+	RocketForge::Muon smallGradMuon({smallGradMatrix}, RocketForge::MuonConfig{});
+	RocketForge::Muon largeGradMuon({largeGradMatrix}, RocketForge::MuonConfig{});
 	smallGradMuon.SetLearningRate(TEST_LEARNING_RATE);
 	largeGradMuon.SetLearningRate(TEST_LEARNING_RATE);
 
@@ -77,7 +86,7 @@ TEST(Muon, StepClearsGradients) {
 	torch::manual_seed(0);
 	torch::Tensor matrix = MakeMatrix(8, 8);
 
-	GGL::Muon muon({ matrix }, GGL::MuonConfig{});
+	RocketForge::Muon muon({matrix}, RocketForge::MuonConfig{});
 	muon.SetLearningRate(TEST_LEARNING_RATE);
 	StepWithGradient(muon, matrix, torch::randn({ 8, 8 }));
 
@@ -88,7 +97,7 @@ TEST(Muon, SaveLoadRoundTripsMomentum) {
 	torch::manual_seed(0);
 	torch::Tensor matrixA = MakeMatrix(8, 8);
 
-	GGL::Muon muonA({ matrixA }, GGL::MuonConfig{});
+	RocketForge::Muon muonA({matrixA}, RocketForge::MuonConfig{});
 	muonA.SetLearningRate(TEST_LEARNING_RATE);
 	StepWithGradient(muonA, matrixA, torch::randn({ 8, 8 }));
 
@@ -98,7 +107,7 @@ TEST(Muon, SaveLoadRoundTripsMomentum) {
 	savedArchive.save_to(stream);
 
 	torch::Tensor matrixB = CloneMatrix(matrixA);
-	GGL::Muon muonB({ matrixB }, GGL::MuonConfig{});
+	RocketForge::Muon muonB({matrixB}, RocketForge::MuonConfig{});
 	muonB.SetLearningRate(TEST_LEARNING_RATE);
 
 	torch::serialize::InputArchive loadedArchive;
@@ -114,48 +123,56 @@ TEST(Muon, SaveLoadRoundTripsMomentum) {
 
 TEST(Muon, LoadRejectsMismatchedShapes) {
 	torch::manual_seed(0);
-	GGL::Muon savedMuon({ MakeMatrix(8, 8) }, GGL::MuonConfig{});
+	RocketForge::Muon savedMuon({MakeMatrix(8, 8)}, RocketForge::MuonConfig{});
 
 	torch::serialize::OutputArchive savedArchive;
 	savedMuon.Save(savedArchive);
 	std::stringstream stream;
 	savedArchive.save_to(stream);
 
-	GGL::Muon loadedMuon({ MakeMatrix(4, 4) }, GGL::MuonConfig{});
+	RocketForge::Muon loadedMuon({MakeMatrix(4, 4)}, RocketForge::MuonConfig{});
 	torch::serialize::InputArchive loadedArchive;
 	loadedArchive.load_from(stream);
 
 	ASSERT_FALSE(loadedMuon.Load(loadedArchive));
 }
 
-TEST(Muon, SelectsOnlyHiddenMatrices) {
+TEST(Muon, DenseModelsKeepTheirMatrixPartition) {
+	// Muon takes the projections in [first, end): every hidden matrix, but never the observation input or the output layer.
 	struct Case {
 		const char* label;
-		std::vector<int> layerSizes;
-		bool addOutputLayer;
-		bool readsObservation;
-		size_t expectedMatrices;
+		bool output, readsObservation;
+		size_t first, end;
 	};
 
 	const Case cases[] = {
-		{ "output layer, reads observation", { 8, 8, 8 }, true, true, 2 },
-		{ "output layer, reads features", { 8, 8, 8 }, true, false, 3 },
-		{ "single layer without output layer", { 8 }, false, true, 0 },
+		{"standalone policy", true, true, 1, 3},
+		{"policy behind shared features", true, false, 0, 3},
+		{"shared head", false, true, 1, 3},
+		{"critic behind a value trunk", true, false, 0, 3},
 	};
 
 	for (const Case& testCase : cases) {
 		SCOPED_TRACE(testCase.label);
-		GGL::Model model = MakeModel(testCase.layerSizes, testCase.addOutputLayer);
+		auto model = MakeModel({8, 8, 8}, testCase.output, testCase.readsObservation);
+		std::vector<torch::Tensor> projections;
+		for (const auto& module : model.seq->children())
+			if (auto* linear = module->as<torch::nn::LinearImpl>())
+				projections.push_back(linear->weight);
 
-		std::vector<torch::Tensor> matrices = GGL::SelectMuonMatrices(model, testCase.readsObservation);
-
-		ASSERT_EQ(matrices.size(), testCase.expectedMatrices);
-
-		// The output layer has 4 rows and the observation layer 6 columns, so neither can pass for a hidden 8x8 layer.
-		for (const torch::Tensor& matrix : matrices) {
-			ASSERT_EQ(matrix.size(0), 8);
-			if (testCase.readsObservation)
-				ASSERT_EQ(matrix.size(1), 8);
-		}
+		const auto matrices = RocketForge::SelectMuonMatrices(model.Parameters());
+		ASSERT_EQ(matrices.size(), testCase.end - testCase.first);
+		for (size_t i = testCase.first; i < testCase.end; ++i)
+			EXPECT_TRUE(matrices[i - testCase.first].is_same(projections[i]));
 	}
+}
+
+TEST(Muon, FirstDenseMatrixAfterAnEntityEncoderUsesMuon) {
+	const bool addOutputLayer = true;
+	const bool readsObservation = true;
+	const bool attention = true;
+	auto model = MakeModel({8}, addOutputLayer, readsObservation, attention);
+	const auto matrices = RocketForge::SelectMuonMatrices(model.Parameters());
+	ASSERT_EQ(matrices.size(), 1);
+	ASSERT_TRUE(matrices[0].is_same(model.seq->at<torch::nn::LinearImpl>(1).weight));
 }

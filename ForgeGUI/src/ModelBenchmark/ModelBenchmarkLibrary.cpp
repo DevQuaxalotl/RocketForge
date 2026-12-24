@@ -2,6 +2,7 @@
 
 #include <ModelBenchmark/CheckpointFingerprint.h>
 #include <ModelBenchmark/ModelBenchmarkCompatibility.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -20,14 +21,18 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 using namespace RocketForgeTraining;
 
 namespace
 {
-    constexpr int LIBRARY_SCHEMA_VERSION = 6;
+    // Version 8 records each run's game mode. Older builds ignore it and would mix the modes, so they must refuse the library.
+    constexpr int LIBRARY_SCHEMA_VERSION = 8;
 
     QString SqlError(const QSqlQuery& query, const QString& context)
     {
@@ -150,12 +155,19 @@ namespace
 
     void CopyEnvironment(const ModelBenchmarkResult& source, ModelBenchmarkResult& destination)
     {
+        destination.gameMode = source.gameMode;
         destination.engineFamily = source.engineFamily;
         destination.engineRevision = source.engineRevision;
         destination.engineCarOrder = source.engineCarOrder;
         destination.integrationRevision = source.integrationRevision;
         destination.predictionConfigurationJson = source.predictionConfigurationJson;
         destination.evaluationIdentity = source.evaluationIdentity;
+    }
+
+    /** Clears what names one run's models from a result that combines runs of different models. */
+    void ClearRosterEnvironment(ModelBenchmarkResult& result) {
+        result.predictionConfigurationJson.clear();
+        result.evaluationIdentity.clear();
     }
 
     QByteArray EncodeResult(const ModelBenchmarkResult& result)
@@ -166,6 +178,7 @@ namespace
         for (int version : ResolveModelBenchmarkSimulatorVersions(result.rocketSimVersions, result.engineVersion))
             versions.append(version);
         root["rocketSimVersions"] = versions;
+        root["gameMode"] = QString::fromStdString(RocketForge::FormatGameModeName(result.gameMode));
         root["engineFamily"] = QString::fromStdString(result.engineFamily);
         root["engineRevision"] = QString::fromStdString(result.engineRevision);
         root["engineCarOrder"] = QString::fromStdString(result.engineCarOrder);
@@ -178,7 +191,7 @@ namespace
         root["stochasticKickoff"] = result.stochasticKickoff;
         root["kickoffTemperature"] = result.kickoffTemperature;
         root["kickoffInferenceSettingsMixed"] = result.kickoffInferenceSettingsMixed;
-        root["eloRangeConfidence"] = result.eloRangeConfidence;
+        root["mmrRangeConfidence"] = result.mmrRangeConfidence;
         root["statTotalsComplete"] = result.statTotalsComplete;
         root["elapsedSeconds"] = result.elapsedSeconds;
         root["simulationSeconds"] = result.simulationSeconds;
@@ -196,6 +209,17 @@ namespace
             return false;
         }
         const QJsonObject root = doc.object();
+
+        // Runs saved before the mode was recorded are Soccar, the only mode the benchmark played then.
+        result.gameMode = RocketSim::GameMode::SOCCAR;
+        const QString gameMode = root.value("gameMode").toString();
+
+        if (!gameMode.isEmpty() && !RocketForge::TryParseGameMode(gameMode.toStdString(), result.gameMode)) {
+            if (error)
+                *error = "Unknown game mode in stored benchmark: " + gameMode;
+            return false;
+        }
+
         result.rocketSimVersions.clear();
         for (const QJsonValue& version : root.value("rocketSimVersions").toArray())
             result.rocketSimVersions.insert(std::max(0, version.toInt()));
@@ -212,7 +236,9 @@ namespace
         result.kickoffInferenceSettingsMixed = root.value("kickoffInferenceSettingsMixed").toBool(false);
         result.stochasticKickoff = root.value("stochasticKickoff").toBool(false);
         result.kickoffTemperature = (float)root.value("kickoffTemperature").toDouble(1.0);
-        result.eloRangeConfidence = (float)root.value("eloRangeConfidence").toDouble(0.95);
+        const QJsonValue confidence =
+            root.contains("mmrRangeConfidence") ? root.value("mmrRangeConfidence") : root.value("eloRangeConfidence");
+        result.mmrRangeConfidence = (float)confidence.toDouble(0.95);
         result.statTotalsComplete = root.value("statTotalsComplete").toBool(false);
         result.elapsedSeconds = root.value("elapsedSeconds").toDouble();
         result.simulationSeconds = root.value("simulationSeconds").toDouble();
@@ -246,6 +272,438 @@ namespace
         return true;
     }
 
+    /** Whether every game and statistics row names two different models of the run. */
+    bool HasValidRows(const ModelBenchmarkResult& result, int modelCount) {
+        auto validModelIndex = [&](int index) { return index >= 0 && index < modelCount; };
+        const bool invalidGame = std::any_of(result.games.begin(), result.games.end(), [&](const auto& game) {
+            return !validModelIndex(game.modelA) || !validModelIndex(game.modelB) || game.modelA == game.modelB ||
+                !validModelIndex(game.blueModel) || !validModelIndex(game.orangeModel) || game.blueModel == game.orangeModel ||
+                (game.blueModel != game.modelA && game.blueModel != game.modelB) ||
+                (game.orangeModel != game.modelA && game.orangeModel != game.modelB) || game.mode < 1 || game.mode > 3 ||
+                (game.goalScored && !validModelIndex(game.winner));
+        });
+        const bool invalidTotals = std::any_of(result.statTotals.begin(), result.statTotals.end(), [&](const auto& row) {
+            return !validModelIndex(row.modelIndex) || !validModelIndex(row.opponentIndex) || row.modelIndex == row.opponentIndex ||
+                row.mode < 1 || row.mode > 3;
+        });
+
+        return !invalidGame && !invalidTotals;
+    }
+
+    /** Removes older snapshots of the incoming models. Returns an error, or an empty string. */
+    QString RemoveReplacedModels(
+        const QSqlDatabase& db,
+        const std::vector<ModelBenchmarkLibraryModel>& models,
+        const std::set<qint64>& replaceModelIds
+    ) {
+        std::set<QString> incomingLogicalKeys;
+        for (const ModelBenchmarkLibraryModel& model : models)
+            incomingLogicalKeys.insert(LogicalKey(model));
+
+        for (qint64 id : replaceModelIds) {
+            QSqlQuery inspect(db);
+            inspect.prepare("SELECT logical_key FROM models WHERE id=?");
+            inspect.addBindValue(id);
+            if (!inspect.exec())
+                return SqlError(inspect, "Unable to validate old model snapshot");
+            if (!inspect.next() || !incomingLogicalKeys.contains(inspect.value(0).toString()))
+                return "A requested replacement is not an older snapshot of an incoming model.";
+            QSqlQuery remove(db);
+            remove.prepare("DELETE FROM models WHERE id=?");
+            remove.addBindValue(id);
+            if (!remove.exec())
+                return SqlError(remove, "Unable to replace old model snapshot");
+        }
+
+        QSqlQuery cleanup(db);
+        if (!cleanup.exec("DELETE FROM runs WHERE (SELECT COUNT(DISTINCT model_id) FROM run_models "
+                          "WHERE run_models.run_id=runs.run_id) < 2")) {
+            return SqlError(cleanup, "Unable to clean replaced benchmark data");
+        }
+
+        return {};
+    }
+
+    /** Finds or adds the library row of each model, in order. Returns an error, or an empty string. */
+    QString SaveModels(const QSqlDatabase& db, const std::vector<ModelBenchmarkLibraryModel>& models, std::vector<qint64>& modelIds) {
+        for (const ModelBenchmarkLibraryModel& model : models) {
+            const QString logicalKey = LogicalKey(model);
+            QSqlQuery find(db);
+            find.prepare("SELECT id FROM models WHERE logical_key=? AND fingerprint=?");
+            find.addBindValue(logicalKey);
+            find.addBindValue(model.fingerprint);
+            if (!find.exec())
+                return SqlError(find, "Unable to match saved model snapshot");
+
+            if (find.next()) {
+                const qint64 modelId = find.value(0).toLongLong();
+
+                if (!model.branchName.isEmpty()) {
+                    QSqlQuery updateBranch(db);
+                    updateBranch.prepare("UPDATE models SET branch_name=? WHERE id=? AND (branch_name IS NULL OR branch_name='')");
+                    updateBranch.addBindValue(model.branchName);
+                    updateBranch.addBindValue(modelId);
+                    if (!updateBranch.exec())
+                        return SqlError(updateBranch, "Unable to update saved model branch");
+                }
+
+                if (!model.lastTrainedAt.isEmpty()) {
+                    QSqlQuery updateDate(db);
+                    updateDate.prepare("UPDATE models SET last_trained_at=? WHERE id=? "
+                                       "AND (last_trained_at IS NULL OR last_trained_at='')");
+                    updateDate.addBindValue(model.lastTrainedAt);
+                    updateDate.addBindValue(modelId);
+                    if (!updateDate.exec())
+                        return SqlError(updateDate, "Unable to update model training date");
+                }
+
+                modelIds.push_back(modelId);
+                continue;
+            }
+
+            QSqlQuery insert(db);
+            insert.prepare(
+                "INSERT INTO models(logical_key,display_name,agent_name,build_name,stage_name,branch_name,version_id,source_label,"
+                "checkpoint_path,fingerprint,latest_timesteps,fingerprint_verified,created_at,last_trained_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            );
+            insert.addBindValue(logicalKey);
+            insert.addBindValue(model.displayName);
+            insert.addBindValue(model.agentName);
+            insert.addBindValue(model.buildName);
+            insert.addBindValue(model.stageName);
+            insert.addBindValue(model.branchName);
+            insert.addBindValue(model.versionId);
+            insert.addBindValue(model.sourceLabel);
+            insert.addBindValue(model.checkpointPath);
+            insert.addBindValue(model.fingerprint);
+            insert.addBindValue(QString::number(model.latestTimesteps));
+            insert.addBindValue(model.fingerprintVerified);
+            insert.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+            insert.addBindValue(model.lastTrainedAt);
+            if (!insert.exec())
+                return SqlError(insert, "Unable to save model snapshot");
+            modelIds.push_back(insert.lastInsertId().toLongLong());
+        }
+
+        return {};
+    }
+
+    QString InsertRun(
+        const QSqlDatabase& db,
+        const QString& runId,
+        const QString& createdAt,
+        const QString& sourceKind,
+        const ModelBenchmarkResult& result
+    ) {
+        QSqlQuery run(db);
+        run.prepare("INSERT INTO runs(run_id,created_at,source_kind,result_json) VALUES(?,?,?,?)");
+        run.addBindValue(runId);
+        run.addBindValue(createdAt);
+        run.addBindValue(sourceKind);
+        run.addBindValue(EncodeResult(result));
+
+        return run.exec() ? QString() : SqlError(run, "Unable to save benchmark run");
+    }
+
+    QString InsertRunModel(const QSqlDatabase& db, const QString& runId, int modelIndex, qint64 modelId) {
+        QSqlQuery mapping(db);
+        mapping.prepare("INSERT INTO run_models(run_id,model_index,model_id) VALUES(?,?,?)");
+        mapping.addBindValue(runId);
+        mapping.addBindValue(modelIndex);
+        mapping.addBindValue(modelId);
+
+        return mapping.exec() ? QString() : SqlError(mapping, "Unable to save benchmark model mapping");
+    }
+
+    /** Appends games to a run, numbering them from firstOrdinal. Returns an error, or an empty string. */
+    QString InsertGames(
+        const QSqlDatabase& db,
+        const QString& runId,
+        int firstOrdinal,
+        const std::vector<ModelBenchmarkGameMetadata>& games
+    ) {
+        QSqlQuery insertGame(db);
+        insertGame.prepare("INSERT INTO games(run_id,ordinal,game_id,snapshot_id,model_a,model_b,blue_model,orange_model,mode,winner,"
+                           "goal_time_seconds,goal_timing,goal_scored,included_in_rating,mirror_completed) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+
+        for (int index = 0; index < (int)games.size(); ++index) {
+            const ModelBenchmarkGameMetadata& game = games[index];
+            insertGame.bindValue(0, runId);
+            insertGame.bindValue(1, firstOrdinal + index);
+            insertGame.bindValue(2, QString::number(game.gameId));
+            insertGame.bindValue(3, QString::number(game.snapshotId));
+            insertGame.bindValue(4, game.modelA);
+            insertGame.bindValue(5, game.modelB);
+            insertGame.bindValue(6, game.blueModel);
+            insertGame.bindValue(7, game.orangeModel);
+            insertGame.bindValue(8, game.mode);
+            insertGame.bindValue(9, game.winner);
+            insertGame.bindValue(10, game.goalTimeSeconds);
+            insertGame.bindValue(11, (int)game.goalTiming);
+            insertGame.bindValue(12, game.goalScored);
+            insertGame.bindValue(13, game.includedInRating);
+            insertGame.bindValue(14, game.mirrorCompleted);
+            if (!insertGame.exec())
+                return SqlError(insertGame, "Unable to save benchmark game");
+        }
+
+        return {};
+    }
+
+    /** Deletes one of a run's games. Returns an error, or an empty string. */
+    QString RemoveGame(const QSqlDatabase& db, const QString& runId, int ordinal) {
+        QSqlQuery remove(db);
+        remove.prepare("DELETE FROM games WHERE run_id=? AND ordinal=?");
+        remove.addBindValue(runId);
+        remove.addBindValue(ordinal);
+
+        return remove.exec() ? QString() : SqlError(remove, "Unable to replace a stored benchmark game");
+    }
+
+    /** Appends statistics to a run, numbering them from firstOrdinal. Returns an error, or an empty string. */
+    QString InsertStatTotals(
+        const QSqlDatabase& db,
+        const QString& runId,
+        int firstOrdinal,
+        const std::vector<ModelBenchmarkStatTotalsRow>& rows
+    ) {
+        QSqlQuery insertTotals(db);
+        insertTotals.prepare("INSERT INTO stat_totals(run_id,ordinal,model_index,opponent_index,mode,totals_json) VALUES(?,?,?,?,?,?)");
+
+        for (int index = 0; index < (int)rows.size(); ++index) {
+            const ModelBenchmarkStatTotalsRow& row = rows[index];
+            insertTotals.bindValue(0, runId);
+            insertTotals.bindValue(1, firstOrdinal + index);
+            insertTotals.bindValue(2, row.modelIndex);
+            insertTotals.bindValue(3, row.opponentIndex);
+            insertTotals.bindValue(4, row.mode);
+            insertTotals.bindValue(5, QJsonDocument(EncodeTotals(row.totals)).toJson(QJsonDocument::Compact));
+            if (!insertTotals.exec())
+                return SqlError(insertTotals, "Unable to save benchmark statistic totals");
+        }
+
+        return {};
+    }
+
+    /**
+     * The IDs that name a run's games, in their stored order.
+     * They're the recorded IDs, or the games' positions in a run whose recorded IDs repeat.
+     */
+    std::vector<uint64_t> StableGameIds(std::vector<uint64_t> recorded) {
+        const std::set<uint64_t> distinct(recorded.begin(), recorded.end());
+
+        if (distinct.size() != recorded.size()) {
+            const uint64_t firstId = 1;
+            std::iota(recorded.begin(), recorded.end(), firstId);
+        }
+
+        return recorded;
+    }
+
+    /** What a library holds of a run that an import may add games to. */
+    struct StoredRun {
+        bool exists = false;
+
+        /** Runs from an old schema hold their games inside the run's own record. */
+        bool hasEmbeddedGames = false;
+        std::map<qint64, int> indexByModel;
+        std::set<uint64_t> gameIds;
+
+        struct ReplacedGame {
+            int ordinal = 0;
+            uint64_t recordedId = 0;
+        };
+
+        /** Rows left behind by a model that was replaced, by the IDs that name them. An import takes over the rows it holds games for. */
+        std::map<uint64_t, ReplacedGame> replacedGames;
+
+        /** Model, opponent and mode of each statistics row. */
+        std::set<std::tuple<qint64, qint64, int>> statTotals;
+        int nextModelIndex = 0;
+        int nextGame = 0;
+        int nextStatTotal = 0;
+    };
+
+    /** Reads what the library holds of a run. Returns an error, or an empty string. */
+    QString ReadStoredRun(const QSqlDatabase& db, const QString& runId, StoredRun& stored) {
+        QSqlQuery run(db);
+        run.prepare("SELECT result_json FROM runs WHERE run_id=?");
+        run.addBindValue(runId);
+        if (!run.exec())
+            return SqlError(run, "Unable to check saved run identity");
+        if (!run.next())
+            return {};
+
+        stored.exists = true;
+
+        QSqlQuery mappings(db);
+        mappings.prepare("SELECT model_index,model_id FROM run_models WHERE run_id=? ORDER BY model_index");
+        mappings.addBindValue(runId);
+        if (!mappings.exec())
+            return SqlError(mappings, "Unable to read saved benchmark model mappings");
+
+        std::map<int, qint64> modelByIndex;
+
+        while (mappings.next()) {
+            const int index = mappings.value(0).toInt();
+            const qint64 modelId = mappings.value(1).toLongLong();
+            modelByIndex[index] = modelId;
+            stored.indexByModel.try_emplace(modelId, index);
+            stored.nextModelIndex = std::max(stored.nextModelIndex, index + 1);
+        }
+
+        QSqlQuery games(db);
+        games.prepare("SELECT ordinal,game_id,model_a,model_b FROM games WHERE run_id=? ORDER BY ordinal");
+        games.addBindValue(runId);
+        if (!games.exec())
+            return SqlError(games, "Unable to read stored benchmark games");
+
+        std::vector<uint64_t> recordedIds;
+        std::vector<int> ordinals;
+        std::vector<bool> hasBothModels;
+
+        while (games.next()) {
+            const int a = games.value(2).toInt(), b = games.value(3).toInt();
+            recordedIds.push_back(games.value(1).toString().toULongLong());
+            hasBothModels.push_back(modelByIndex.contains(a) && modelByIndex.contains(b));
+            ordinals.push_back(games.value(0).toInt());
+            stored.nextGame = ordinals.back() + 1;
+
+            // A replaced snapshot leaves its games and statistics behind, so a new model must not take over its index.
+            stored.nextModelIndex = std::max({stored.nextModelIndex, a + 1, b + 1});
+        }
+
+        const std::vector<uint64_t> gameIds = StableGameIds(recordedIds);
+
+        for (size_t i = 0; i < gameIds.size(); ++i) {
+            if (hasBothModels[i])
+                stored.gameIds.insert(gameIds[i]);
+            else
+                stored.replacedGames[gameIds[i]] = {ordinals[i], recordedIds[i]};
+        }
+
+        if (gameIds.empty()) {
+            ModelBenchmarkResult result;
+            QString decodeError;
+            if (!DecodeResult(run.value(0).toByteArray(), result, &decodeError))
+                return decodeError;
+
+            stored.hasEmbeddedGames = !result.games.empty();
+        }
+
+        QSqlQuery totals(db);
+        totals.prepare("SELECT ordinal,model_index,opponent_index,mode FROM stat_totals WHERE run_id=? ORDER BY ordinal");
+        totals.addBindValue(runId);
+        if (!totals.exec())
+            return SqlError(totals, "Unable to read stored benchmark statistics");
+
+        while (totals.next()) {
+            const int modelIndex = totals.value(1).toInt(), opponentIndex = totals.value(2).toInt();
+            stored.nextStatTotal = totals.value(0).toInt() + 1;
+            stored.nextModelIndex = std::max({stored.nextModelIndex, modelIndex + 1, opponentIndex + 1});
+
+            const auto model = modelByIndex.find(modelIndex);
+            const auto opponent = modelByIndex.find(opponentIndex);
+
+            if (model != modelByIndex.end() && opponent != modelByIndex.end())
+                stored.statTotals.emplace(model->second, opponent->second, totals.value(3).toInt());
+        }
+
+        return {};
+    }
+
+    /** Adds what the library lacks of one imported run. modelIds holds the library's ID of each imported model. */
+    QString ImportRun(
+        const QSqlDatabase& db,
+        const ModelBenchmarkLibraryImport::Run& run,
+        const std::vector<qint64>& modelIds,
+        ModelBenchmarkImportCounts& counts
+    ) {
+        StoredRun stored;
+        QString error = ReadStoredRun(db, run.id, stored);
+        if (!error.isEmpty())
+            return error;
+
+        // A run is saved whole, so one this old has every game.
+        if (stored.hasEmbeddedGames) {
+            counts.knownGames += (qint64)run.result.games.size();
+            return {};
+        }
+
+        if (!stored.exists) {
+            error = InsertRun(db, run.id, run.createdAt, "excel", run.result);
+            if (!error.isEmpty())
+                return error;
+        }
+
+        auto runIndex = [&](int importedIndex) {
+            if (importedIndex < 0 || !error.isEmpty())
+                return -1;
+
+            const qint64 modelId = modelIds[importedIndex];
+            const auto [entry, isNew] = stored.indexByModel.try_emplace(modelId, stored.nextModelIndex);
+
+            if (isNew) {
+                stored.nextModelIndex++;
+                error = InsertRunModel(db, run.id, entry->second, modelId);
+            }
+
+            return entry->second;
+        };
+
+        std::vector<ModelBenchmarkGameMetadata> games;
+
+        for (ModelBenchmarkGameMetadata game : run.result.games) {
+            if (!stored.gameIds.insert(game.gameId).second) {
+                counts.knownGames++;
+                continue;
+            }
+
+            game.modelA = runIndex(game.modelA);
+            game.modelB = runIndex(game.modelB);
+            game.blueModel = runIndex(game.blueModel);
+            game.orangeModel = runIndex(game.orangeModel);
+            game.winner = runIndex(game.winner);
+            counts.addedGames++;
+
+            const auto replaced = stored.replacedGames.find(game.gameId);
+
+            if (replaced == stored.replacedGames.end()) {
+                games.push_back(game);
+                continue;
+            }
+
+            // Taking over the row keeps the run's IDs distinct and its other games in place, so the next import still knows them.
+            const auto [ordinal, recordedId] = replaced->second;
+            game.gameId = recordedId;
+
+            if (error.isEmpty())
+                error = RemoveGame(db, run.id, ordinal);
+            if (error.isEmpty())
+                error = InsertGames(db, run.id, ordinal, {game});
+        }
+
+        std::vector<ModelBenchmarkStatTotalsRow> totals;
+
+        for (ModelBenchmarkStatTotalsRow row : run.result.statTotals) {
+            if (!stored.statTotals.emplace(modelIds[row.modelIndex], modelIds[row.opponentIndex], row.mode).second)
+                continue;
+
+            row.modelIndex = runIndex(row.modelIndex);
+            row.opponentIndex = runIndex(row.opponentIndex);
+            totals.push_back(std::move(row));
+        }
+
+        if (error.isEmpty())
+            error = InsertGames(db, run.id, stored.nextGame, games);
+        if (error.isEmpty())
+            error = InsertStatTotals(db, run.id, stored.nextStatTotal, totals);
+
+        return error;
+    }
+
     bool ParseYes(const QString& value)
     {
         return value.compare("Yes", Qt::CaseInsensitive) == 0
@@ -265,6 +723,36 @@ namespace
     QString Cell(const QStringList& row, int column)
     {
         return column >= 0 && column < row.size() ? row[column] : QString();
+    }
+
+    /**
+     * Game mode of every run that isn't Soccar; a run missing here is Soccar.
+     * Listing models calls this often and stored results can be large, so the query skips the Soccar runs unparsed.
+     */
+    bool LoadRunGameModes(const QSqlDatabase& db, std::map<QString, RocketSim::GameMode>& modes, QString* error) {
+        QSqlQuery query(db);
+
+        if (!query.exec("SELECT run_id,result_json FROM runs WHERE instr(CAST(result_json AS TEXT),'\"gameMode\"')>0 "
+                        "AND instr(CAST(result_json AS TEXT),'\"gameMode\":\"Soccar\"')=0")) {
+            if (error)
+                *error = SqlError(query, "Unable to read saved game modes");
+            return false;
+        }
+
+        while (query.next()) {
+            ModelBenchmarkResult result;
+            if (!DecodeResult(query.value(1).toByteArray(), result, error))
+                return false;
+
+            modes[query.value(0).toString()] = result.gameMode;
+        }
+
+        return true;
+    }
+
+    RocketSim::GameMode RunGameMode(const std::map<QString, RocketSim::GameMode>& modes, const QString& runId) {
+        const auto found = modes.find(runId);
+        return found == modes.end() ? RocketSim::GameMode::SOCCAR : found->second;
     }
 }
 
@@ -437,7 +925,7 @@ bool ModelBenchmarkLibrary::Open(const std::filesystem::path& path, QString* err
     }
 
     if (schemaVersion < LIBRARY_SCHEMA_VERSION) {
-        // Only simulator metadata changes. Keep unknown JSON fields, game rows, and setup snapshots intact.
+        // Only run metadata changes. Keep unknown JSON fields, game rows, and setup snapshots intact.
         if (!db.transaction()) {
             if (error) *error = "Unable to begin simulator history migration: " + db.lastError().text();
             Close();
@@ -456,14 +944,27 @@ bool ModelBenchmarkLibrary::Open(const std::filesystem::path& path, QString* err
                 break;
             }
 
+            // Runs from before simulator versions were recorded hold one engineVersion instead, -1 for both simulators,
+            // and runs from before the MMR names hold eloRangeConfidence.
             QJsonObject object = QJsonDocument::fromJson(bytes).object();
+            std::set<int> recorded;
+            for (const QJsonValue& version : object.value("rocketSimVersions").toArray())
+                recorded.insert(std::max(0, version.toInt()));
+
             QJsonArray versions;
-            for (int version : result.rocketSimVersions) versions.append(version);
-            if (object.value("rocketSimVersions") == versions
-                && (!object.contains("engineVersion") || object.value("engineVersion").toInt() == result.engineVersion)) continue;
+            for (int version : ResolveModelBenchmarkSimulatorVersions(recorded, object.value("engineVersion").toInt(0)))
+                versions.append(version);
+
+            if (object.value("rocketSimVersions") == versions && !object.contains("engineVersion") &&
+                !object.contains("eloRangeConfidence"))
+                continue;
 
             object["rocketSimVersions"] = versions;
-            object["engineVersion"] = result.engineVersion;
+            object.remove("engineVersion");
+
+            if (object.contains("eloRangeConfidence") && !object.contains("mmrRangeConfidence"))
+                object["mmrRangeConfidence"] = object.value("eloRangeConfidence");
+            object.remove("eloRangeConfidence");
             updates.emplace_back(history.value(0).toString(), QJsonDocument(object).toJson(QJsonDocument::Compact));
         }
         history.finish();
@@ -738,11 +1239,31 @@ std::vector<ModelBenchmarkLibraryModel> ModelBenchmarkLibrary::ListModels(QStrin
         logicalCounts[model.logicalKey]++;
         models.push_back(std::move(model));
     }
+
+    std::map<QString, RocketSim::GameMode> runModes;
+    if (!LoadRunGameModes(m_impl->Database(), runModes, error))
+        return {};
+
+    QSqlQuery members(m_impl->Database());
+
+    if (!members.exec("SELECT model_id,run_id FROM run_models")) {
+        if (error)
+            *error = SqlError(members, "Unable to list saved models' game modes");
+        return {};
+    }
+
+    std::map<qint64, std::set<RocketSim::GameMode>> modesByModel;
+    while (members.next())
+        modesByModel[members.value(0).toLongLong()].insert(RunGameMode(runModes, members.value(1).toString()));
+
+    for (ModelBenchmarkLibraryModel& model : models)
+        model.gameModes = modesByModel[model.id];
+
     for (ModelBenchmarkLibraryModel& model : models) {
         if (logicalCounts[model.logicalKey] > 1) {
             const QString suffix = model.latestTimesteps > 0
-                ? QString("%1 TS · %2").arg(model.latestTimesteps).arg(model.fingerprint.left(8))
-                : model.fingerprint.left(8);
+                ? QString("%1 TS · %2").arg(model.latestTimesteps).arg(ModelBenchmarkShortFingerprint(model.fingerprint))
+                : ModelBenchmarkShortFingerprint(model.fingerprint);
             model.displayName += " @ " + suffix;
         }
     }
@@ -790,6 +1311,11 @@ std::vector<ModelBenchmarkLibraryConflict> ModelBenchmarkLibrary::FindConflicts(
         conflict.incomingModelIndex = incomingIndex;
         conflict.incoming = incoming;
         while (query.next()) {
+            // The same checkpoint played with another agent setup is a different model, not an older snapshot of this one.
+            const std::string existingCheckpoint = CheckpointOfModelFingerprint(query.value(3).toString().toStdString());
+            if (existingCheckpoint == CheckpointOfModelFingerprint(incoming.fingerprint.toStdString()))
+                continue;
+
             ModelBenchmarkLibraryModel existing = incoming;
             existing.id = query.value(0).toLongLong();
             existing.displayName = query.value(1).toString();
@@ -819,35 +1345,8 @@ bool ModelBenchmarkLibrary::SaveRun(
     const bool missingFingerprint = std::any_of(models.begin(), models.end(), [](const auto& model) {
         return model.fingerprint.isEmpty();
     });
-    const int modelCount = (int)models.size();
-    auto validModelIndex = [&](int index) { return index >= 0 && index < modelCount; };
-    const bool invalidGame = std::any_of(result.games.begin(), result.games.end(), [&](const auto& game) {
-        return !validModelIndex(game.modelA)
-            || !validModelIndex(game.modelB)
-            || game.modelA == game.modelB
-            || !validModelIndex(game.blueModel)
-            || !validModelIndex(game.orangeModel)
-            || game.blueModel == game.orangeModel
-            || (game.blueModel != game.modelA && game.blueModel != game.modelB)
-            || (game.orangeModel != game.modelA && game.orangeModel != game.modelB)
-            || game.mode < 1
-            || game.mode > 3
-            || (game.goalScored && !validModelIndex(game.winner));
-    });
-    const bool invalidTotals = std::any_of(result.statTotals.begin(), result.statTotals.end(), [&](const auto& row) {
-        return !validModelIndex(row.modelIndex)
-            || !validModelIndex(row.opponentIndex)
-            || row.modelIndex == row.opponentIndex
-            || row.mode < 1
-            || row.mode > 3;
-    });
-    if (!IsOpen()
-        || runId.isEmpty()
-        || models.size() != result.modelNames.size()
-        || missingFingerprint
-        || (result.games.empty() && result.statTotals.empty())
-        || invalidGame
-        || invalidTotals) {
+    if (!IsOpen() || runId.isEmpty() || models.size() != result.modelNames.size() || missingFingerprint ||
+        (result.games.empty() && result.statTotals.empty()) || !HasValidRows(result, (int)models.size())) {
         if (error)
             *error = "The benchmark run or its model metadata is incomplete.";
         return false;
@@ -873,146 +1372,26 @@ bool ModelBenchmarkLibrary::SaveRun(
     if (duplicate.next())
         return fail("This benchmark run is already saved in the active library.");
 
-    std::set<QString> incomingLogicalKeys;
-    for (const ModelBenchmarkLibraryModel& model : models)
-        incomingLogicalKeys.insert(LogicalKey(model));
-    for (qint64 id : replaceModelIds) {
-        QSqlQuery inspect(db);
-        inspect.prepare("SELECT logical_key FROM models WHERE id=?");
-        inspect.addBindValue(id);
-        if (!inspect.exec())
-            return fail(SqlError(inspect, "Unable to validate old model snapshot"));
-        if (!inspect.next() || !incomingLogicalKeys.contains(inspect.value(0).toString()))
-            return fail("A requested replacement is not an older snapshot of an incoming model.");
-        QSqlQuery remove(db);
-        remove.prepare("DELETE FROM models WHERE id=?");
-        remove.addBindValue(id);
-        if (!remove.exec())
-            return fail(SqlError(remove, "Unable to replace old model snapshot"));
-    }
-    QSqlQuery cleanup(db);
-    if (!cleanup.exec(
-        "DELETE FROM runs WHERE (SELECT COUNT(DISTINCT model_id) FROM run_models "
-        "WHERE run_models.run_id=runs.run_id) < 2")) {
-        return fail(SqlError(cleanup, "Unable to clean replaced benchmark data"));
-    }
-
     std::vector<qint64> modelIds;
-    for (const ModelBenchmarkLibraryModel& model : models) {
-        const QString logicalKey = LogicalKey(model);
-        QSqlQuery find(db);
-        find.prepare("SELECT id FROM models WHERE logical_key=? AND fingerprint=?");
-        find.addBindValue(logicalKey);
-        find.addBindValue(model.fingerprint);
-        if (!find.exec())
-            return fail(SqlError(find, "Unable to match saved model snapshot"));
-        if (find.next()) {
-            const qint64 modelId = find.value(0).toLongLong();
-            if (!model.branchName.isEmpty()) {
-                QSqlQuery updateBranch(db);
-                updateBranch.prepare(
-                    "UPDATE models SET branch_name=? WHERE id=? AND (branch_name IS NULL OR branch_name='')");
-                updateBranch.addBindValue(model.branchName);
-                updateBranch.addBindValue(modelId);
-                if (!updateBranch.exec())
-                    return fail(SqlError(updateBranch, "Unable to update saved model branch"));
-            }
+    QString saveError = RemoveReplacedModels(db, models, replaceModelIds);
+    if (saveError.isEmpty())
+        saveError = SaveModels(db, models, modelIds);
 
-            if (!model.lastTrainedAt.isEmpty()) {
-                QSqlQuery updateDate(db);
-                updateDate.prepare("UPDATE models SET last_trained_at=? WHERE id=? "
-                    "AND (last_trained_at IS NULL OR last_trained_at='')");
-                updateDate.addBindValue(model.lastTrainedAt);
-                updateDate.addBindValue(modelId);
-                if (!updateDate.exec())
-                    return fail(SqlError(updateDate, "Unable to update model training date"));
-            }
-
-            modelIds.push_back(modelId);
-            continue;
-        }
-
-        QSqlQuery insert(db);
-        insert.prepare(
-            "INSERT INTO models(logical_key,display_name,agent_name,build_name,stage_name,branch_name,version_id,source_label,"
-            "checkpoint_path,fingerprint,latest_timesteps,fingerprint_verified,created_at,last_trained_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-        insert.addBindValue(logicalKey);
-        insert.addBindValue(model.displayName);
-        insert.addBindValue(model.agentName);
-        insert.addBindValue(model.buildName);
-        insert.addBindValue(model.stageName);
-        insert.addBindValue(model.branchName);
-        insert.addBindValue(model.versionId);
-        insert.addBindValue(model.sourceLabel);
-        insert.addBindValue(model.checkpointPath);
-        insert.addBindValue(model.fingerprint);
-        insert.addBindValue(QString::number(model.latestTimesteps));
-        insert.addBindValue(model.fingerprintVerified);
-        insert.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
-        insert.addBindValue(model.lastTrainedAt);
-        if (!insert.exec())
-            return fail(SqlError(insert, "Unable to save model snapshot"));
-        modelIds.push_back(insert.lastInsertId().toLongLong());
+    if (saveError.isEmpty()) {
+        const QString createdAt = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        saveError = InsertRun(db, runId, createdAt, runId.startsWith("excel-") ? "excel" : "native", result);
     }
 
-    QSqlQuery run(db);
-    run.prepare("INSERT INTO runs(run_id,created_at,source_kind,result_json) VALUES(?,?,?,?)");
-    run.addBindValue(runId);
-    run.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
-    run.addBindValue(runId.startsWith("excel-") ? "excel" : "native");
-    run.addBindValue(EncodeResult(result));
-    if (!run.exec())
-        return fail(SqlError(run, "Unable to save benchmark run"));
+    for (int index = 0; index < (int)modelIds.size() && saveError.isEmpty(); ++index)
+        saveError = InsertRunModel(db, runId, index, modelIds[index]);
 
-    for (int index = 0; index < (int)modelIds.size(); ++index) {
-        QSqlQuery mapping(db);
-        mapping.prepare("INSERT INTO run_models(run_id,model_index,model_id) VALUES(?,?,?)");
-        mapping.addBindValue(runId);
-        mapping.addBindValue(index);
-        mapping.addBindValue(modelIds[index]);
-        if (!mapping.exec())
-            return fail(SqlError(mapping, "Unable to save benchmark model mapping"));
-    }
-    QSqlQuery insertGame(db);
-    insertGame.prepare(
-        "INSERT INTO games(run_id,ordinal,game_id,snapshot_id,model_a,model_b,blue_model,orange_model,mode,winner,"
-        "goal_time_seconds,goal_timing,goal_scored,included_in_rating,mirror_completed) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-    for (int index = 0; index < (int)result.games.size(); ++index) {
-        const ModelBenchmarkGameMetadata& game = result.games[index];
-        insertGame.bindValue(0, runId);
-        insertGame.bindValue(1, index);
-        insertGame.bindValue(2, QString::number(game.gameId));
-        insertGame.bindValue(3, QString::number(game.snapshotId));
-        insertGame.bindValue(4, game.modelA);
-        insertGame.bindValue(5, game.modelB);
-        insertGame.bindValue(6, game.blueModel);
-        insertGame.bindValue(7, game.orangeModel);
-        insertGame.bindValue(8, game.mode);
-        insertGame.bindValue(9, game.winner);
-        insertGame.bindValue(10, game.goalTimeSeconds);
-        insertGame.bindValue(11, (int)game.goalTiming);
-        insertGame.bindValue(12, game.goalScored);
-        insertGame.bindValue(13, game.includedInRating);
-        insertGame.bindValue(14, game.mirrorCompleted);
-        if (!insertGame.exec())
-            return fail(SqlError(insertGame, "Unable to save benchmark game"));
-    }
-    QSqlQuery insertTotals(db);
-    insertTotals.prepare(
-        "INSERT INTO stat_totals(run_id,ordinal,model_index,opponent_index,mode,totals_json) VALUES(?,?,?,?,?,?)");
-    for (int index = 0; index < (int)result.statTotals.size(); ++index) {
-        const ModelBenchmarkStatTotalsRow& row = result.statTotals[index];
-        insertTotals.bindValue(0, runId);
-        insertTotals.bindValue(1, index);
-        insertTotals.bindValue(2, row.modelIndex);
-        insertTotals.bindValue(3, row.opponentIndex);
-        insertTotals.bindValue(4, row.mode);
-        insertTotals.bindValue(5, QJsonDocument(EncodeTotals(row.totals)).toJson(QJsonDocument::Compact));
-        if (!insertTotals.exec())
-            return fail(SqlError(insertTotals, "Unable to save benchmark statistic totals"));
-    }
+    const int firstOrdinal = 0;
+    if (saveError.isEmpty())
+        saveError = InsertGames(db, runId, firstOrdinal, result.games);
+    if (saveError.isEmpty())
+        saveError = InsertStatTotals(db, runId, firstOrdinal, result.statTotals);
+    if (!saveError.isEmpty())
+        return fail(saveError);
 
     if (!settingsJson.isEmpty()) {
         QSqlQuery setup(db);
@@ -1027,14 +1406,69 @@ bool ModelBenchmarkLibrary::SaveRun(
     return true;
 }
 
+bool ModelBenchmarkLibrary::ImportRuns(
+    const ModelBenchmarkLibraryImport& imported,
+    const std::set<qint64>& replaceModelIds,
+    ModelBenchmarkImportCounts& counts,
+    QString* error
+) {
+    if (error)
+        error->clear();
+
+    counts = {};
+    const int modelCount = (int)imported.models.size();
+    const bool hasFingerprints =
+        std::none_of(imported.models.begin(), imported.models.end(), [](const auto& model) { return model.fingerprint.isEmpty(); });
+    const bool hasValidRuns = std::all_of(imported.runs.begin(), imported.runs.end(), [&](const auto& run) {
+        return !run.id.isEmpty() && HasValidRows(run.result, modelCount);
+    });
+
+    if (!IsOpen() || !hasFingerprints || !hasValidRuns) {
+        if (error)
+            *error = "The workbook's benchmark runs or model details are incomplete.";
+        return false;
+    }
+
+    QSqlDatabase db = m_impl->Database();
+
+    if (!db.transaction()) {
+        if (error)
+            *error = "Unable to begin benchmark library transaction: " + db.lastError().text();
+        return false;
+    }
+
+    std::vector<qint64> modelIds;
+    QString importError = RemoveReplacedModels(db, imported.models, replaceModelIds);
+    if (importError.isEmpty())
+        importError = SaveModels(db, imported.models, modelIds);
+
+    for (const ModelBenchmarkLibraryImport::Run& run : imported.runs) {
+        if (importError.isEmpty())
+            importError = ImportRun(db, run, modelIds, counts);
+    }
+
+    if (importError.isEmpty() && !db.commit())
+        importError = "Unable to commit benchmark library transaction: " + db.lastError().text();
+
+    if (!importError.isEmpty()) {
+        db.rollback();
+        counts = {};
+        if (error)
+            *error = importError;
+        return false;
+    }
+
+    return true;
+}
+
 ModelBenchmarkLibraryAggregate ModelBenchmarkLibrary::LoadAggregate(
     const std::vector<ModelBenchmarkLibrarySelection>& selection,
-    float eloRangeConfidence,
+    float mmrRangeConfidence,
     QString* error,
     const std::function<bool()>& isCancelled,
     const ModelBenchmarkLibraryFilter& filter,
-    const std::vector<ModelBenchmarkLibraryModel>& additionalModels) const
-{
+    const std::vector<ModelBenchmarkLibraryModel>& additionalModels
+) const {
     if (error)
         error->clear();
     ModelBenchmarkLibraryAggregate aggregate;
@@ -1074,8 +1508,9 @@ ModelBenchmarkLibraryAggregate ModelBenchmarkLibrary::LoadAggregate(
 
     std::map<qint64, int> selectedIndex;
     ModelBenchmarkConfig config;
-    config.eloRangeConfidence = eloRangeConfidence;
+    config.mmrRangeConfidence = mmrRangeConfidence;
     config.collectOptionalStats = true;
+    config.gameMode = filter.gameMode;
     for (const ModelBenchmarkLibrarySelection& selected : selection) {
         const auto itr = modelById.find(selected.modelId);
         if (itr == modelById.end()) {
@@ -1093,6 +1528,8 @@ ModelBenchmarkLibraryAggregate ModelBenchmarkLibrary::LoadAggregate(
         configModel.checkpointPath = model.checkpointPath.toStdString();
         configModel.primary = selected.primary;
         config.models.push_back(std::move(configModel));
+        aggregate.models.push_back(model);
+        aggregate.models.back().primary = selected.primary;
     }
 
     std::vector<ModelBenchmarkGameMetadata> games;
@@ -1273,6 +1710,7 @@ ModelBenchmarkLibraryAggregate ModelBenchmarkLibrary::LoadAggregate(
     }
 
     ModelBenchmarkResult sourceEnvironment;
+    sourceEnvironment.gameMode = filter.gameMode;
     bool kickoffInferenceSettingsMixed = false;
     std::set<int> rocketSimVersions;
     for (const CandidateRun& candidate : candidateRuns) {
@@ -1309,6 +1747,17 @@ ModelBenchmarkLibraryAggregate ModelBenchmarkLibrary::LoadAggregate(
             });
         }
 
+        std::vector<uint64_t> sourceGameIds;
+        for (const ModelBenchmarkGameMetadata& game : source.games)
+            sourceGameIds.push_back(game.gameId);
+        sourceGameIds = StableGameIds(std::move(sourceGameIds));
+
+        for (size_t i = 0; i < source.games.size(); ++i) {
+            source.games[i].sourceRun = (int)aggregate.sourceRuns.size();
+            source.games[i].sourceGameId = sourceGameIds[i];
+        }
+
+        ModelBenchmarkLibrarySourceRun sourceRun = {runId, runAt, EncodeResult(source)};
         bool contributed = false;
         ModelBenchmarkLibraryEnvironment environment;
         CopyEnvironment(source, environment.provenance);
@@ -1368,10 +1817,12 @@ ModelBenchmarkLibraryAggregate ModelBenchmarkLibrary::LoadAggregate(
             if (!config.models[model->second].primary && !config.models[opponent->second].primary)
                 continue;
             totals.push_back({ model->second, opponent->second, row.mode, row.totals });
+            sourceRun.statTotals.push_back(totals.back());
             contributed = true;
         }
 
         if (contributed) {
+            aggregate.sourceRuns.push_back(std::move(sourceRun));
             ModelBenchmarkLibraryEnvironment& combinedEnvironment = aggregate.environments[AggregationEnvironmentKey(source)];
             combinedEnvironment.provenance = environment.provenance;
             combinedEnvironment.games += environment.games;
@@ -1412,9 +1863,13 @@ ModelBenchmarkLibraryAggregate ModelBenchmarkLibrary::LoadAggregate(
 
         if (ModelBenchmarkHasMixedEnvironments(aggregate)) {
             aggregate.result.engineFamily = "Mixed environments";
-            aggregate.warnings << "Mixed environments: pooled Elo describes the included historical games. Unequal simulator coverage can affect rankings; choose environments in Test Setup for controlled comparisons.";
+            aggregate.warnings << "Mixed environments: pooled MMR describes the included historical games. Unequal simulator coverage can "
+                                  "affect rankings; choose environments in Test Setup for controlled comparisons.";
         } else {
             CopyEnvironment(sourceEnvironment, aggregate.result);
+
+            if (aggregate.environments.size() > 1)
+                ClearRosterEnvironment(aggregate.result);
         }
 
         aggregate.result.kickoffInferenceSettingsMixed = kickoffInferenceSettingsMixed;
@@ -1453,6 +1908,9 @@ bool ModelBenchmarkLibraryFilter::MatchesEnvironmentSelection(int engine, const 
 
 bool ModelBenchmarkLibraryFilter::Matches(const ModelBenchmarkResult& result) const
 {
+    if (result.gameMode != gameMode)
+        return false;
+
     const std::set<int> versions = ResolveModelBenchmarkSimulatorVersions(result.rocketSimVersions, result.engineVersion);
 
     // Mixed runs require every contributing simulator and its environment to be selected.
@@ -1620,8 +2078,10 @@ std::vector<ModelBenchmarkLibraryCoverage> ModelBenchmarkLibrary::LoadCoverage(
     return coverage;
 }
 
-std::map<std::string, ModelBenchmarkLibraryEnvironment> ModelBenchmarkLibrary::ListEnvironments(QString* error) const
-{
+std::map<std::string, ModelBenchmarkLibraryEnvironment> ModelBenchmarkLibrary::ListEnvironments(
+    RocketSim::GameMode gameMode,
+    QString* error
+) const {
     if (error) error->clear();
 
     std::map<std::string, ModelBenchmarkLibraryEnvironment> environments;
@@ -1639,6 +2099,8 @@ std::map<std::string, ModelBenchmarkLibraryEnvironment> ModelBenchmarkLibrary::L
     while (query.next()) {
         ModelBenchmarkLibraryEnvironment environment;
         if (!DecodeResult(query.value(0).toByteArray(), environment.provenance, error)) return {};
+        if (environment.provenance.gameMode != gameMode)
+            continue;
 
         const std::string key = AggregationEnvironmentKey(environment.provenance);
         environments.try_emplace(key, std::move(environment));
@@ -1665,12 +2127,15 @@ std::vector<ModelBenchmarkWorkspaceRecord> ModelBenchmarkLibrary::ListPresets(QS
     return records;
 }
 
-std::vector<ModelBenchmarkWorkspaceRecord> ModelBenchmarkLibrary::ListRuns(QString* error) const
-{
+std::vector<ModelBenchmarkWorkspaceRecord> ModelBenchmarkLibrary::ListRuns(RocketSim::GameMode gameMode, QString* error) const {
     if (error) error->clear();
 
     std::vector<ModelBenchmarkWorkspaceRecord> records;
     if (!IsOpen()) return records;
+
+    std::map<QString, RocketSim::GameMode> runModes;
+    if (!LoadRunGameModes(m_impl->Database(), runModes, error))
+        return records;
 
     QSqlQuery query(m_impl->Database());
     if (!query.exec(
@@ -1682,6 +2147,9 @@ std::vector<ModelBenchmarkWorkspaceRecord> ModelBenchmarkLibrary::ListRuns(QStri
     }
 
     while (query.next()) {
+        if (RunGameMode(runModes, query.value(0).toString()) != gameMode)
+            continue;
+
         const QString label = query.value(1).toString() + "  —  " + query.value(3).toString();
         records.push_back({ query.value(0).toString(), label, query.value(2).toString() });
     }
@@ -1785,6 +2253,37 @@ QString ModelBenchmarkLibrary::FingerprintCheckpoint(
     return QString::fromStdString(RocketForgeTraining::FingerprintCheckpoint(checkpointPath, trainingSetupPath, allowCached));
 }
 
+// Reads one simulator of an export: an engine id, or the "v2", "v3" or display name that exports without ids hold.
+// Returns nullopt for one that no engine has.
+static std::optional<int> ParseExportedSimulator(const QString& text) {
+    // The oldest exports predate simulator selection and therefore used v2, regardless of this build.
+    const int unrecorded = 0;
+    if (text.compare("Unknown", Qt::CaseInsensitive) == 0)
+        return unrecorded;
+
+    // An export without ids names an engine that its program lacked as EngineDisplayName does.
+    QString number = text;
+
+    for (const QString& prefix : {QString("simulation engine "), QString("v")}) {
+        if (number.startsWith(prefix, Qt::CaseInsensitive))
+            number.remove(0, prefix.size());
+    }
+
+    bool isNumber = false;
+    const int version = number.toInt(&isNumber);
+    if (isNumber && version <= 0)
+        return unrecorded;
+    if (isNumber && RocketSim::IsEngineVersion(version))
+        return version;
+
+    for (const RocketSim::EngineInfo& engine : RocketSim::Engines()) {
+        if (text == QString::fromStdString(engine.displayName))
+            return static_cast<int>(engine.id);
+    }
+
+    return std::nullopt;
+}
+
 ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
     const std::filesystem::path& path,
     QString* error)
@@ -1809,6 +2308,7 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
     QStringList row;
     bool firstRow = true;
     bool sawRawStatistics = false;
+    QString sourceRunError;
     std::map<QString, QString> summary;
     auto processRow = [&]() {
         if (firstRow) {
@@ -1861,7 +2361,7 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
                 }.join('|');
             const std::filesystem::path checkpoint(model.checkpointPath.toStdString());
             model.fingerprint = Cell(row, HeaderColumn(headers, "Checkpoint Fingerprint"));
-            model.fingerprintVerified = !model.fingerprint.isEmpty();
+            model.fingerprintVerified = !model.fingerprint.isEmpty() && !model.fingerprint.startsWith("unverified:");
             if (model.fingerprint.isEmpty()) {
                 model.fingerprint = FingerprintCheckpoint(checkpoint);
             }
@@ -1873,6 +2373,40 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
             model.availableLocally = std::filesystem::exists(checkpoint, checkpointError) && !checkpointError;
             return;
         }
+
+        if (worksheet == "Source Runs") {
+            ModelBenchmarkLibraryImport::Run run;
+            run.id = Cell(row, HeaderColumn(headers, "Run ID"));
+            run.createdAt = Cell(row, HeaderColumn(headers, "Created"));
+
+            // Long details continue in the cells after their column.
+            const int detailsColumn = HeaderColumn(headers, "Run Details");
+            const QByteArray details = detailsColumn < 0 ? QByteArray() : row.mid(detailsColumn).join("").toUtf8();
+            QString decodeError;
+            if (!DecodeResult(details, run.result, &decodeError) && sourceRunError.isEmpty())
+                sourceRunError = decodeError;
+            imported.runs.push_back(std::move(run));
+            return;
+        }
+
+        if (worksheet == "Source Statistics") {
+            const int sourceRun = Cell(row, HeaderColumn(headers, "Source Run")).toInt();
+            const QJsonDocument totals = QJsonDocument::fromJson(Cell(row, HeaderColumn(headers, "Totals")).toUtf8());
+
+            if (sourceRun < 0 || sourceRun >= (int)imported.runs.size() || !totals.isObject()) {
+                sourceRunError = "The Source Statistics worksheet is damaged.";
+                return;
+            }
+
+            imported.runs[sourceRun].result.statTotals.push_back(
+                {Cell(row, HeaderColumn(headers, "Model Index")).toInt(),
+                 Cell(row, HeaderColumn(headers, "Opponent Index")).toInt(),
+                 Cell(row, HeaderColumn(headers, "Mode")).toInt(),
+                 DecodeTotals(totals.object())}
+            );
+            return;
+        }
+
         if (worksheet == "Raw Statistics") {
             ModelBenchmarkStatTotalsRow totalsRow;
             totalsRow.modelIndex = Cell(row, HeaderColumn(headers, "Model Index")).toInt();
@@ -1947,6 +2481,9 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
         game.winner = winner == "--" || winner.isEmpty() ? -1 : winner.toInt();
         game.includedInRating = ParseYes(Cell(row, HeaderColumn(headers, "Included In Rating")));
         game.mirrorCompleted = ParseYes(Cell(row, HeaderColumn(headers, "Mirror Completed")));
+        const QString sourceRun = Cell(row, HeaderColumn(headers, "Source Run"));
+        game.sourceRun = sourceRun.isEmpty() ? -1 : sourceRun.toInt();
+        game.sourceGameId = Cell(row, HeaderColumn(headers, "Source Game ID")).toULongLong();
         imported.result.games.push_back(game);
     };
 
@@ -1964,6 +2501,8 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
             firstRow = true;
             if (worksheet == "Raw Statistics")
                 sawRawStatistics = true;
+            if (worksheet == "Source Runs")
+                imported.hasSourceRuns = true;
         } else if (xml.isStartElement() && xml.name() == QStringLiteral("Row")) {
             row.clear();
         } else if (xml.isStartElement() && xml.name() == QStringLiteral("Data")) {
@@ -1982,6 +2521,35 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
             *error = "The workbook does not contain a valid Models worksheet.";
         return {};
     }
+
+    if (!sourceRunError.isEmpty()) {
+        if (error)
+            *error = "Unable to read the workbook's saved runs: " + sourceRunError;
+        return {};
+    }
+
+    int unsavedGames = 0;
+
+    for (ModelBenchmarkGameMetadata game : imported.result.games) {
+        if (!imported.hasSourceRuns)
+            break;
+
+        if (game.sourceRun < 0 || game.sourceRun >= (int)imported.runs.size()) {
+            ++unsavedGames;
+            continue;
+        }
+
+        ModelBenchmarkResult& run = imported.runs[game.sourceRun].result;
+        game.gameId = game.sourceGameId;
+        run.games.push_back(game);
+    }
+
+    if (unsavedGames > 0) {
+        imported.warnings << QString("%1 games came from a benchmark that was still running when this workbook was exported. "
+                                     "They won't be imported, because they can't be told apart from the same games in a later export.")
+                                 .arg(unsavedGames);
+    }
+
     for (const auto& model : imported.models) {
         imported.result.modelNames.push_back(model.displayName.toStdString());
         imported.result.modelVersionIds.push_back(model.versionId.toStdString());
@@ -1990,17 +2558,42 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
             imported.warnings << model.displayName + ": checkpoint identity could not be verified.";
     }
 
-    // Older exports predate simulator selection and therefore used v2, regardless of this build.
     imported.result.rocketSimVersions.clear();
-    for (QString version : summary["RocketSim Versions"].split(',', Qt::SkipEmptyParts)) {
-        version = version.trimmed();
-        if (version.startsWith('v', Qt::CaseInsensitive))
-            version.remove(0, 1);
-        imported.result.rocketSimVersions.insert(std::max(0, version.toInt()));
+    const auto simulatorIds = summary.find("Simulator IDs");
+    const QString simulators = simulatorIds != summary.end() ? simulatorIds->second : summary["RocketSim Versions"];
+
+    for (const QString& simulator : simulators.split(',', Qt::SkipEmptyParts)) {
+        const std::optional<int> version = ParseExportedSimulator(simulator.trimmed());
+
+        if (!version) {
+            if (error)
+                *error = "This Excel export has games from the simulator \"" + simulator.trimmed() +
+                    "\", which this program doesn't recognize. Import it in a build that includes that simulator.";
+            return {};
+        }
+
+        imported.result.rocketSimVersions.insert(*version);
     }
+
     imported.result.rocketSimVersions = ResolveModelBenchmarkSimulatorVersions(
         imported.result.rocketSimVersions, summary["Engine Version"].toInt());
     imported.result.engineVersion = imported.result.rocketSimVersions.size() == 1 ? *imported.result.rocketSimVersions.begin() : -1;
+
+    // Workbooks from before the mode was recorded hold Soccar games.
+    const QString gameMode = summary["Game Mode"].trimmed();
+
+    if (!gameMode.isEmpty() && !RocketForge::TryParseGameMode(gameMode.toStdString(), imported.result.gameMode)) {
+        if (error)
+            *error = "Unknown game mode in Excel export: " + gameMode;
+        return {};
+    }
+
+    if (!IsModelBenchmarkGameMode(imported.result.gameMode)) {
+        if (error)
+            *error = "The benchmark doesn't play " + gameMode + ", so this Excel export can't be imported.";
+        return {};
+    }
+
     imported.result.engineFamily = summary["Engine Family"].toStdString();
     imported.result.engineRevision = summary["Engine Revision"].toStdString();
     imported.result.engineCarOrder = summary["Engine Car Order"].toStdString();
@@ -2011,9 +2604,10 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
     const QString exportedRunId = summary["Run ID"].trimmed();
     if (!exportedRunId.isEmpty())
         imported.runId = exportedRunId;
-    QString confidence = summary["Elo Range Confidence"];
+    const auto confidenceField = summary.find("MMR Range Confidence");
+    QString confidence = confidenceField != summary.end() ? confidenceField->second : summary["Elo Range Confidence"];
     confidence.remove('%');
-    imported.result.eloRangeConfidence = confidence.isEmpty() ? 0.95f : (float)(confidence.toDouble() / 100.0);
+    imported.result.mmrRangeConfidence = confidence.isEmpty() ? 0.95f : (float)(confidence.toDouble() / 100.0);
     imported.result.kickoffInferenceSettingsMixed = summary["Stochastic Kickoff"] == "Mixed";
     imported.result.stochasticKickoff = summary["Stochastic Kickoff"] == "Yes";
     imported.result.kickoffTemperature = summary.contains("Kickoff Temperature") ? summary["Kickoff Temperature"].toFloat() : 1.0f;
@@ -2024,7 +2618,8 @@ ModelBenchmarkLibraryImport ModelBenchmarkLibrary::ReadExcelExport(
     imported.result.statTotalsComplete = sawRawStatistics
         && (rawStatisticsComplete.isEmpty() || ParseYes(rawStatisticsComplete));
     if (!imported.result.statTotalsComplete) {
-        imported.warnings << "The workbook lacks complete lossless per-matchup statistics; saved Elo and records will be rebuilt from game rows, but optional statistics will be unavailable.";
+        imported.warnings << "The workbook lacks complete lossless per-matchup statistics; saved MMR and records will be rebuilt from game "
+                             "rows, but optional statistics will be unavailable.";
     }
     return imported;
 }
@@ -2036,7 +2631,8 @@ ModelBenchmarkLibraryAggregate CombineModelBenchmarkLiveResults(
     const std::vector<qint64>& liveModelIds,
     const ModelBenchmarkLibraryFilter& filter)
 {
-    if (!filter.runId.isEmpty()) return saved;
+    if (!filter.runId.isEmpty() || live.gameMode != filter.gameMode)
+        return saved;
     if (selection.size() != saved.result.modelNames.size() || liveModelIds.size() != live.modelNames.size())
         throw std::runtime_error("Live comparison model mapping is incomplete.");
 
@@ -2076,8 +2672,9 @@ ModelBenchmarkLibraryAggregate CombineModelBenchmarkLiveResults(
     }
 
     ModelBenchmarkConfig config;
-    config.eloRangeConfidence = saved.result.eloRangeConfidence;
+    config.mmrRangeConfidence = saved.result.mmrRangeConfidence;
     config.collectOptionalStats = true;
+    config.gameMode = live.gameMode;
     config.kickoffGoalWindowSeconds = live.kickoffGoalWindowSeconds;
     config.stochasticKickoff = live.stochasticKickoff;
     config.kickoffTemperature = live.kickoffTemperature;
@@ -2161,10 +2758,14 @@ ModelBenchmarkLibraryAggregate CombineModelBenchmarkLiveResults(
 
     if (ModelBenchmarkHasMixedEnvironments(combined)) {
         combined.result.engineFamily = "Mixed environments";
-        const QString warning = "Mixed environments: pooled Elo describes the included historical games. Unequal simulator coverage can affect rankings; choose environments in Test Setup for controlled comparisons.";
+        const QString warning = "Mixed environments: pooled MMR describes the included historical games. Unequal simulator coverage can "
+                                "affect rankings; choose environments in Test Setup for controlled comparisons.";
         if (!combined.warnings.contains(warning)) combined.warnings << warning;
     } else {
         CopyEnvironment(live, combined.result);
+
+        if (combined.environments.size() > 1)
+            ClearRosterEnvironment(combined.result);
     }
 
     combined.result.rocketSimVersions = live.rocketSimVersions;
@@ -2218,14 +2819,141 @@ QString ModelBenchmarkEnvironmentLabel(const ModelBenchmarkLibraryEnvironment& e
             QByteArray::fromStdString(source.evaluationIdentity), QCryptographicHash::Sha256).toHex().left(8));
 }
 
+QString ModelBenchmarkShortFingerprint(const QString& fingerprint) {
+    const qsizetype characters = 8;
+    const QString checkpoint = QString::fromStdString(CheckpointOfModelFingerprint(fingerprint.toStdString()));
+    if (checkpoint == fingerprint)
+        return checkpoint.left(characters);
+
+    return checkpoint.left(characters) + " · setup " + fingerprint.right(characters);
+}
+
 bool ModelBenchmarkHasMixedEnvironments(const ModelBenchmarkLibraryAggregate& aggregate)
 {
-    if (aggregate.environments.size() > 1) return true;
-    for (const auto& [key, environment] : aggregate.environments)
+    std::map<std::string, int> modelsByCheckpoint;
+    for (const ModelBenchmarkLibraryModel& model : aggregate.models)
+        ++modelsByCheckpoint[std::filesystem::path(model.checkpointPath.toStdString()).lexically_normal().generic_string()];
+
+    std::optional<QString> sharedSettings;
+    std::map<QString, QJsonArray> predictors;
+
+    for (const auto& [key, environment] : aggregate.environments) {
         if (environment.provenance.rocketSimVersions.size() > 1
             || environment.provenance.engineFamily == "Mixed environments") return true;
 
+        // An identity also lists the ball predictor of every model in its run, which tells runs apart only where they share a model.
+        QJsonObject identity = QJsonDocument::fromJson(QByteArray::fromStdString(environment.provenance.evaluationIdentity)).object();
+        const QJsonObject saved = identity.take("savedPredictionProfiles").toObject();
+        const QJsonObject external = identity.take("externalPrediction").toObject();
+
+        const QString settings =
+            identity.isEmpty() ? QString::fromStdString(key) : QString::fromUtf8(QJsonDocument(identity).toJson(QJsonDocument::Compact));
+        if (sharedSettings && *sharedSettings != settings)
+            return true;
+        sharedSettings = settings;
+
+        QStringList checkpoints = saved.keys();
+        for (const QString& checkpoint : external.keys())
+            if (!saved.contains(checkpoint))
+                checkpoints << checkpoint;
+
+        for (const QString& checkpoint : checkpoints) {
+            // A checkpoint played with two agent setups names two models, which may predict differently.
+            const auto models = modelsByCheckpoint.find(checkpoint.toStdString());
+            const bool namesOneModel = models == modelsByCheckpoint.end() || models->second == 1;
+
+            if (!namesOneModel || checkpoint.contains(MODEL_BENCHMARK_REPEATED_CHECKPOINT_MARKER))
+                continue;
+
+            auto orNull = [](const QJsonValue& value) { return value.isUndefined() ? QJsonValue(QJsonValue::Null) : value; };
+            const QJsonArray predictor = {orNull(saved.value(checkpoint)), orNull(external.value(checkpoint))};
+            const auto [known, isNew] = predictors.try_emplace(checkpoint, predictor);
+            if (!isNew && known->second != predictor)
+                return true;
+        }
+    }
+
     return false;
+}
+
+/** Writes the saved runs behind a combined result, in the form ReadExcelExport rebuilds them from. */
+static void WriteSourceRunWorksheets(SpreadsheetXmlWriter& writer, const ModelBenchmarkLibraryAggregate& aggregate) {
+    auto row = [&](const QStringList& cells) {
+        std::vector<std::string> values;
+        for (const QString& cell : cells)
+            values.push_back(cell.toStdString());
+        writer.Row(values);
+    };
+
+    writer.OpenWorksheet("Source Runs");
+    row({"Source Run", "Run ID", "Created", "Run Details"});
+
+    for (int index = 0; index < (int)aggregate.sourceRuns.size(); ++index) {
+        const ModelBenchmarkLibrarySourceRun& run = aggregate.sourceRuns[index];
+        QStringList cells = {QString::number(index), run.id, run.createdAt};
+
+        // Excel refuses a cell of more than 32767 characters, which the details of a run with many models can pass.
+        const qsizetype cellCharacters = 30000;
+        const QString details = QString::fromUtf8(run.resultJson);
+        for (qsizetype start = 0; start < details.size(); start += cellCharacters)
+            cells << details.mid(start, cellCharacters);
+
+        row(cells);
+    }
+
+    writer.CloseWorksheet();
+
+    writer.OpenWorksheet("Source Statistics");
+    row({"Source Run", "Model Index", "Opponent Index", "Mode", "Totals"});
+
+    for (int index = 0; index < (int)aggregate.sourceRuns.size(); ++index) {
+        for (const ModelBenchmarkStatTotalsRow& totals : aggregate.sourceRuns[index].statTotals) {
+            row(
+                {QString::number(index),
+                 QString::number(totals.modelIndex),
+                 QString::number(totals.opponentIndex),
+                 QString::number(totals.mode),
+                 QString::fromUtf8(QJsonDocument(EncodeTotals(totals.totals)).toJson(QJsonDocument::Compact))}
+            );
+        }
+    }
+
+    writer.CloseWorksheet();
+}
+
+ModelBenchmarkExportInput MakeModelBenchmarkExportInput(const ModelBenchmarkLibraryAggregate& aggregate) {
+    ModelBenchmarkExportInput input;
+    input.result = &aggregate.result;
+
+    for (const ModelBenchmarkLibraryModel& saved : aggregate.models) {
+        ModelBenchmarkExportModel model;
+        model.agentName = saved.agentName.toStdString();
+        model.buildName = saved.buildName.toStdString();
+        model.stageName = saved.stageName.toStdString();
+        model.branchName = saved.branchName.toStdString();
+        model.sourceLabel = saved.sourceLabel.toStdString();
+        model.lastTrainedAt = saved.lastTrainedAt.toStdString();
+        model.latestTimesteps = saved.latestTimesteps;
+        model.primary = saved.primary;
+        model.fingerprint = saved.fingerprint.toStdString();
+        input.models.push_back(std::move(model));
+    }
+
+    if (!aggregate.environments.empty()) {
+        input.environmentComparisonNote = ModelBenchmarkHasMixedEnvironments(aggregate)
+            ? "Mixed environments: pooled MMR reflects the included historical games; unequal simulator coverage can affect rankings."
+            : "Single recorded environment (unrecorded details remain unknown).";
+    }
+
+    input.extraWorksheets = [&aggregate](SpreadsheetXmlWriter& writer) {
+        if (!aggregate.environments.empty())
+            WriteModelBenchmarkEnvironmentWorksheet(writer, aggregate);
+
+        // Written even without a saved run, so that an import can tell a live benchmark's games from an older workbook's.
+        WriteSourceRunWorksheets(writer, aggregate);
+    };
+
+    return input;
 }
 
 void WriteModelBenchmarkEnvironmentWorksheet(SpreadsheetXmlWriter& writer, const ModelBenchmarkLibraryAggregate& aggregate)

@@ -17,11 +17,39 @@ inline QString FormatTimesteps(quint64 timesteps)
 		{ 1e6,  "M" },
 		{ 1e3,  "K" }
 	};
+
+	// From this share of a unit up, two decimals of the unit below would round to "1000.00".
+	constexpr double ROUNDS_TO_NEXT_UNIT = 0.999995;
+
 	for (const Unit& u : units) {
-		if (static_cast<double>(timesteps) >= u.divisor)
+		if (static_cast<double>(timesteps) >= u.divisor * ROUNDS_TO_NEXT_UNIT)
 			return QString("%1%2").arg(static_cast<double>(timesteps) / u.divisor, 0, 'f', 2).arg(u.suffix);
 	}
 	return QString::number(static_cast<qulonglong>(timesteps));
+}
+
+/** Drops a number's zero decimals, so "1.50" reads "1.5" and "2.00" reads "2". */
+inline QString TrimTrailingZeros(QString text) {
+	if (!text.contains('.'))
+		return text;
+
+	while (text.endsWith('0'))
+		text.chop(1);
+	if (text.endsWith('.'))
+		text.chop(1);
+
+	return text;
+}
+
+/** FormatTimesteps with the zero decimals dropped, so a round count reads "250M" rather than "250.00M". */
+inline QString FormatShortTimesteps(quint64 timesteps) {
+	const QString text = FormatTimesteps(timesteps);
+	if (text.isEmpty() || text.back().isDigit())
+		return text;
+
+	const QChar suffix = text.back();
+
+	return TrimTrailingZeros(text.chopped(1)) + suffix;
 }
 
 // Parses a user-entered timestep string (e.g. "1B", "1.5 B", "500M", "500 M", "1000")

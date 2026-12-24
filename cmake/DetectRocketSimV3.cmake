@@ -13,6 +13,27 @@ mark_as_advanced(ROCKETFORGE_V3_TEST_HIDE_CARGO ROCKETFORGE_V3_TEST_HIDE_SUBMODU
 set(ROCKETFORGE_V3_MIN_RUST_VERSION "1.95")
 set(_rf_v3_submodule_path "ForgeTraining/RLGym/RocketSimV3/upstream")
 
+# Warns when the submodule isn't at the commit that this checkout of RocketForge records for it, which a plain "git pull" leaves behind.
+function(RocketForgeWarnOfOtherV3Revision revision)
+    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/.git")
+        return()
+    endif()
+
+    execute_process(COMMAND "${GIT_EXECUTABLE}" ls-files -s "${_rf_v3_submodule_path}"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE indexEntry ERROR_QUIET)
+
+    # An index entry reads "160000 <commit> 0<tab><path>".
+    if(NOT indexEntry MATCHES "^160000 ([0-9a-f]+) ")
+        return()
+    endif()
+
+    set(expected "${CMAKE_MATCH_1}")
+    if(NOT expected STREQUAL revision)
+        message(WARNING "RocketSim v3's source is at ${revision}, but this version of RocketForge expects ${expected}. "
+            "Unless you changed it on purpose, run \"git submodule update --init ${_rf_v3_submodule_path}\", then re-run CMake.")
+    endif()
+endfunction()
+
 function(RocketForgeDetectRocketSimV3 upstreamDir)
     set(available FALSE)
     set(reason "")
@@ -93,6 +114,7 @@ function(RocketForgeDetectRocketSimV3 upstreamDir)
                     RESULT_VARIABLE revisionResult OUTPUT_VARIABLE revisionText OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
                 if(revisionResult EQUAL 0)
                     set(revision "${revisionText}")
+                    RocketForgeWarnOfOtherV3Revision("${revision}")
                 endif()
             endif()
         endif()

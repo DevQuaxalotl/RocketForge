@@ -10,7 +10,7 @@ file(GLOB_RECURSE FILES_SRC "src/*.cpp" "src/*.h")
 
 add_library(PublicBotAgents OBJECT ${FILES_SRC})
 set_target_properties(PublicBotAgents PROPERTIES LINKER_LANGUAGE CXX CXX_STANDARD 20)
-target_link_libraries(PublicBotAgents PUBLIC GigaLearnInfer)
+target_link_libraries(PublicBotAgents PUBLIC RocketForgeInference)
 target_compile_definitions(PublicBotAgents PRIVATE
 	PUBLIC_BOTS_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 

@@ -1,5 +1,8 @@
 #include "ModelBenchmark.h"
 #include "ModelBenchmarkCompatibility.h"
+#include "StartLibrary.h"
+
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
 
 #include <nlohmann/json.hpp>
 #include <limits>
@@ -35,6 +38,7 @@ namespace RocketForgeTraining {
 		using Json = nlohmann::json;
 
 		result.engineVersion = result.rocketSimVersions.size() == 1 ? *result.rocketSimVersions.begin() : -1;
+		result.gameMode = config.gameMode;
 		result.engineFamily = family;
 		result.engineRevision = revision;
 		result.engineCarOrder = carOrder;
@@ -48,7 +52,7 @@ namespace RocketForgeTraining {
 		auto modelKey = [&](size_t index) {
 			std::string key = config.models[index].checkpointPath.lexically_normal().generic_string();
 			if (checkpointCounts[key] > 1)
-				key += "#benchmark-model-" + std::to_string(index);
+				key += MODEL_BENCHMARK_REPEATED_CHECKPOINT_MARKER + std::to_string(index);
 			return key;
 		};
 
@@ -103,6 +107,30 @@ namespace RocketForgeTraining {
 			identity["stochasticKickoff"] = true;
 			identity["kickoffTemperature"] = config.kickoffTemperature;
 		}
+
+		// Soccar adds no key, so identities saved before the benchmark played other modes still match.
+		if (config.gameMode != RocketSim::GameMode::SOCCAR)
+			identity["gameMode"] = RocketForge::FormatGameModeName(config.gameMode);
+
+		if (config.gameMode == RocketSim::GameMode::DROPSHOT)
+			identity["startingProtocol"] = "skill-floor-fuzzed-kickoff-v1";
+
+		// The library's states, not its path, decide which games can combine.
+		if (!config.startLibraryPath.empty() && !config.kickoffStarts) {
+			identity["startingProtocol"] = "start-library-v1";
+			identity["startLibrary"] = StartLibraryHash(ReadStartLibrary(config.startLibraryPath));
+		}
+
+		// Kickoff games at matched entropy combine only when the same states set every model's temperature.
+		if (!config.startLibraryPath.empty() && config.kickoffStarts && config.matchedEntropy > 0.0f)
+			identity["matchedEntropyLibrary"] = StartLibraryHash(ReadStartLibrary(config.startLibraryPath));
+
+		if (config.sampleActions)
+			identity["actionSampling"] = "policy";
+
+		// Games at matched entropy play at other temperatures than temperature-1 games, so the two never combine.
+		if (config.matchedEntropy > 0.0f)
+			identity["matchedEntropy"] = config.matchedEntropy;
 
 		result.evaluationIdentity = identity.dump();
 	}

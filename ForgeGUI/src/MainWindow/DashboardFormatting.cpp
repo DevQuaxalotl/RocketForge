@@ -1,4 +1,5 @@
 #include "MainWindow/DashboardFormatting.h"
+#include "FormatUtils.h"
 
 #include <QLocale>
 #include <QRegularExpression>
@@ -93,15 +94,18 @@ namespace ForgeGUI
 
         const QLocale locale(QLocale::English);
 
-        if (key == "Total Timesteps" || key == "Total Iterations" || key == "Collected Timesteps") {
+        if (key == "Progress/Total Timesteps" || key == "Progress/Total Iterations" || key == "Progress/Collected Timesteps") {
             quint64 count = 0;
             return ParseMetricTimesteps(raw, count) ? locale.toString(count) : QString("N/A");
         }
 
+        if (key == "Progress/Game Hours")
+            return locale.toString(*value, 'f', 1);
+
         if (*value != 0.0 && (std::abs(*value) < 0.0001 || std::abs(*value) >= 1e12))
             return QString::number(*value, 'e', 2);
 
-        const bool throughput = key.startsWith("Steps Per Second/") || key == "Overall Steps/Second";
+        const bool throughput = key.endsWith("Steps Per Second") || key == "Overall Steps/Second";
         QString text = locale.toString(*value, 'f', throughput ? 1 : 4);
 
         if (text.contains('.')) {
@@ -110,6 +114,16 @@ namespace ForgeGUI
         }
 
         return text == "-0" ? QString("0") : text;
+    }
+
+    QString FormatTrainingTotal(const QString& key, const QString& raw) {
+        constexpr quint64 SHORTEN_FROM = 100'000;
+        quint64 total = 0;
+
+        if (!ParseMetricTimesteps(raw, total) || total < SHORTEN_FROM)
+            return FormatTrainingMetric(key, raw);
+
+        return FormatTimesteps(total);
     }
 
     QString FormatSkillNumber(double value)

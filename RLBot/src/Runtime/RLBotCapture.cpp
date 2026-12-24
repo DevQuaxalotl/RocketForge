@@ -1,7 +1,7 @@
 #include "RLBotCapture.h"
 #include "RLBotClient.h"
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
-#include <GigaLearnInfer/InferUnit.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Inference/InferUnit.h>
 #include <RLGymCPP/Framework.h>
 #include <algorithm>
 #include <array>
@@ -164,7 +164,7 @@ struct RLBotCapture::Impl {
     void Failure() noexcept {
         ++lost;
         if (!failed.exchange(true))
-            std::fprintf(stderr, "RLBot capture failed; recording is incomplete. Bot controls continue.\n");
+            std::fprintf(stderr, "RocketForge RLBot: capture failed; recording is incomplete. Bot controls continue.\n");
     }
 
     void Submit(json value) {
@@ -183,7 +183,8 @@ struct RLBotCapture::Impl {
         std::lock_guard lock(mutex);
         if (queuedBytes + encoded.size() > MAX_QUEUED_BYTES) {
             ++lost;
-            if (lost == 1) std::fprintf(stderr, "RLBot capture queue full; recording has missing callbacks.\n");
+            if (lost == 1)
+                std::fprintf(stderr, "RocketForge RLBot: capture queue full; recording has missing callbacks.\n");
             return;
         }
 
@@ -193,29 +194,28 @@ struct RLBotCapture::Impl {
     }
 
     void RunWriter() noexcept {
-        std::chrono::steady_clock::time_point nextFlush = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         try {
             for (;;) {
                 std::string data;
-                bool done;
+                bool caughtUp, done;
                 {
                     std::unique_lock lock(mutex);
-                    wake.wait_until(lock, nextFlush, [&] { return stopping || !queue.empty(); });
+                    wake.wait(lock, [&] { return stopping || !queue.empty(); });
                     if (!queue.empty()) {
                         data = std::move(queue.front());
                         queue.pop_front();
                         queuedBytes -= data.size();
                     }
 
-                    done = stopping && queue.empty();
+                    caughtUp = queue.empty();
+                    done = stopping && caughtUp;
                 }
 
                 if (!data.empty()) file.write(data.data(), data.size());
 
-                if (done || std::chrono::steady_clock::now() >= nextFlush) {
+                // A crash loses whatever is still in the stream's buffer, and the last callbacks are the ones that explain it.
+                if (caughtUp)
                     file.flush();
-                    nextFlush = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-                }
 
                 if (!file) throw std::runtime_error("capture write failed");
                 if (done) return;
@@ -224,7 +224,7 @@ struct RLBotCapture::Impl {
             // The callback thread owns the loss counter.
             // This atomic flag also prevents further queue growth if a disk fills or disappears.
             failed = true;
-            std::fprintf(stderr, "RLBot capture disk write failed; recording is incomplete.\n");
+            std::fprintf(stderr, "RocketForge RLBot: capture disk write failed; recording is incomplete.\n");
         }
     }
 
@@ -274,13 +274,24 @@ RLBotCapture::RLBotCapture(const SharedBotContext& context, const rlbot::Bot& bo
         std::printf("RLBot recording: %s\n", path.string().c_str());
     }
 
-    impl.Submit({{"simulator", context.agent->trainingEngineVersion}, {"rng_type", typeid(::Math::GetRandEngine()).name()},
-        {"kind", "header"}, {"schema", "rocketforge.rlbot.capture.v1"},
-        {"agent", context.agent->agentName}, {"indices", impl.indices}, {"team", bot.team},
-        {"device", context.useGPU ? "gpu" : "cpu"},
-        {"setup", RocketForge::AgentSetupSnapshotToJson(RocketForge::CaptureAgentSetupSnapshot(*context.agent))},
-        {"checkpoint", context.captureChecksums.empty() ? RLBotCheckpointChecksums(context.modelsFolder) : context.captureChecksums},
-        {"replay_of", context.replaySource}});
+    impl.Submit(
+        {{"simulator", context.agent->trainingEngineVersion},
+         {"rng_type", typeid(::Math::GetRandEngine()).name()},
+         {"kind", "header"},
+         {"schema", "rocketforge.rlbot.capture.v1"},
+         {"agent", context.agent->agentName},
+         {"indices", impl.indices},
+         {"team", bot.team},
+         {"device", context.useGPU ? "gpu" : "cpu"},
+         {"input_delay", context.inputDelay},
+         {"shadow_arena", context.shadowArena},
+         {"look_ahead", context.lookAhead},
+         {"added_input_delay", context.addedInputDelay.shortest},
+         {"added_input_delay_longest", context.addedInputDelay.longest},
+         {"setup", RocketForge::AgentSetupSnapshotToJson(RocketForge::CaptureAgentSetupSnapshot(*context.agent))},
+         {"checkpoint", context.captureChecksums.empty() ? RLBotCheckpointChecksums(context.modelsFolder) : context.captureChecksums},
+         {"replay_of", context.replaySource}}
+    );
 }
 
 RLBotCapture::~RLBotCapture() = default;
@@ -332,13 +343,22 @@ void RLBotCapture::Frame(const RLBotFrameEvent& frame) noexcept {
     try {
         if (_impl->current.is_null()) return;
 
-        _impl->current["schedule"].push_back({{"index", frame.index}, {"frame", frame.frameNum},
-            {"infer", frame.inferAction}, {"tick_skip", frame.tickSkip}, {"delay", frame.actionDelay},
-            {"ticks_elapsed", frame.ticksElapsed}, {"policy_tick", frame.policyTick},
-            {"selected", ActionToJson(frame.selectedAction)}, {"previous", ActionToJson(frame.prevAction)},
-            {"pending_plan", PlanToJson(frame.pendingActionMacros)},
-            {"active_plan", PlanToJson(frame.activeActionMacros)}, {"macro_index", frame.activeMacroIndex},
-            {"macro_ticks_left", frame.activeMacroTicksLeft}});
+        _impl->current["schedule"].push_back(
+            {{"index", frame.index},
+             {"frame", frame.frameNum},
+             {"infer", frame.inferAction},
+             {"tick_skip", frame.tickSkip},
+             {"delay", frame.actionDelay},
+             {"input_delay", frame.inputDelay},
+             {"ticks_elapsed", frame.ticksElapsed},
+             {"policy_tick", frame.policyTick},
+             {"selected", ActionToJson(frame.selectedAction)},
+             {"previous", ActionToJson(frame.prevAction)},
+             {"pending_plan", PlanToJson(frame.pendingActionMacros)},
+             {"active_plan", PlanToJson(frame.activeActionMacros)},
+             {"macro_index", frame.activeMacroIndex},
+             {"macro_ticks_left", frame.activeMacroTicksLeft}}
+        );
     } catch (...) {
         _impl->Failure();
     }
@@ -348,12 +368,16 @@ void RLBotCapture::OnPolicyRuntimeReady(double micros) {
     if (_delegate) _delegate->OnPolicyRuntimeReady(micros);
 }
 
-void RLBotCapture::OnPolicyInference(int action, double micros, const GGL::InferUnit& unit) {
+void RLBotCapture::OnPolicyInference(int action, double micros, const RocketForge::InferUnit& unit) {
     OnPolicyBatchInference(_impl->indices, {action}, micros, unit);
 }
 
 void RLBotCapture::OnPolicyBatchInference(
-    const std::vector<unsigned>& indices, const std::vector<int>& actions, double micros, const GGL::InferUnit& unit) {
+    const std::vector<unsigned>& indices,
+    const std::vector<int>& actions,
+    double micros,
+    const RocketForge::InferUnit& unit
+) {
     try {
         if (!_impl->current.is_null()) {
             const size_t obsSize = unit.obsSize;
@@ -469,6 +493,25 @@ json ReadRLBotCapture(const fs::path& path, bool allowIncomplete, const std::fun
     header["complete"] = footer;
     header["callbacks"] = callbacks;
     return header;
+}
+
+json ReadRLBotCapturePackets(
+    const fs::path& path,
+    bool allowIncomplete,
+    const std::function<void(const rlbot::flat::GamePacket&, const rlbot::flat::MatchConfiguration*)>& visitor
+) {
+    std::unique_ptr<Unpack<rlbot::flat::MatchConfiguration>> match;
+
+    return ReadRLBotCapture(path, allowIncomplete, [&](const json& record) {
+        if (record.at("kind") == "initialize") {
+            match = std::make_unique<Unpack<rlbot::flat::MatchConfiguration>>(record.at("match"));
+        } else if (record.at("kind") == "callback") {
+            Unpack<rlbot::flat::GamePacket> packet(record.at("packet"));
+
+            if (packet.Get())
+                visitor(*packet.Get(), match ? match->Get() : nullptr);
+        }
+    });
 }
 
 void ReplayRLBotCapture(const fs::path& path, std::shared_ptr<SharedBotContext> context, bool separateCars, bool allowIncomplete) {

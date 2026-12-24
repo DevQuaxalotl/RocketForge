@@ -9,6 +9,10 @@ Use them as opponents for your own bot:
   To choose them, click **Static Opponents…** on ForgeGUI's **Training** tab,
   and turn on `staticOpponentsEnabled` for the stage in [`forge_settings.json`](../../Documentation/CLI/SettingsFiles.md).
 
+- As [skill references](../../Documentation/Features/TrainingDashboard.md#skill),
+  fixed opponents the skill tracker measures your bot against while it trains.
+  To choose them, click **Skill References…** on the **Training** tab.
+
 These agents are inference-only.
 Their packaged policies don't include a critic, optimizer, or training state,
 so you can't resume or fine-tune them in RocketForge.
@@ -36,6 +40,27 @@ All three bots act on their published 8-tick policy cadence.
 - Element includes its published speed-flip kickoff state machine.
 
 These kickoff controllers run on every physics tick in RLBot, in model benchmarks, and as frozen static opponents in training.
+
+## Default MMR as skill references
+
+Each bot's `imported_model.json` carries a `default_reference_mmr`,
+which the skill reference picker fills in when you tick the bot.
+The values are on the Rocket League player scale, so your bot's MMR against a reference reads roughly as a ranked MMR.
+
+| Bot | 1v1 | 2v2 | 3v3 | Source |
+|---|---|---|---|---|
+| Nexto | 1083 | 1596 | 1513 | Measured in matches against players: 130 in 1v1, 973 in 2v2 and 347 in 3v3. |
+| Necto | 827 | 1331 | 1187 | Measured in matches against players: 65 in 1v1, 76 in 2v2 and 22 in 3v3. |
+| Element | 710 | 1150 | 930 | Estimated; it has no matches against players. |
+
+Element's values come from a model benchmark that played the three bots against each other, 3,000 games per pair in each mode.
+It is placed below Necto by the same fraction of the Necto-to-Nexto gap that the benchmark measured, so each value could be off by 50 or more.
+
+RocketForge's MMR spreads bots further apart than player MMR does:
+the benchmark puts Nexto roughly 300 points above Necto in 1v1, 400 in 2v2 and 500 to 600 in 3v3, against 256, 265 and 326 here.
+A reading is therefore most accurate against the reference nearest your bot's strength, and drifts as the two move apart.
+
+To use your own numbers, edit the cells in the picker, or clear them to have the reference calibrated against your build instead.
 
 ## Licenses
 

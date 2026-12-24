@@ -1,37 +1,37 @@
 #include "AgentSetup.h"
 
-#include <fstream>
-#include <nlohmann/json.hpp>
+#include "TrainingSetup/HyperparameterOverrides.h"
+#include "TrainingSetup/TrainingSetupSnapshot.h"
+
+#include <algorithm>
 #include <optional>
-#include <stdexcept>
 
 namespace RocketForge::SimulationAnalysis
 {
 	AgentSetupSnapshot LoadAgentSetup(const std::filesystem::path& path)
 	{
-		// Accept either a full training_setup.json or a smaller agent_setup JSON.
-		std::ifstream in(path);
-		if (!in.good())
-			throw std::runtime_error("failed to open setup path: " + path.string());
+		auto setup = LoadModelAgentSetup(path);
+		if (!setup)
+			throw std::runtime_error("No agent setup in " + path.string());
+		return *setup;
+	}
 
-		nlohmann::json root = nlohmann::json::parse(in, nullptr, false);
-		if (root.is_discarded())
-			throw std::runtime_error("failed to parse setup JSON: " + path.string());
+	float LoadMinActionProbability(const std::filesystem::path& path) {
+		const std::optional<TrainingSetupSnapshot> setup = LoadTrainingSetupSnapshot(path);
+		if (!setup)
+			return 0;
 
-		const bool isTrainingSetup = root.contains("agent_setup");
-		const nlohmann::json& setupJson = isTrainingSetup ? root["agent_setup"] : root;
-		std::optional<AgentSetupSnapshot> setup = AgentSetupSnapshotFromJson(setupJson);
-		if (!setup.has_value())
-			throw std::runtime_error("setup JSON does not contain a valid agent_setup object");
+		const auto recorded = std::ranges::find_if(setup->hyperparameters, [](const TrainingSetupParameter& parameter) {
+			return parameter.group == "Training" && parameter.name == "Min Action Probability";
+		});
 
-		// A training setup without per-agent engines inherits the engine it recorded at the top level.
-		int recordedEngine = 0;
-		if (isTrainingSetup && root.contains("engine_version")) {
-			if (!root["engine_version"].is_number_integer())
-				throw std::runtime_error("engine_version must be an integer in " + path.string());
-			recordedEngine = root["engine_version"].get<int>();
-		}
-		ResolveAgentSimulation(setup.value(), recordedEngine);
-		return setup.value();
+		if (recorded == setup->hyperparameters.end())
+			return 0;
+
+		float probability = 0;
+		if (!TryParseOverrideFloat(recorded->value, probability))
+			throw std::runtime_error("Can't read Min Action Probability \"" + recorded->value + "\" in " + path.string());
+
+		return probability;
 	}
 }

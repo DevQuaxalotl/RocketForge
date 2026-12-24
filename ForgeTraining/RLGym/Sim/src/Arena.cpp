@@ -1,28 +1,19 @@
 #include <RocketSim/Arena.h>
 #include <RocketSim/BallPredTracker.h>
+#include <RocketSim/Math.h>
 
-#include "Backend/ArenaBackend.h"
-#include "Backend/V2Backend.h"
+#include <RocketSim/EngineRegistry.h>
 
 #include <EngineConfig.h>
 
-#if RF_ENGINE_V3_AVAILABLE
-#include "Backend/V3Backend.h"
-#endif
-
 #include <cfloat>
+#include <climits>
+#include <cmath>
 #include <stdexcept>
 
 namespace RocketSim {
 
 using EngineBackend::ArenaBackend;
-
-void Init(std::filesystem::path collisionMeshesFolder, bool silent) {
-	EngineBackend::InitV2(collisionMeshesFolder, silent);
-#if RF_ENGINE_V3_AVAILABLE
-	EngineBackend::InitV3(collisionMeshesFolder, silent);
-#endif
-}
 
 std::filesystem::path CollisionMeshesFolder() {
 	return std::filesystem::path(RF_COLLISION_MESHES_DIR);
@@ -30,27 +21,6 @@ std::filesystem::path CollisionMeshesFolder() {
 
 std::filesystem::path CollisionMeshesRelativePath() {
 	return std::filesystem::path(RF_COLLISION_MESHES_RELATIVE_PATH);
-}
-
-RocketSimStage GetStage() {
-	const RocketSimStage v2Stage = EngineBackend::GetV2Stage();
-#if RF_ENGINE_V3_AVAILABLE
-	if (v2Stage == RocketSimStage::INITIALIZED && !EngineBackend::V3IsInitialized())
-		return RocketSimStage::UNINITIALIZED;
-#endif
-	return v2Stage;
-}
-
-bool HasCollisionMeshes(EngineId engine, GameMode gameMode) {
-	if (engine == EngineId::V2)
-		return EngineBackend::V2HasCollisionMeshes(gameMode);
-
-#if RF_ENGINE_V3_AVAILABLE
-	if (engine == EngineId::V3)
-		return EngineBackend::V3HasCollisionMeshes(gameMode);
-#endif
-
-	return false;
 }
 
 /////////////// Car ///////////////
@@ -78,6 +48,14 @@ void Car::SetState(const CarState& state) {
 	_arena->_backend->SetCarState(_idx, backendState);
 }
 
+CarContinuation Car::GetContinuation() const {
+	return _arena->_backend->GetCarContinuation(_idx);
+}
+
+void Car::SetContinuation(const CarContinuation& continuation) {
+	_arena->_backend->SetCarContinuation(_idx, continuation);
+}
+
 void Car::ResetStepContactState() {
 	_arena->_backend->ResetCarStepContact(_idx);
 }
@@ -102,6 +80,15 @@ BallState Ball::GetState() {
 
 void Ball::SetState(const BallState& state) {
 	_arena->_backend->SetBallState(state);
+	_arena->_lastScoredTick.reset();
+}
+
+BallContinuation Ball::GetContinuation() const {
+	return _arena->_backend->GetBallContinuation();
+}
+
+void Ball::SetContinuation(const BallContinuation& continuation) {
+	_arena->_backend->SetBallContinuation(continuation);
 }
 
 /////////////// BoostPad ///////////////
@@ -137,21 +124,125 @@ Arena::Arena(GameMode gameMode, const ArenaConfig& config, float tickRate)
 Arena* Arena::Create(GameMode gameMode, const ArenaConfig& config, float tickRate) {
 	std::unique_ptr<Arena> arena(new Arena(gameMode, config, tickRate));
 	arena->_backend = EngineBackend::CreateBackend(config.engine, gameMode, config, tickRate, arena->tickCount);
-
-	arena->ball = new Ball();
-	arena->ball->_arena = arena.get();
-
-	const uint32_t numPads = arena->_backend->NumPads();
-	arena->_boostPads.reserve(numPads);
-	for (uint32_t i = 0; i < numPads; i++) {
-		BoostPad* pad = new BoostPad();
-		pad->_arena = arena.get();
-		pad->_idx = i;
-		pad->config = arena->_backend->GetPadConfig(i);
-		arena->_boostPads.push_back(pad);
-	}
+	arena->AddHandles();
 
 	return arena.release();
+}
+
+Arena* Arena::Clone() {
+	std::unique_ptr<Arena> copy = CloneByEngine();
+
+	if (!copy)
+		copy = CloneByState();
+
+	return copy.release();
+}
+
+void Arena::CloneInto(std::unique_ptr<Arena>& copy) {
+	if (std::unique_ptr<Arena> engineCopy = CloneByEngine()) {
+		copy = std::move(engineCopy);
+		return;
+	}
+
+	if (!copy || !GetEngineInfo(_config.engine).restoresCarStateExactly) {
+		copy = CloneByState();
+		return;
+	}
+
+	copy->CopyHandlesFrom(*this);
+	copy->CopyStateFrom(*this);
+}
+
+std::unique_ptr<EngineBackend::ArenaBackend> Arena::CloneBackend(const uint64_t& arenaTickCount) const {
+	return _backend->Clone(arenaTickCount);
+}
+
+void Arena::RestoreBackend(std::unique_ptr<EngineBackend::ArenaBackend> backend, uint64_t tickShift) {
+	if (!backend)
+		throw std::invalid_argument("Arena::RestoreBackend(): backend must not be null");
+	if (backend->NumPads() != _boostPads.size())
+		throw std::invalid_argument("Arena::RestoreBackend(): backend pad count does not match this arena");
+
+	_backend = std::move(backend);
+	_backend->ShiftArenaTick(tickShift);
+	_lastScoredTick.reset();
+
+	delete _ballPredTracker;
+	_ballPredTracker = nullptr;
+}
+
+std::unique_ptr<Arena> Arena::CloneByEngine() {
+	std::unique_ptr<Arena> copy(new Arena(gameMode, _config, GetTickRate()));
+	copy->_backend = _backend->Clone(copy->tickCount);
+
+	if (!copy->_backend)
+		return nullptr;
+
+	copy->AddHandles();
+
+	for (Car* car : _cars)
+		copy->AddCarHandle(car->team, car->config, car->_idx);
+
+	copy->CopyHandlesFrom(*this);
+	return copy;
+}
+
+std::unique_ptr<Arena> Arena::CloneByState() {
+	std::unique_ptr<Arena> copy(Create(gameMode, _config, GetTickRate()));
+
+	for (Car* car : _cars)
+		copy->AddCar(car->team, car->config);
+
+	copy->CopyHandlesFrom(*this);
+	copy->CopyStateFrom(*this);
+	return copy;
+}
+
+void Arena::CopyHandlesFrom(const Arena& source) {
+	tickCount = source.tickCount;
+	_lastScoredTick = source._lastScoredTick;
+
+	// Callers may have reassigned ids, so each car takes its original's id rather than the one it was added with.
+	_carIDMap.clear();
+	_lastCarID = source._lastCarID;
+
+	for (size_t i = 0; i < _cars.size(); i++) {
+		_cars[i]->controls = source._cars[i]->controls;
+		_cars[i]->id = source._cars[i]->id;
+		_carIDMap[_cars[i]->id] = _cars[i];
+	}
+}
+
+void Arena::AddHandles() {
+	ball = new Ball();
+	ball->_arena = this;
+
+	const uint32_t numPads = _backend->NumPads();
+	_boostPads.reserve(numPads);
+	for (uint32_t i = 0; i < numPads; i++) {
+		BoostPad* pad = new BoostPad();
+		pad->_arena = this;
+		pad->_idx = i;
+		pad->config = _backend->GetPadConfig(i);
+		_boostPads.push_back(pad);
+	}
+}
+
+void Arena::CopyStateFrom(Arena& source) {
+	// Engine to engine, so car contacts and pad locks keep the engine's own car indices, which match in both arenas.
+	for (uint32_t i = 0; i < (uint32_t)_cars.size(); i++) {
+		_backend->SetCarState(i, source._backend->GetCarState(i));
+		_backend->SetCarContinuation(i, source._backend->GetCarContinuation(i));
+	}
+
+	_backend->SetBallState(source._backend->GetBallState());
+	_backend->SetBallContinuation(source._backend->GetBallContinuation());
+
+	for (uint32_t i = 0; i < _backend->NumPads(); i++)
+		_backend->SetPadState(i, source._backend->GetPadState(i));
+
+	if (gameMode == GameMode::DROPSHOT)
+		_backend->SetTiles(source._backend->GetTiles());
 }
 
 Arena::~Arena() {
@@ -169,6 +260,10 @@ Car* Arena::AddCar(Team team, const CarConfig& config) {
 	if (idx != _cars.size())
 		RS_ERR_CLOSE("Arena::AddCar(): engine car index " << idx << " doesn't match car count " << _cars.size());
 
+	return AddCarHandle(team, config, idx);
+}
+
+Car* Arena::AddCarHandle(Team team, const CarConfig& config, uint32_t idx) {
 	Car* car = new Car();
 	car->config = config;
 	car->team = team;
@@ -202,7 +297,12 @@ void Arena::Step(int ticksToSimulate) {
 	}
 
 	EngineBackend::StepResult& result = *_stepResult;
+	result.lastScoredTick = 0;
 	_backend->Step(ticksToSimulate, tickCount, _stepControls.data(), result);
+
+	if (result.lastScoredTick > 0)
+		_lastScoredTick = tickCount + result.lastScoredTick;
+
 	tickCount += ticksToSimulate;
 
 	if (_bumpCallback.func)
@@ -211,11 +311,22 @@ void Arena::Step(int ticksToSimulate) {
 }
 
 void Arena::ResetToRandomKickoff(int seed) {
+	// Each engine would otherwise pick an unseeded kickoff, so draw the seed from the caller's engine.
+	if (seed == -1)
+		seed = Math::RandInt(0, INT_MAX);
+
 	_backend->ResetToRandomKickoff(seed);
+	_lastScoredTick.reset();
 }
 
 bool Arena::IsBallScored() const {
 	return _backend->IsBallScored();
+}
+
+bool Arena::WasBallScoredSince(uint64_t sinceTick) const {
+	// Callers may rewrite tickCount, so a recorded tick after it says nothing about this window.
+	const bool scoredWithin = _lastScoredTick && *_lastScoredTick > sinceTick && *_lastScoredTick <= tickCount;
+	return scoredWithin || IsBallScored();
 }
 
 // Returns negative inside the hoop; the margin is squared.
@@ -230,7 +341,14 @@ static float BallWithinHoopsGoalXYMarginSq(float x, float y) {
 	return distSq - RADIUS_SQ;
 }
 
+bool Arena::CanPredictGoals() const {
+	return gameMode == GameMode::SOCCAR || gameMode == GameMode::SNOWDAY || gameMode == GameMode::HOOPS;
+}
+
 bool Arena::IsBallProbablyGoingIn(float maxTime, float extraMargin, Team* goalTeamOut) const {
+	if (!CanPredictGoals())
+		RS_ERR_CLOSE("Arena::IsBallProbablyGoingIn() is not supported for gamemode " << GAMEMODE_STRS[(int)gameMode]);
+
 	const BallState ballState = ball->GetState();
 	const Vec ballPos = ballState.pos;
 	const Vec ballVel = ballState.vel;
@@ -267,8 +385,8 @@ bool Arena::IsBallProbablyGoingIn(float maxTime, float extraMargin, Team* goalTe
 			*goalTeamOut = RS_TEAM_FROM_Y(scoreDirSgn);
 
 		return true;
-	} else if (gameMode == GameMode::HOOPS) {
-
+	} else {
+		// Hoops, the one other mode CanPredictGoals allows.
 		constexpr float
 			APPROX_RIM_HEIGHT = 365;
 
@@ -304,7 +422,14 @@ bool Arena::IsBallProbablyGoingIn(float maxTime, float extraMargin, Team* goalTe
 				downQuadIntercept = (-v - sqrtOutput) / g;
 			} else {
 				// Never reaches the rim height, so it scores only if it is already within the hoop
-				return BallWithinHoopsGoalXYMarginSq(ballPos.x, ballPos.y) < -marginSq;
+				if (BallWithinHoopsGoalXYMarginSq(ballPos.x, ballPos.y) < -marginSq) {
+					if (goalTeamOut)
+						*goalTeamOut = RS_TEAM_FROM_Y(ballPos.y);
+
+					return true;
+				}
+
+				return false;
 			}
 		}
 
@@ -320,27 +445,28 @@ bool Arena::IsBallProbablyGoingIn(float maxTime, float extraMargin, Team* goalTe
 		}
 
 		Vec extrapPosDown = ballPos + (ballVel * downQuadIntercept);
-		extrapPosDown.y = abs(extrapPosDown.y);
+		const float sideSign = extrapPosDown.y < 0 ? -1.f : 1.f;
+		float extrapAbsY = std::abs(extrapPosDown.y);
 
 		{ // Very approximate prediction of a backboard bounce
 			float wallBounceY = RLConst::ARENA_EXTENT_Y_HOOPS - _mutatorConfig.ballRadius;
-			if (extrapPosDown.y > wallBounceY) {
-				float bounceMargin = extrapPosDown.y - wallBounceY;
-				extrapPosDown.y -= bounceMargin * (1 + _mutatorConfig.ballWorldRestitution);
+
+			if (extrapAbsY > wallBounceY) {
+				float bounceMargin = extrapAbsY - wallBounceY;
+				extrapAbsY -= bounceMargin * (1 + _mutatorConfig.ballWorldRestitution);
 			}
 		}
+
+		extrapPosDown.y = sideSign * extrapAbsY;
 
 		if (BallWithinHoopsGoalXYMarginSq(extrapPosDown.x, extrapPosDown.y) < -marginSq) {
 			if (goalTeamOut)
 				*goalTeamOut = RS_TEAM_FROM_Y(extrapPosDown.y);
+
 			return true;
 		} else {
 			return false;
 		}
-
-	} else {
-		RS_ERR_CLOSE("Arena::IsBallProbablyGoingIn() is not supported for gamemode " << GAMEMODE_STRS[(int)gameMode]);
-		return false;
 	}
 }
 
@@ -348,14 +474,12 @@ BallState Arena::GetFutureBallState(float time) {
 	if (time <= 0.f)
 		return ball->GetState();
 
-	// 1 / GetTickRate() rather than tickTime: the two can differ in the last bit, which can shift the horizon by a tick.
-	const float predTickTime = 1.f / GetTickRate();
-	const int predTicks = static_cast<int>(time / predTickTime);
+	const size_t predTicks = BallPredTracker::TicksForTime(time, GetTickRate());
 
 	if (!_ballPredTracker)
 		_ballPredTracker = new BallPredTracker(this, predTicks);
 
-	if (predTicks > static_cast<int>(_ballPredTracker->numPredTicks))
+	if (predTicks > _ballPredTracker->numPredTicks)
 		_ballPredTracker->SetNumPredTicks(predTicks);
 
 	_ballPredTracker->UpdatePredFromArena(this);

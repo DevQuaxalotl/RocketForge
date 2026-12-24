@@ -1,6 +1,7 @@
 #include "TrainingQueueWidget.h"
 #include "TrainingStageRowWidget.h"
 #include "ThemeUtils.h"
+#include "TransferTargetHint.h"
 
 #include <StageQueue/StageQueueRunner.h>
 #include <TrainingSetup/VersionManagement.h>
@@ -10,6 +11,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QStringList>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -20,7 +22,7 @@ using namespace RocketForgeTraining;
 
 namespace
 {
-	constexpr const char* InvalidRowStyle = "QWidget { border: 1px solid #ff7d7d; }";
+	constexpr int VERSION_LABEL_DELAY_MS = 300;
 
 	QString NormalizeBranchName(const QString& branchName)
 	{
@@ -69,7 +71,7 @@ TrainingQueueWidget::TrainingQueueWidget(QWidget* parent)
 	rootLayout->setSpacing(4);
 
 	// Empty state label
-	m_emptyLabel = new QLabel("No segments queued. Click '+ Add Training Segment' to begin.", this);
+	m_emptyLabel = new QLabel("No segments queued. Click '+ Add Training Segment' or '+ Add Transfer Segment' to begin.", this);
 	m_emptyLabel->setAlignment(Qt::AlignCenter);
 	m_emptyLabel->setProperty(ForgeGUI::TextRoleProperty, "muted");
 	m_emptyLabel->setStyleSheet("font-style: italic;");
@@ -82,23 +84,33 @@ TrainingQueueWidget::TrainingQueueWidget(QWidget* parent)
 	rootLayout->addLayout(m_rowsLayout);
 
 	m_addButton = new QPushButton("+ Add Training Segment", this);
+	m_addTransferButton = new QPushButton("+ Add Transfer Segment", this);
+	m_addTransferButton->setObjectName("addTransferSegmentButton");
 	m_resetProgressButton = new QPushButton("Reset Progress", this);
 	m_resetProgressButton->setObjectName("resetProgressButton");
 	m_resetProgressButton->setToolTip("Forget the segments this queue recorded so the next run starts it over. Trained segments stay in the build.");
 
 	auto* buttonRow = new QHBoxLayout();
 	buttonRow->addWidget(m_addButton);
+	buttonRow->addWidget(m_addTransferButton);
 	buttonRow->addWidget(m_resetProgressButton);
 	buttonRow->addStretch();
 	rootLayout->addLayout(buttonRow);
 
 	connect(m_addButton, &QPushButton::clicked, this, &TrainingQueueWidget::OnAddStageClicked);
+	connect(m_addTransferButton, &QPushButton::clicked, this, &TrainingQueueWidget::OnAddTransferClicked);
 	connect(m_resetProgressButton, &QPushButton::clicked, this, &TrainingQueueWidget::resetProgressRequested);
 
 	rootLayout->addStretch();
 
+	m_versionLabelTimer = new QTimer(this);
+	m_versionLabelTimer->setSingleShot(true);
+	m_versionLabelTimer->setInterval(VERSION_LABEL_DELAY_MS);
+	connect(m_versionLabelTimer, &QTimer::timeout, this, &TrainingQueueWidget::RefreshAllVersionLabels);
+
 	RebuildEmptyState();
 	UpdateResetProgressButton();
+	UpdateAddTransferButton();
 }
 
 // ─────────────────────────────────────────────
@@ -128,28 +140,18 @@ void TrainingQueueWidget::SetStages(const std::vector<StageSettings>& stages)
 		row->deleteLater();
 	}
 	m_rows.clear();
+	m_rowsRearranged = false;
 
 	// Populate from provided stages
 	for (const auto& stage : stages) {
-		auto* row = new TrainingStageRowWidget(this);
-		row->SetAgentName(m_agentName);
-		row->SetBuildName(m_buildName);
-		row->FromStageSettings(stage);
-		row->SetReadOnly(m_readOnly);
-
-		connect(row, &TrainingStageRowWidget::changed,          this, &TrainingQueueWidget::OnRowChanged);
-		connect(row, &TrainingStageRowWidget::deleteRequested,  this, &TrainingQueueWidget::OnRowDelete);
-		connect(row, &TrainingStageRowWidget::moveUpRequested,  this, &TrainingQueueWidget::OnRowMoveUp);
-		connect(row, &TrainingStageRowWidget::moveDownRequested,this, &TrainingQueueWidget::OnRowMoveDown);
-
-		m_rows.append(row);
-		m_rowsLayout->addWidget(row);
+		InsertRow(static_cast<int>(m_rows.size()), stage);
 	}
 
 	RenumberRows();
 	RebuildEmptyState();
 	RefreshValidationStyles();
 	UpdateResetProgressButton();
+	UpdateAddTransferButton();
 	// No changed() emit — this is a load, not a user action
 }
 
@@ -165,24 +167,21 @@ std::vector<StageSettings> TrainingQueueWidget::Stages() const
 void TrainingQueueWidget::SetReadOnly(bool readOnly)
 {
 	m_readOnly = readOnly;
+
+	// A run is about to fill in the labels itself, so a planned refresh must not come after it.
+	if (readOnly && m_versionLabelTimer->isActive())
+		RefreshAllVersionLabels();
+
 	for (auto* row : m_rows)
 		row->SetReadOnly(readOnly);
 	m_addButton->setEnabled(!readOnly);
 	UpdateResetProgressButton();
+	UpdateAddTransferButton();
 }
 
 bool TrainingQueueWidget::IsReadOnly() const
 {
 	return m_readOnly;
-}
-
-void TrainingQueueWidget::SetValidationStylesSuppressed(bool suppressed)
-{
-	if (m_validationStylesSuppressed == suppressed)
-		return;
-
-	m_validationStylesSuppressed = suppressed;
-	RefreshValidationStyles();
 }
 
 void TrainingQueueWidget::ClearCreatedIds()
@@ -191,6 +190,12 @@ void TrainingQueueWidget::ClearCreatedIds()
 		row->ClearCreatedIds();
 	RefreshAllVersionLabels();
 	UpdateResetProgressButton();
+	UpdateAddTransferButton();
+}
+
+void TrainingQueueWidget::FlushPendingNotes() {
+	for (TrainingStageRowWidget* row : m_rows)
+		row->FlushPendingNotes();
 }
 
 void TrainingQueueWidget::UpdateLiveTotalTimesteps(int stageIndex, quint64 totalTimesteps)
@@ -226,36 +231,6 @@ void TrainingQueueWidget::RefreshColorMode()
 		row->RefreshColorMode();
 }
 
-QStringList TrainingQueueWidget::ValidationErrors() const
-{
-	QStringList errors;
-
-	quint64 prevTarget = 0;
-	for (int i = 0; i < m_rows.size(); ++i) {
-		const StageSettings s = m_rows[i]->ToStageSettings();
-		const QString name    = QString::fromStdString(s.stageName);
-		const int     segmentN  = i + 1;
-
-		// Empty name
-		if (name.trimmed().isEmpty())
-			errors.append(QString("Segment %1: empty training stage name.").arg(segmentN));
-
-		if ((s.bootstrap.branchMode == BootstrapConfig::BranchMode::CreateNew ||
-			 s.bootstrap.branchMode == BootstrapConfig::BranchMode::ContinueSelected) &&
-			QString::fromStdString(s.branchName).trimmed().isEmpty()) {
-			errors.append(QString("Segment %1: branch name is required.").arg(segmentN));
-		}
-
-		// A chain start begins its own count, so its target need not exceed the previous entry's.
-		if (i > 0 && !s.startsNewChain && s.targetTotalTimesteps <= prevTarget)
-			errors.append(QString("Segment %1: target must be greater than previous segment.").arg(segmentN));
-
-		prevTarget = s.targetTotalTimesteps;
-	}
-
-	return errors;
-}
-
 // ─────────────────────────────────────────────
 // Private slots
 // ─────────────────────────────────────────────
@@ -264,26 +239,19 @@ void TrainingQueueWidget::OnAddStageClicked()
 {
 	// Determine default target: previous row's target + 100M, or 100M if first
 	quint64 defaultTarget = 100'000'000ULL;
-	if (!m_rows.isEmpty()) {
-		const StageSettings prev = m_rows.last()->ToStageSettings();
-		defaultTarget = prev.targetTotalTimesteps + 100'000'000ULL;
+	for (auto row = m_rows.crbegin(); row != m_rows.crend(); ++row) {
+		const StageSettings prev = (*row)->ToStageSettings();
+		if (prev.targetTotalTimesteps || prev.startsNewChain) {
+			defaultTarget += prev.targetTotalTimesteps;
+			break;
+		}
 	}
 
 	StageSettings defaults;
 	defaults.targetTotalTimesteps = defaultTarget;
 
-	auto* row = new TrainingStageRowWidget(this);
-	row->SetAgentName(m_agentName);
-	row->SetBuildName(m_buildName);
-	row->FromStageSettings(defaults);
-
-	connect(row, &TrainingStageRowWidget::changed,          this, &TrainingQueueWidget::OnRowChanged);
-	connect(row, &TrainingStageRowWidget::deleteRequested,  this, &TrainingQueueWidget::OnRowDelete);
-	connect(row, &TrainingStageRowWidget::moveUpRequested,  this, &TrainingQueueWidget::OnRowMoveUp);
-	connect(row, &TrainingStageRowWidget::moveDownRequested,this, &TrainingQueueWidget::OnRowMoveDown);
-
-	m_rows.append(row);
-	m_rowsLayout->addWidget(row);
+	InsertRow(static_cast<int>(m_rows.size()), defaults);
+	m_rowsRearranged = true;
 
 	RenumberRows();
 	RebuildEmptyState();
@@ -291,11 +259,31 @@ void TrainingQueueWidget::OnAddStageClicked()
 	emit changed();
 }
 
+void TrainingQueueWidget::OnAddTransferClicked() {
+	StageSettings defaults;
+	defaults.targetTotalTimesteps = ForgeGUI::DefaultTransferTarget();
+	defaults.transfer = TransferSettings{};
+	defaults.transfer->teacherAgent = m_agentName.toStdString();
+	if (!m_rows.isEmpty())
+		defaults.stageName = m_rows.first()->ToStageSettings().stageName;
+
+	InsertRow(0, defaults);
+	m_rowsRearranged = true;
+
+	RenumberRows();
+	RebuildEmptyState();
+	RefreshValidationStyles();
+	UpdateAddTransferButton();
+	emit changed();
+}
+
 void TrainingQueueWidget::OnRowChanged()
 {
 	RefreshValidationStyles();
-	RefreshAllVersionLabels();
+	UpdateDefaultBranchNames();
+	m_versionLabelTimer->start();
 	UpdateResetProgressButton();
+	UpdateAddTransferButton();
 	emit changed();
 }
 
@@ -310,6 +298,7 @@ void TrainingQueueWidget::OnRowDelete()
 		return;
 
 	m_rows.removeAt(idx);
+	m_rowsRearranged = true;
 	m_rowsLayout->removeWidget(row);
 	row->deleteLater();
 
@@ -317,6 +306,7 @@ void TrainingQueueWidget::OnRowDelete()
 	RebuildEmptyState();
 	RefreshValidationStyles();
 	UpdateResetProgressButton();
+	UpdateAddTransferButton();
 	emit changed();
 }
 
@@ -330,8 +320,13 @@ void TrainingQueueWidget::OnRowMoveUp()
 	if (idx <= 0)
 		return;
 
+	// The transfer row stays in slot 1.
+	if (m_rows[idx - 1]->IsTransfer())
+		return;
+
 	int newIdx = idx - 1;
 	m_rows.swapItemsAt(idx, newIdx);
+	m_rowsRearranged = true;
 	m_rowsLayout->removeWidget(row);
 	m_rowsLayout->insertWidget(newIdx, row);
 
@@ -347,11 +342,12 @@ void TrainingQueueWidget::OnRowMoveDown()
 		return;
 
 	int idx = m_rows.indexOf(row);
-	if (idx < 0 || idx >= m_rows.size() - 1)
+	if (idx < 0 || idx >= m_rows.size() - 1 || row->IsTransfer())
 		return;
 
 	int newIdx = idx + 1;
 	m_rows.swapItemsAt(idx, newIdx);
+	m_rowsRearranged = true;
 	m_rowsLayout->removeWidget(row);
 	m_rowsLayout->insertWidget(newIdx, row);
 
@@ -380,8 +376,20 @@ void TrainingQueueWidget::RenumberRows()
 	RefreshAllVersionLabels();
 }
 
+void TrainingQueueWidget::UpdateDefaultBranchNames() {
+	QString previousBranchName = "main";
+
+	for (int i = 0; i < m_rows.size(); ++i) {
+		const bool chainStart = i == 0 || m_rows[i]->ToStageSettings().startsNewChain;
+		m_rows[i]->SetDefaultBranchName(chainStart ? QString("main") : previousBranchName);
+		previousBranchName = NormalizeBranchName(QString::fromStdString(m_rows[i]->ToStageSettings().branchName));
+	}
+}
+
 void TrainingQueueWidget::RefreshAllVersionLabels()
 {
+	m_versionLabelTimer->stop();
+
 	if (m_rows.isEmpty())
 		return;
 
@@ -397,15 +405,11 @@ void TrainingQueueWidget::RefreshAllVersionLabels()
 	}
 
 	// Each row's branch name depends on its default, so the defaults are settled before the queue is planned.
-	QString previousBranchName = "main";
-	for (int i = 0; i < m_rows.size(); ++i) {
-		const bool chainStart = i == 0 || m_rows[i]->ToStageSettings().startsNewChain;
-		m_rows[i]->SetDefaultBranchName(chainStart ? QString("main") : previousBranchName);
-		m_rows[i]->SetAvailableBranchNames(knownBranches);
+	UpdateDefaultBranchNames();
 
-		const QString rowBranchName = NormalizeBranchName(QString::fromStdString(m_rows[i]->ToStageSettings().branchName));
-		AddUniqueBranchName(knownBranches, rowBranchName);
-		previousBranchName = rowBranchName;
+	for (TrainingStageRowWidget* row : m_rows) {
+		row->SetAvailableBranchNames(knownBranches);
+		AddUniqueBranchName(knownBranches, NormalizeBranchName(QString::fromStdString(row->ToStageSettings().branchName)));
 	}
 
 	const std::vector<QueuePlanEntry> plan = PlanStages(m_agentName, m_buildName, Stages());
@@ -415,26 +419,44 @@ void TrainingQueueWidget::RefreshAllVersionLabels()
 	}
 }
 
-void TrainingQueueWidget::UpdateResetProgressButton()
-{
-	const std::vector<StageSettings> stages = Stages();
-	const bool anyRecorded = std::any_of(stages.begin(), stages.end(), [](const StageSettings& stage) {
-		return !stage.createdSegmentId.empty();
+bool TrainingQueueWidget::HasRecordedProgress() const {
+	return std::any_of(m_rows.begin(), m_rows.end(), [](const TrainingStageRowWidget* row) {
+		return !row->ToStageSettings().createdSegmentId.empty();
 	});
+}
 
-	m_resetProgressButton->setEnabled(!m_readOnly && anyRecorded);
+void TrainingQueueWidget::UpdateResetProgressButton() {
+	m_resetProgressButton->setEnabled(!m_readOnly && HasRecordedProgress());
+}
+
+void TrainingQueueWidget::UpdateAddTransferButton() {
+	const bool hasTransfer = !m_rows.isEmpty() && m_rows.first()->IsTransfer();
+	const bool recorded = HasRecordedProgress();
+
+	m_addTransferButton->setVisible(!hasTransfer);
+	m_addTransferButton->setEnabled(!m_readOnly && !recorded);
+	m_addTransferButton->setToolTip(recorded ? "Reset progress before adding a transfer segment." : "");
+}
+
+TrainingStageRowWidget* TrainingQueueWidget::InsertRow(int index, const StageSettings& stage) {
+	auto* row = new TrainingStageRowWidget(this);
+	row->SetAgentName(m_agentName);
+	row->SetBuildName(m_buildName);
+	row->FromStageSettings(stage);
+	row->SetReadOnly(m_readOnly);
+
+	connect(row, &TrainingStageRowWidget::changed, this, &TrainingQueueWidget::OnRowChanged);
+	connect(row, &TrainingStageRowWidget::deleteRequested, this, &TrainingQueueWidget::OnRowDelete);
+	connect(row, &TrainingStageRowWidget::moveUpRequested, this, &TrainingQueueWidget::OnRowMoveUp);
+	connect(row, &TrainingStageRowWidget::moveDownRequested, this, &TrainingQueueWidget::OnRowMoveDown);
+
+	m_rows.insert(index, row);
+	m_rowsLayout->insertWidget(index, row);
+	return row;
 }
 
 void TrainingQueueWidget::RefreshValidationStyles()
 {
-	if (m_validationStylesSuppressed) {
-		for (auto* row : m_rows) {
-			if (row->styleSheet() == InvalidRowStyle)
-				row->setStyleSheet("");
-		}
-		return;
-	}
-
 	quint64 prevTarget = 0;
 	for (int i = 0; i < m_rows.size(); ++i) {
 		const StageSettings s = m_rows[i]->ToStageSettings();
@@ -442,19 +464,16 @@ void TrainingQueueWidget::RefreshValidationStyles()
 
 		bool isInvalid = false;
 
-		// Empty name
-		if (name.trimmed().isEmpty())
+		if (name.trimmed().isEmpty() || !m_rows[i]->HasKnownStage() || s.EffectiveTarget() == 0)
 			isInvalid = true;
 
 		// A chain start begins its own count, so its target need not exceed the previous entry's.
-		if (!isInvalid && i > 0 && !s.startsNewChain && s.targetTotalTimesteps <= prevTarget)
+		if (!isInvalid && i > 0 && !s.startsNewChain && s.EffectiveTarget() <= prevTarget)
 			isInvalid = true;
 
-		if (isInvalid)
-			m_rows[i]->setStyleSheet(InvalidRowStyle);
-		else
-			m_rows[i]->setStyleSheet("");
+		m_rows[i]->SetInvalid(isInvalid);
 
-		prevTarget = s.targetTotalTimesteps;
+		if (s.targetTotalTimesteps || s.startsNewChain)
+			prevTarget = s.targetTotalTimesteps;
 	}
 }

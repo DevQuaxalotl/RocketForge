@@ -24,7 +24,8 @@ Makes what used to be tedious tasks as simple as pressing some buttons:
   * No need to modify the core codebase to add your own bot or custom logic such as [rewards](Documentation/Features/Rewards.md)
 * New ways of defining rewards to cleanly split them into parts, and separate continuous vs event
 * Flexible options on how to train
-* We plan on making the learner more modular in the future to support a variety of different training methods
+* A modular learner: a bot's folder can bring its own [network encoder](Documentation/Features/CustomEncoders.md), [losses, policy loss or critic](Documentation/Features/TrainingAddOns.md),
+  [optimizer](Documentation/Features/CustomOptimizers.md), [simulator](Documentation/Features/CustomSimulators.md), or a whole [training algorithm](Documentation/Features/CustomAlgorithms.md)
 * Codebase has lots of comments and some [documentation](Documentation/README.md)
 * Full unit test framework to make sure you don't accidentally break something when modifying the codebase
 * Pre-setup [build configurations](CMakePresets.json) to make building different exe's easy
@@ -37,7 +38,7 @@ Makes what used to be tedious tasks as simple as pressing some buttons:
   * [Debugging tools](Documentation/Debugging.md) for seeing what your bot does and why, and [training tips](Documentation/TrainingTips.md) for your first runs
 * GUI is optional for those who don't want it or can't support it
 * [Supports CPU only](Documentation/Features/CpuOnly.md) for those without CUDA
-* [Linux](#linux) supports console training only, and is untested outside the Docker image
+* [Linux](#linux) builds the console trainer and the GUI, but it has only been tested in the Docker image and in offscreen GUI tests, never on a real Linux desktop
   * Sorry! Please help us fix this if you find issues
 
 ## Agents and Training Stages
@@ -54,17 +55,27 @@ Part of the beauty of this approach is that it allows for sharing your bot with 
 A [training stage](Documentation/Features/TrainingStages.md) is what defines how an agent learns: everything from rewards, state setters, which learning algorithm to use and its configs, etc.
 Typically, a bot has a "Training Plan" that has a parent stage for the overall training settings,
 then multiple child stages, each for a different stage of learning.
-The example agent has examples such as a ball-chase and a basic score stage.
+The example agent has two: one that trains a new policy to score, and one that shows how to tune reward weights.
 Although these stages are typically specific to a bot, there is nothing stopping a training stage from one agent being used to train a different agent,
 except for things such as the team sizes a stage trains.
 
 ## The Learner
-Currently RocketForge uses a modified version of [GigaLearn](https://github.com/ZealanL/GigaLearnCPP-Leak). It includes some fixes, optimizations, and minor additions such as
-return normalization, advantage normalization, a proto [PPG](Documentation/Concepts/PPGAlgorithm.md) implementation,
-an experimental "decomposed" critic implementation (one value head per reward), a sine-wave schedule for the entropy scale,
-[adaptive reward weights](Documentation/Features/AdaptiveRewardWeights.md), and [transfer learning](Documentation/Features/TransferLearning.md) between different architectures.
+RocketForge's learner grew from [GigaLearn](https://github.com/ZealanL/GigaLearnCPP-Leak) and has since been rebuilt.
+It trains with PPO, or with [PPG](Documentation/Concepts/PPGAlgorithm.md).
+On an NVIDIA GPU, collection and most training run as [CUDA graphs](Documentation/Concepts/Collection.md), and PPO trains in half precision.
 
-Compared to other frameworks and what people in the community are currently using to make good bots, the learner here is a bit lacking and outdated. Part of our next steps is to improve that.
+A new bot trains with these on:
+* A [goal critic](Documentation/Concepts/GoalCriticAndReachability.md), which learns value from goals alone
+* [CISPO-positive, a Fisher penalty and Wiener-filtered Adam](Documentation/Concepts/PolicyUpdates.md) in its policy updates
+
+These are there when you want them:
+* [Adaptive reward weights](Documentation/Features/AdaptiveRewardWeights.md) that tune themselves toward a target
+* [Critic ensembles, a critic with one value head per reward, and HL-Gauss value heads](Documentation/Concepts/CriticNetworks.md)
+* [Past versions and other bots as opponents](Documentation/Concepts/OpponentsAndMMR.md)
+* [Transfer learning](Documentation/Features/TransferLearning.md) between different architectures
+* [Param tests](Documentation/Features/ParamTesting.md) that compare settings on the same training chain
+
+A bot you trained with an earlier release keeps the learner defaults it started with; see [Upgrading to the new learner](Documentation/UpgradingToTheNewLearner.md).
 
 ## Requirements
 
@@ -73,18 +84,19 @@ It doesn't use the Python `rlgym`, `rlgym-sim`, or `rlgym-ppo` packages, so tuto
 
 ### Windows
 
-Windows 10 or 11, 64-bit, is the main platform and the only one that runs the GUI and the RLBot exe.
+Windows 10 or 11, 64-bit, is the main platform and the only one that runs the RLBot exe.
 
 * Visual Studio 2022 or its Build Tools, with the C++ workload
 * Python 3.9-3.12, which the build embeds, and which sends training metrics and runs the viewer
 * libtorch 2.13.0
+* Rust 1.95 or later, which builds RocketSim v3, the simulator that ExampleBot and new bots train on
+  (without it, the build has [RocketSim v2 only](Documentation/Features/SimulationEngines.md#which-engines-your-build-has))
 * Git
 * Optional:
   * An NVIDIA GPU and the CUDA 12.6 toolkit (without them, training runs on the [CPU](Documentation/Features/CpuOnly.md))
   * Qt 6.10.2, for ForgeGUI.
     Without it you still get the console trainer, which trains, debugs, analyses, and exports;
     you lose the GUI's live reward visualisation, model import, and point-and-click editing of training queues
-  * Rust 1.95 or later, for RocketSim v3 (see [Simulation engines](Documentation/Features/SimulationEngines.md))
   * Rocket League and [RLBot v5](https://rlbot.org/), to play your bot in game
 
 The [setup scripts below](#windows-quick-start) install everything except Git, CUDA and Rocket League.
@@ -92,9 +104,15 @@ The [setup scripts below](#windows-quick-start) install everything except Git, C
 ### Linux
 
 Linux builds the console trainer and the tests, with the `forge-console-linux` preset and `tools/build/build_and_test.sh`.
-That's enough to train, but there's no GUI or RLBot exe, and it has only been tested inside the [Docker training image](Documentation/RemoteTraining/RemoteTraining.md).
-It needs gcc 11 or later, CMake, Ninja, python3-dev, the CUDA 12.9 toolkit and libtorch 2.13.0+cu129 at `/opt/libtorch`
-(see the top of `build_and_test.sh`; Rust is optional, through `tools/setup/install_rust.sh`).
+That's enough to train, and it has been tested inside the [Docker training image](Documentation/RemoteTraining/RemoteTraining.md).
+There's no RLBot exe on Linux.
+
+The GUI builds with the `forge-gui-linux` preset, or `build_and_test.sh --gui`, once Qt 6 is installed
+(on Ubuntu: `sudo apt install qt6-base-dev libqt6sql6-sqlite libgl1-mesa-dev`).
+Its widget tests pass on the offscreen platform, but nobody has run the window on a real Linux desktop yet, so expect rough edges and please report them.
+Remote Sync and the "Rebuild and restart" button in the New Bot dialog need Windows PowerShell, so on Linux the first is disabled and the second is left out.
+It needs gcc 11 or later, CMake, Ninja, python3-dev, the CUDA 12.9 toolkit, libtorch 2.13.0+cu129 at `/opt/libtorch`,
+and Rust, through `tools/setup/install_rust.sh`, for RocketSim v3 (see the top of `build_and_test.sh`).
 
 ## Installation
 
@@ -125,7 +143,8 @@ Each script checks for an existing install first and asks before installing anyt
    Any VS2022 edition that already has the "Desktop development with C++" workload works instead.
 2. **Python:** `powershell -ExecutionPolicy Bypass -File .\tools\setup\install_python.ps1`
    installs Python 3.12 for the current user (no administrator rights) and `wandb` for training metrics.
-   The build embeds Python, so the configure fails without it; any Python 3.9-3.12 on PATH works instead.
+   The default trainer and GUI use Python 3.9–3.12 for W&B and the viewer.
+   For a Python-free trainer, configure with `-DROCKETFORGE_WITH_PYTHON=OFF` and train with `--no-metrics`.
    Open a new terminal afterwards so PATH includes it, and run `wandb login` once, or train with `--no-metrics`.
 3. **CUDA (NVIDIA GPU only):** install the [CUDA 12.6 toolkit](https://developer.nvidia.com/cuda-12-6-0-download-archive).
    Without an NVIDIA GPU, skip this step; the next one installs the CPU build of libtorch and training runs on the CPU.
@@ -142,7 +161,9 @@ Each script checks for an existing install first and asks before installing anyt
    installs the Qt 6.10.2 modules the GUI uses to `C:\Qt` (about 430 MB; needs Python 3.9 or later).
    With `-OutputDir <folder>`, set `QTDIR` to the printed path; the CMake configure reads it.
    Without Qt, the `forge` preset still builds the console trainer and the tests, and skips the GUI.
-6. **Rust (optional, RocketSim v3):** `powershell -ExecutionPolicy Bypass -File .\tools\setup\install_rust.ps1`
+6. **Rust:** `powershell -ExecutionPolicy Bypass -File .\tools\setup\install_rust.ps1`
+   installs the Rust toolchain (about 300 MB) that builds RocketSim v3, which ExampleBot and new bots train on.
+   Without it, the build has RocketSim v2 only, and a bot trains only with `trainingEngineVersion = 2` in its agent.
 7. **Build:** `powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -BuildGui`
    builds and tests everything, including ForgeGUI.
 

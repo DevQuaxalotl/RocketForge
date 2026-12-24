@@ -6,7 +6,8 @@ namespace RLGC {
 	namespace CommonValues {
 		// Could just use RocketSim's RLConst but I'll just copy to stay faithful
 
-		constexpr float TICK_TIME = 1 / 120.f;
+		constexpr int TICKS_PER_SECOND = 120;
+		constexpr float TICK_TIME = 1.f / TICKS_PER_SECOND;
 
 		constexpr float
 			SIDE_WALL_X = 4096,
@@ -17,6 +18,10 @@ namespace RLGC {
 			SIDE_WALL_X_HOOPS = (8900 / 3.f),
 			BACK_WALL_Y_HOOPS = 3581,
 			CEILING_Z_HOOPS = 1820,
+
+			SIDE_WALL_X_DROPSHOT = 5075,
+			BACK_WALL_Y_DROPSHOT = 4592,
+			CEILING_Z_DROPSHOT = 2024,
 
 			RAMP_HEIGHT = 256,
 
@@ -99,27 +104,31 @@ namespace RLGC {
 		};
 
 		constexpr int BOOST_LOCATIONS_AMOUNT_HOOPS = 20;
+
+		// Sorted by y, then x, to match RLBot's pad order and mirror across the center for orange.
+		// clang-format off
 		constexpr Vec BOOST_LOCATIONS_HOOPS[BOOST_LOCATIONS_AMOUNT_HOOPS] = {
-				{1536,	-1024, 64 },
-				{-1280,	-2304, 64 },
-				{0,		-2816, 64 },
-				{-1536,	-1024, 64 },
-				{1280,	-2304, 64 },
-				{-512,	  512, 64 },
-				{-1536,  1024, 64 },
-				{1536,	 1024, 64 },
-				{1280,	 2304, 64 },
-				{0,		 2816, 64 },
-				{512,	  512, 64 },
-				{512,	 -512, 64 },
-				{-512,	 -512, 64 },
-				{-1280,	 2304, 64 },
-				{-2176,		 2944, 72 },
-				{ 2176,		-2944, 72 },
-				{-2176,		-2944, 72 },
-				{-2432,			0, 72 },
-				{ 2432,			0, 72 },
-				{ 2175.99f,	 2944, 72 }
+				{-2176,    -2944, 72},
+				{ 2176,    -2944, 72},
+				{    0,    -2816, 64},
+				{-1280,    -2304, 64},
+				{ 1280,    -2304, 64},
+				{-1536,    -1024, 64},
+				{ 1536,    -1024, 64},
+				{ -512,     -512, 64},
+				{  512,     -512, 64},
+				{-2432,        0, 72},
+				{ 2432,        0, 72},
+				{ -512,      512, 64},
+				{  512,      512, 64},
+				{-1536,     1024, 64},
+				{ 1536,     1024, 64},
+				{-1280,     2304, 64},
+				{ 1280,     2304, 64},
+				{    0,     2816, 64},
+				{-2176,     2944, 72},
+				{ 2175.99f, 2944, 72}
 		};
+		// clang-format on
 	}
 }

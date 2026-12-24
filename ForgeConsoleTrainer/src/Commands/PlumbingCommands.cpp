@@ -10,8 +10,9 @@
 #include "StageQueue/SyncManifest.h"
 #include "StaticOpponents/SkillReferenceSelection.h"
 #include "Storage/BuildStorage.h"
+#include "Storage/SettingsFileLock.h"
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <cctype>
 #include <filesystem>
@@ -29,27 +30,47 @@ namespace {
 
 	const size_t MAX_DOCKER_TAG_LENGTH = 128;
 
-	/**
-	 * Never creates a missing settings file: plumbing reads settings, and only merge-segment-ids writes back an existing one.
-	 * A missing path the user named is a usage error; a missing default file means the agent has no settings yet.
-	 */
+	/** A missing path the user named is a usage error; a missing default file means the agent has no settings yet. */
+	void RequireSettingsFile(const fs::path& settingsPath, const string& agentName, bool userNamedPath) {
+		if (fs::exists(settingsPath))
+			return;
+
+		if (userNamedPath)
+			throw CliUsageError("settings file not found: " + settingsPath.string());
+
+		throw CliRuntimeError("no forge_settings.json for " + agentName + " at " + settingsPath.string());
+	}
+
+	/** Never creates a missing settings file: plumbing reads settings, and only merge-segment-ids writes back an existing one. */
 	ForgeSettings LoadExistingSettings(const fs::path& settingsPath, const string& agentName, bool userNamedPath)
 	{
-		if (!fs::exists(settingsPath)) {
-			if (userNamedPath)
-				throw CliUsageError("settings file not found: " + settingsPath.string());
-			throw CliRuntimeError("no forge_settings.json for " + agentName + " at " + settingsPath.string());
-		}
+		RequireSettingsFile(settingsPath, agentName, userNamedPath);
 
 		const ForgeSettingsLoadResult loaded = LoadForgeSettings(settingsPath);
 		if (!loaded.ok) {
 			string message = "could not load " + settingsPath.string();
-			for (const string& error : loaded.errors)
-				message += "\n  " + error;
+			for (const JsonError& error : loaded.errors)
+				message += "\n  " + error.ToString();
 			throw CliRuntimeError(message);
 		}
 
 		return loaded.value;
+	}
+
+	/** The remote copy of a settings file as the last sync left it, kept beside the local file. */
+	fs::path LastSyncedSettingsPath(const fs::path& settingsPath) {
+		const fs::path fullPath = fs::absolute(settingsPath);
+
+		return fullPath.parent_path() / ("." + fullPath.filename().string() + ".synced");
+	}
+
+	void SaveLastSyncedSettings(const fs::path& remotePath, const fs::path& settingsPath) {
+		const fs::path syncedPath = LastSyncedSettingsPath(settingsPath);
+		error_code copyError;
+		fs::copy_file(remotePath, syncedPath, fs::copy_options::overwrite_existing, copyError);
+
+		if (copyError)
+			throw CliRuntimeError("failed to write " + syncedPath.string() + ": " + copyError.message());
 	}
 
 	/** Valid Docker image tag: [A-Za-z0-9_][A-Za-z0-9_.-]*, at most 128 characters. */
@@ -142,16 +163,27 @@ namespace {
 		return 0;
 	}
 
+	const pair<const char*, SyncManifestScope> MANIFEST_SCOPE_OPTIONS[] = {
+		{"--metadata-only", SyncManifestScope::MetadataOnly},
+		{"--temp-checkpoints", SyncManifestScope::TempCheckpoints},
+		{"--unsaved-autosaves", SyncManifestScope::UnsavedAutosaves},
+	};
+
 	int RunSyncManifestCommand(const CliArgs& args)
 	{
-		if (args.Has("--metadata-only") && args.Has("--temp-checkpoints"))
-			throw CliUsageError("--metadata-only and --temp-checkpoints are mutually exclusive");
-
 		SyncManifestScope scope = SyncManifestScope::Full;
-		if (args.Has("--metadata-only"))
-			scope = SyncManifestScope::MetadataOnly;
-		else if (args.Has("--temp-checkpoints"))
-			scope = SyncManifestScope::TempCheckpoints;
+		int scopeCount = 0;
+
+		for (const auto& [option, optionScope] : MANIFEST_SCOPE_OPTIONS) {
+			if (!args.Has(option))
+				continue;
+
+			scope = optionScope;
+			++scopeCount;
+		}
+
+		if (scopeCount > 1)
+			throw CliUsageError("--metadata-only, --temp-checkpoints and --unsaved-autosaves are mutually exclusive");
 
 		// --file is the copy to read (often a pulled remote one); the manifest always lists the preset's own file.
 		const bool allowPresetWithFile = true;
@@ -180,7 +212,8 @@ namespace {
 
 		SyncManifestContext context;
 		context.modelsRel = ResolveAgentModelsRelativePath(agentName);
-		context.settingsRel = PresetSettingsRelativePath(agentName, presetName);
+		if (!args.Has("--no-settings"))
+			context.settingsRel = PresetSettingsRelativePath(agentName, presetName);
 		context.staticOpponentGlobs = ListOpponentModelSyncPaths(agentName, buildName);
 
 		const SyncManifest manifest = BuildSyncManifest(settings, storage, inspect, context);
@@ -201,17 +234,52 @@ namespace {
 		PrintResolved(cerr, { { "agent", agentName }, { "preset", ResolvedPresetLabel(args, agentName) }, { "settings", localPath.string() } });
 
 		const bool fromIsUserNamed = true;
-		ForgeSettings local = LoadExistingSettings(localPath, agentName, args.Get("--file").has_value());
-		const ForgeSettings remote = LoadExistingSettings(fs::path(*from), agentName, fromIsUserNamed);
+		const fs::path remotePath = *from;
+		const ForgeSettings remote = LoadExistingSettings(remotePath, agentName, fromIsUserNamed);
 
-		const int updated = MergeRecordedSegmentIds(local, remote);
-		if (updated > 0) {
+		if (args.Has("--mark-synced")) {
+			SaveLastSyncedSettings(remotePath, localPath);
+			return 0;
+		}
+
+		const bool localIsUserNamed = args.Get("--file").has_value();
+		RequireSettingsFile(localPath, agentName, localIsUserNamed);
+		const SettingsFileLock lock(localPath); // A run writes the whole file as it records progress, which would undo this merge.
+		ForgeSettings local = LoadExistingSettings(localPath, agentName, localIsUserNamed);
+
+		const ForgeSettingsLoadResult lastSynced = LoadForgeSettings(LastSyncedSettingsPath(localPath));
+		const RecordedProgressMerge merge = MergeRecordedSegmentIds(local, remote, lastSynced.ok ? &lastSynced.value : nullptr);
+
+		if (merge.updated > 0) {
 			string saveError;
-			if (!GGL::JsonSaveToFile(local, localPath, &saveError))
+			if (!RocketForge::JsonSaveToFile(local, localPath, &saveError))
 				throw CliRuntimeError("failed to save " + localPath.string() + ": " + saveError);
 		}
 
-		cout << "Adopted " << updated << " recorded segment id(s) into " << localPath.string() << "\n";
+		// After the save: a merge cut off in between is then repeated, which changes nothing.
+		SaveLastSyncedSettings(remotePath, localPath);
+		cout << "Adopted " << merge.updated << " recorded progress change(s) into " << localPath.string() << "\n";
+
+		const string buildName = BuildNameOrDefault(remote);
+		const BuildStorage storage(ResolveAgentModelsFolder(agentName), buildName);
+		string missing;
+
+		for (const string& id : merge.adoptedSegmentIds) {
+			if (!storage.LoadSegmentById(id).has_value())
+				missing += " " + id;
+		}
+
+		if (!missing.empty())
+			cout << "Not on this machine yet:" << missing << ". Pull before you train this preset here.\n";
+
+		if (!merge.unplacedSegmentIds.empty()) {
+			cout << "Not adopted:";
+
+			for (const string& id : merge.unplacedSegmentIds)
+				cout << " " << id;
+
+			cout << " (build " << buildName << "). No local entry clearly matches, or it recorded another segment since the last sync.\n";
+		}
 
 		return 0;
 	}
@@ -253,7 +321,8 @@ namespace {
 		"\n"
 		"Prints an rclone filter list on stdout of the files a preset's run needs (for push, pull and pod seed):\n"
 		"the preset's own settings file, build and segment metadata, every segment of the stage queue\n"
-		"or of every param-test arm (skipped arms included), their pools, and the static opponents.\n"
+		"or of every param-test arm (skipped arms included), their pools, the static opponents,\n"
+		"and each transfer stage's teacher checkpoint.\n"
 		"\n"
 		"Options:\n"
 		"  --agent <name>        Agent (default: the GUI-selected agent, else example-agent)\n"
@@ -263,7 +332,9 @@ namespace {
 		"                        Combines with --preset, unlike every other command: the list still names the preset's file,\n"
 		"                        and --preset is checked as a name only, since that file is not read\n"
 		"  --metadata-only       List only build and segment metadata\n"
-		"  --temp-checkpoints    List only the queue segments' autosaves (temp_checkpoints/)\n";
+		"  --temp-checkpoints    List only the queue segments' autosaves (temp_checkpoints/)\n"
+		"  --unsaved-autosaves   List only the newest autosave of each queue segment whose last saved checkpoint is older\n"
+		"  --no-settings         Leave the preset's settings file out of the list\n";
 
 	const char* const MERGE_SEGMENT_IDS_USAGE =
 		"Usage: ForgeConsoleTrainer merge-segment-ids --from <path> [options]\n"
@@ -271,14 +342,19 @@ namespace {
 		"Copies the segment ids recorded in another copy of a preset's settings (a remote run's)\n"
 		"into the local preset's settings file, keeping every other local edit.\n"
 		"A queue adopts ids entry by entry; a param test adopts each arm's ids and skipped flag by arm name.\n"
-		"A queue and a param test adopt nothing from each other.\n"
+		"Entries that the other copy's run finished start over, as they do when a run finishes here.\n"
+		"Only progress recorded since the last sync is adopted, so progress reset here stays reset;\n"
+		"the first merge into a file has no last sync and adopts everything the other copy recorded.\n"
+		"Lists the recorded segments that no local entry clearly matches.\n"
+		"A queue and a param test adopt nothing from each other, nor do files that name different builds.\n"
+		"Fails while a training run is using the local file.\n"
 		"\n"
 		"Options:\n"
 		"  --from <path>     Settings file whose recorded segment ids are adopted (required)\n"
+		"  --mark-synced     Adopt nothing; only remember --from as the copy last synced, such as after uploading it\n"
 		"  --agent <name>    Agent (default: the GUI-selected agent, else example-agent)\n"
 		"  --file <path>     Local settings file to update instead of the preset's\n"
 		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n";
-
 }
 
 vector<CliCommand> RocketForge::Cli::PlumbingCommands()
@@ -315,7 +391,7 @@ vector<CliCommand> RocketForge::Cli::PlumbingCommands()
 	syncManifest.summary = "Prints an rclone filter list of the files a preset's run needs (for push/pull/seed)";
 	syncManifest.usage = SYNC_MANIFEST_USAGE;
 	syncManifest.options.valueOptions = { "--agent", "--build", "--file", "--preset" };
-	syncManifest.options.switches = { "--metadata-only", "--temp-checkpoints" };
+	syncManifest.options.switches = {"--metadata-only", "--temp-checkpoints", "--unsaved-autosaves", "--no-settings"};
 	syncManifest.run = RunSyncManifestCommand;
 
 	CliCommand mergeSegmentIds;
@@ -324,6 +400,7 @@ vector<CliCommand> RocketForge::Cli::PlumbingCommands()
 	mergeSegmentIds.summary = "Copies the segment ids recorded in another settings file (--from) into the local preset's file";
 	mergeSegmentIds.usage = MERGE_SEGMENT_IDS_USAGE;
 	mergeSegmentIds.options.valueOptions = { "--agent", "--file", "--preset", "--from" };
+	mergeSegmentIds.options.switches = {"--mark-synced"};
 	mergeSegmentIds.run = RunMergeSegmentIdsCommand;
 
 	return { modelsPath, settingsPath, buildInfo, syncManifest, mergeSegmentIds };

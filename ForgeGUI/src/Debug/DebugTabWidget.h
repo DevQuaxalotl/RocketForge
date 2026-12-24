@@ -37,6 +37,12 @@ public:
     /** Reload the build/segment lists for the current agent (called when the tab is shown). */
     void RefreshLists();
 
+    /** Saves an edit that is still waiting for the auto-save. */
+    void FlushPendingSave();
+
+    /** Shows what the agent's settings file holds. Call FlushPendingSave first to keep a pending edit. */
+    void ReloadSettings();
+
     /** Switch to the training agent unless a debug run holds the selection. */
     void FollowTrainingAgent(const QString& agentName);
 
@@ -69,6 +75,8 @@ private slots:
     void OnStopClicked();
 
 private:
+    friend class TrainingDashboardTests;
+
     void LoadForAgent(const QString& agentName);
     void SaveCurrent();
     void RefreshStageCombo();

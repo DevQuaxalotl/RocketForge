@@ -1,6 +1,6 @@
 #include "AgentComboBox.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <Settings/ForgeSettings.h>
 
 #include <QSignalBlocker>

@@ -2,15 +2,13 @@
 
 #include "MainWindow/DashboardFormatting.h"
 #include "MainWindow/MetricCardLayout.h"
-#include "MainWindow/TrainingStartPreflight.h"
 
 #include <AgentModelPaths.h>
+#include <StageQueue/StageQueueRunner.h>
 #include <Storage/BuildStorage.h>
+#include <RocketForgeInference/Networks/ModelNames.h>
 
-#include <QFile>
 #include <QGridLayout>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QLabel>
 #include <QRegularExpression>
 #include <QSizePolicy>
@@ -28,7 +26,6 @@ namespace
     constexpr const char* OverallSkillMode = "Overall";
     constexpr const char* NextSkillTestRow = "Next Test";
     constexpr const char* LastSkillTestRow = "Prev Time";
-    constexpr const char* RunningStatsFileName = "RUNNING_STATS.json";
 
     bool IsHiddenSkillRatingMode(const QString& mode)
     {
@@ -90,7 +87,7 @@ namespace
         if (root.empty() || !std::filesystem::exists(root, fileError))
             return std::nullopt;
 
-        if (std::filesystem::exists(root / RunningStatsFileName, fileError))
+        if (std::filesystem::exists(root / RocketForge::RUNNING_STATS_FILE_NAME, fileError))
             return root;
 
         int64_t highestTimesteps = -1;
@@ -116,31 +113,6 @@ namespace
         if (highestTimesteps < 0)
             return std::nullopt;
         return latest;
-    }
-
-    QMap<QString, double> ReadSkillRatingBaselines(const std::filesystem::path& checkpointFolder)
-    {
-        QMap<QString, double> baselines;
-        QFile file(QString::fromStdString((checkpointFolder / RunningStatsFileName).string()));
-
-        if (!file.open(QIODevice::ReadOnly))
-            return baselines;
-
-        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
-
-        if (!doc.isObject())
-            return baselines;
-
-        const QJsonObject ratings = doc.object().value("skill_ratings").toObject();
-
-        for (auto it = ratings.begin(); it != ratings.end(); ++it) {
-            const QJsonObject estimate = it.value().toObject();
-            const QJsonValue mu = estimate.value("mu");
-            if (mu.isDouble() && std::isfinite(mu.toDouble()))
-                baselines.insert(it.key(), mu.toDouble());
-        }
-
-        return baselines;
     }
 }
 
@@ -203,30 +175,20 @@ void SkillRatingsPanel::SeedFromTrainingStart(const ForgeSettings& settings)
         return;
 
     BuildStorage storage(ResolveAgentModelsFolder(settings.agentName), settings.buildName);
-    ForgeSettings resolvedSettings = settings;
-    PrepareSettingsForQueuePreflight(resolvedSettings, storage);
-    const SegmentInspector inspector = MakePreflightInspector(storage);
 
-    for (size_t i = 0; i < resolvedSettings.stages.size(); ++i) {
-        const StageAction action = DecideAction(resolvedSettings, i, inspector);
-
-        if (action.kind == ActionKind::Skip)
+    for (const QueueCheckpoint& checkpoint : ResolveQueueCheckpoints(settings, storage)) {
+        if (checkpoint.kind == ActionKind::Skip)
             continue;
 
-        std::string sourceSegmentId;
-        if (action.kind == ActionKind::Continue)
-            sourceSegmentId = action.continueSegmentId;
-        else if (!action.startNewSourceSegmentId.empty())
-            sourceSegmentId = action.startNewSourceSegmentId;
-        else
+        if (checkpoint.segmentId.empty())
             return;
 
-        std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(sourceSegmentId);
+        std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(checkpoint.segmentId);
 
         if (!segment.has_value())
             return;
 
-        if (action.kind == ActionKind::Continue) {
+        if (checkpoint.kind == ActionKind::Continue) {
             SeedFromSegment(storage, *segment);
             return;
         }
@@ -249,17 +211,10 @@ void SkillRatingsPanel::SeedFromCheckpointRoot(const QString& checkpointRootText
     if (!checkpointFolder.has_value())
         return;
 
-    const QMap<QString, double> baselines = ReadSkillRatingBaselines(checkpointFolder.value());
-
-    if (baselines.isEmpty())
-        return;
-
-    for (auto it = baselines.cbegin(); it != baselines.cend(); ++it) {
-        if (IsHiddenSkillRatingMode(it.key()))
-            continue;
-
-        if (updateDisplayedRatings && !m_currentRatings.contains(it.key()))
-            UpdateRating(it.key(), QString::number(it.value(), 'f', 6));
+    for (const auto& [name, rating] : BuildStorage::ReadCheckpointSkillMeans(*checkpointFolder)) {
+        const QString mode = QString::fromStdString(name);
+        if (!IsHiddenSkillRatingMode(mode) && updateDisplayedRatings && !m_currentRatings.contains(mode))
+            UpdateRating(mode, QString::number(rating, 'f', 6));
     }
 }
 

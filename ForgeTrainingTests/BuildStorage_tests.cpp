@@ -1,8 +1,12 @@
 #include <gtest/gtest.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
+#include <RocketForgeLearner/Ratings/MmrScale.h>
+#include <RocketForgeLearner/Ratings/StoredSkillRatings.h>
 
 #include "TestSupport.h"
 
 #include "Storage/BuildStorage.h"
+#include "Storage/SettingsFileLock.h"
 #include "Storage/TrainingBuildLock.h"
 
 #include <algorithm>
@@ -11,6 +15,7 @@
 #include <future>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <thread>
 #ifdef ROCKETFORGE_TESTS_HAVE_QT
@@ -40,6 +45,98 @@ TEST(BuildStorage, UsesBuildNameDirectlyUnderModels)
 	ASSERT_EQ(storage.StaticOpponentsPath(), (root / "V2" / "static_opponents.json").make_preferred());
 
 	fs::remove_all(root);
+}
+
+TEST(BuildStorage, RecentOpponentsFollowOnlyTheSelectedAncestryWithoutReconcilingTheBuild)
+{
+	BuildStorage storage(TempBuildStorageRoot("recent-policy-lineage"), "V1");
+	auto save = [&](const std::string& id, const std::string& parent) {
+		TrainingSegmentMetadata segment;
+		segment.segmentId = id;
+		segment.parentSegmentId = parent;
+		segment.folderName = storage.MakeSegmentFolderName(id, "stage");
+		storage.SaveSegment(segment);
+	};
+	save("v1.02", "v1.01");
+	save("v1.01", "v1.00");
+	save("v2.00", "v1.00");
+	const std::vector<std::string> chain = { "v1.02", "v1.01", "v1.00" };
+	EXPECT_EQ(storage.RecentPolicyVersionSourceIds("v1.02"), chain);
+	const std::string folder = storage.MakeSegmentFolderName("v1.02", "stage");
+	EXPECT_EQ(storage.RecentPolicyVersionSourceIds("", folder), chain);
+	EXPECT_EQ(storage.RecentPolicyVersionSourceIds("v2.00", folder), chain);
+	EXPECT_TRUE(storage.RecentPolicyVersionSourceIds("", "unknown").empty());
+	EXPECT_FALSE(fs::exists(storage.BuildMetadataPath()));
+
+	save("v1.00", "v1.02");
+	EXPECT_EQ(storage.RecentPolicyVersionSourceIds("v1.02"), chain);
+}
+
+// The converter backs up the files it changes, so nothing may change them before it runs.
+TEST(BuildStorage, ListingLeavesUnconvertedSavesAsTheyAre) {
+	const fs::path modelsRoot = TempBuildStorageRoot("unconverted") / "Models";
+	const fs::path segmentRoot = modelsRoot / "V1" / "segments" / "v1.00_stage";
+	fs::create_directories(segmentRoot / "checkpoints" / "2000");
+	std::ofstream(segmentRoot / "checkpoints" / "2000" / "POLICY.lt") << "policy";
+
+	// Listing would correct the checkpoint list, the end timestep, the build's totals and the registry.
+	const std::map<fs::path, std::string> files = {
+		{segmentRoot / "segment.json", R"({"segment_id": "v1.00", "folder_name": "v1.00_stage", "end_timestep": 1000})"},
+		{modelsRoot / "V1" / "build.json", R"({"build_name": "V1", "folder_name": "V1", "active_segment_id": "v1.00"})"},
+		{modelsRoot / "builds.json", R"({"builds": [{"build_name": "V1", "folder_name": "V1"}]})"},
+	};
+	for (const auto& [path, text] : files)
+		std::ofstream(path, std::ios::binary) << text;
+
+	const BuildStorage storage(modelsRoot, "V1");
+
+	const auto listCorrectly = [&] {
+		const std::vector<BuildSummary> builds = storage.ListBuilds();
+		ASSERT_EQ(builds.size(), 1u);
+		EXPECT_EQ(builds[0].buildName, "V1");
+
+		const std::vector<TrainingSegmentMetadata> segments = storage.ListSegments();
+		ASSERT_EQ(segments.size(), 1u);
+		EXPECT_EQ(segments[0].endTimestep, 2000u);
+	};
+
+	const auto textOf = [](const fs::path& path) {
+		std::ifstream file(path, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(file), {});
+	};
+
+	listCorrectly();
+	for (const auto& [path, text] : files)
+		EXPECT_EQ(textOf(path), text) << path;
+
+	RocketForge::WriteSaveFormatMarker(modelsRoot);
+	listCorrectly();
+	EXPECT_NE(textOf(segmentRoot / "segment.json"), files.at(segmentRoot / "segment.json")) << "converted saves are tidied";
+}
+
+TEST(BuildStorage, UnsavedSegmentFollowsItsParentsAncestry)
+{
+	BuildStorage storage(TempBuildStorageRoot("recent-policy-unsaved"), "V1");
+	TrainingSegmentMetadata parent;
+	parent.segmentId = "v1.01";
+	parent.parentSegmentId = "v1.00";
+	parent.folderName = storage.MakeSegmentFolderName(parent.segmentId, "stage");
+	storage.SaveSegment(parent);
+
+	// A new segment is configured for training before its metadata is saved.
+	TrainingSegmentMetadata child;
+	child.segmentId = "v1.02";
+	child.parentSegmentId = "v1.01";
+	child.folderName = storage.MakeSegmentFolderName(child.segmentId, "stage");
+	const std::vector<std::string> chain = { "v1.02", "v1.01", "v1.00" };
+	EXPECT_EQ(storage.RecentPolicyVersionSourceIds(child), chain);
+
+	storage.SaveSegment(child);
+	EXPECT_EQ(storage.RecentPolicyVersionSourceIds(child), chain);
+
+	TrainingSegmentMetadata root;
+	root.segmentId = "v2.00";
+	EXPECT_EQ(storage.RecentPolicyVersionSourceIds(root), std::vector<std::string>{ "v2.00" });
 }
 
 TEST(BuildStorage, SkillReferencesPathIsInBuildFolder)
@@ -105,31 +202,6 @@ TEST(BuildStorage, BlankBranchNameLoadsAsMain)
 	fs::remove_all(root);
 }
 
-TEST(BuildStorage, LoadsLegacyLastTrainedAtFromUpdatedAt)
-{
-	fs::path root = TempBuildStorageRoot("legacy_last_trained");
-	BuildStorage storage(root, "V1");
-	fs::path segmentRoot = storage.SegmentRoot("v1.00_starter");
-	fs::create_directories(segmentRoot);
-
-	std::ofstream out(segmentRoot / BuildStorage::SEGMENT_FILE_NAME);
-	out << R"({
-		"schema_version": 1,
-		"segment_id": "v1.00",
-		"folder_name": "v1.00_starter",
-		"build_name": "V1",
-		"stage_name": "starter",
-		"updated_at": "20260101-010203"
-	})";
-	out.close();
-
-	std::optional<TrainingSegmentMetadata> loaded = storage.LoadSegmentById("v1.00");
-	ASSERT_TRUE(loaded.has_value());
-	ASSERT_EQ(loaded->lastTrainedAt, std::string("20260101-010203"));
-
-	fs::remove_all(root);
-}
-
 TEST(BuildStorage, LoadsBlankLastTrainedAtAsBlank)
 {
 	fs::path root = TempBuildStorageRoot("blank_last_trained");
@@ -148,16 +220,16 @@ TEST(BuildStorage, LoadsBlankLastTrainedAtAsBlank)
 	fs::remove_all(root);
 }
 
-TEST(BuildStorage, RefreshCheckpointsKeepsSourceStartTimestep)
-{
+TEST(BuildStorage, RefreshCheckpointsKeepsTheStartTimestep) {
 	fs::path root = TempBuildStorageRoot("checkpoints");
 	BuildStorage storage(root, "V1");
 	TrainingSegmentMetadata segment = {};
 	segment.segmentId = "v1.00";
 	segment.folderName = storage.MakeSegmentFolderName(segment.segmentId, "starter");
 	segment.sourceCheckpointPath = "segments/v0.99_starter/checkpoints/1000";
-	fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "1500");
-	fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "2000");
+	segment.startTimestep = 1000;
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "1500");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "2000");
 
 	storage.RefreshSegmentCheckpoints(segment);
 	ASSERT_EQ(segment.startTimestep, uint64_t(1000));
@@ -175,7 +247,7 @@ TEST(BuildStorage, RefreshCheckpointsMarksLastTrainedOnlyWhenTraining)
 	segment.segmentId = "v1.00";
 	segment.folderName = storage.MakeSegmentFolderName(segment.segmentId, "starter");
 	segment.lastTrainedAt = "20260101-000000";
-	fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "1000");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "1000");
 
 	storage.RefreshSegmentCheckpoints(segment);
 	ASSERT_EQ(segment.lastTrainedAt, std::string("20260101-000000"));
@@ -293,8 +365,9 @@ TEST(BuildStorage, ListBuildsDiscoversDirectSegmentBuildAndRepairsMetadata)
 {
 	fs::path root = TempBuildStorageRoot("discover_direct_segment");
 	fs::path segmentRoot = root / "Quax" / "v1.04_late_ground_stage";
-	fs::create_directories(segmentRoot / "checkpoints" / "100");
-	fs::create_directories(segmentRoot / "checkpoints" / "200");
+	RocketForge::WriteSaveFormatMarker(root);
+	RocketForgeTests::MakeCheckpointFolder(segmentRoot / "checkpoints" / "100");
+	RocketForgeTests::MakeCheckpointFolder(segmentRoot / "checkpoints" / "200");
 
 	std::ofstream out(segmentRoot / BuildStorage::SEGMENT_FILE_NAME);
 	out << R"({
@@ -304,6 +377,7 @@ TEST(BuildStorage, ListBuildsDiscoversDirectSegmentBuildAndRepairsMetadata)
 		"build_name": "Main6M",
 		"stage_name": "late-ground-stage",
 		"updated_at": "20260101-010101",
+		"last_trained_at": "20260101-010101",
 		"end_timestep": 100,
 		"checkpoints": [
 			{
@@ -342,6 +416,56 @@ TEST(BuildStorage, ListBuildsDiscoversDirectSegmentBuildAndRepairsMetadata)
 	ASSERT_EQ(loaded->checkpoints.back().path, std::string("segments/v1.04_late_ground_stage/checkpoints/200"));
 
 	fs::remove_all(root);
+}
+
+TEST(BuildStorage, CopiedBuildFolderTakesItsFoldersName) {
+	const fs::path root = TempBuildStorageRoot("copied_build");
+	const BuildStorage original(root, "Main");
+	original.EnsureBuildExists();
+
+	TrainingSegmentMetadata segment;
+	segment.segmentId = "v1.00";
+	segment.folderName = original.MakeSegmentFolderName(segment.segmentId, "starter");
+	segment.buildName = "Main";
+	segment.stageName = "starter";
+	original.SaveSegment(segment);
+
+	const std::string copyName = "Main - Copy";
+	fs::copy(original.BuildRoot(), root / copyName, fs::copy_options::recursive);
+
+	const std::vector<std::string> expected = {"Main", copyName};
+
+	for (const char* listing : {"first", "second"}) {
+		SCOPED_TRACE(listing);
+		std::vector<std::string> names;
+		for (const BuildSummary& build : original.ListBuilds())
+			names.push_back(build.buildName);
+		EXPECT_EQ(names, expected);
+	}
+
+	std::ifstream registryFile(original.BuildRegistryPath());
+	EXPECT_EQ(nlohmann::json::parse(registryFile).at("builds").size(), expected.size());
+
+	const BuildStorage copy(root, copyName);
+	EXPECT_EQ(copy.BuildRoot().filename(), copyName);
+	EXPECT_EQ(copy.LoadBuild().buildName, copyName);
+	EXPECT_EQ(copy.LoadSegmentById("v1.00")->buildName, copyName);
+	EXPECT_EQ(original.LoadBuild().buildName, "Main");
+	EXPECT_EQ(original.LoadSegmentById("v1.00")->buildName, "Main");
+}
+
+TEST(BuildStorage, RepeatedRegistryRowsAreRemoved) {
+	const fs::path root = TempBuildStorageRoot("repeated_rows");
+	const BuildStorage storage(root, "Main");
+	storage.EnsureBuildExists();
+
+	const std::vector<BuildSummary> builds = storage.ListBuilds();
+	ASSERT_EQ(builds.size(), 1u);
+	storage.SaveBuilds({builds[0], builds[0], builds[0]});
+
+	EXPECT_EQ(storage.ListBuilds().size(), 1u);
+	std::ifstream registryFile(storage.BuildRegistryPath());
+	EXPECT_EQ(nlohmann::json::parse(registryFile).at("builds").size(), 1u);
 }
 
 TEST(BuildStorage, ListBuildsPrunesDeletedBuildRegistryEntries)
@@ -423,8 +547,7 @@ TEST(BuildStorage, SaveFailureNamesTheOsReason)
 }
 #endif
 
-TEST(BuildStorage, SegmentMetadataSerializeMatchesLegacyShape)
-{
+TEST(BuildStorage, SegmentMetadataSerializeShape) {
 	using namespace RocketForgeTraining;
 
 	TrainingSegmentMetadata segment = {};
@@ -442,43 +565,19 @@ TEST(BuildStorage, SegmentMetadataSerializeMatchesLegacyShape)
 	segment.checkpoints.push_back({ 1000, "checkpoints/1000" });
 
 	nlohmann::json j;
-	GGL::JsonSave(segment, j);
+	RocketForge::JsonSave(segment, j);
 
 	ASSERT_EQ(j["segment_id"].get<std::string>(), "v2.3");
-	ASSERT_EQ(j["segment_revision"].get<std::string>(), "v2.3");   // written under BOTH keys
+	ASSERT_FALSE(j.contains("segment_revision"));
 	ASSERT_TRUE(j["parent_segment_id"].is_null());
 	ASSERT_EQ(j["wandb"]["project"].get<std::string>(), "rocket");
 	ASSERT_EQ(j["checkpoints"][0]["timesteps"].get<uint64_t>(), 1000ull);
 
-	// last_trained_at is always written on save; erase it to exercise the load-time fallback.
-	j.erase("last_trained_at");
-
 	TrainingSegmentMetadata loaded = {};
-	std::vector<std::string> errors = GGL::JsonLoad(j, loaded);
+	std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(j, loaded);
 	ASSERT_TRUE(errors.empty());
 	ASSERT_EQ(loaded.segmentId, "v2.3");
-	ASSERT_EQ(loaded.lastTrainedAt, segment.updatedAt);   // missing last_trained_at falls back to updated_at
 	ASSERT_EQ(loaded.wandbRunId, "abc");
-}
-
-TEST(BuildStorage, SegmentRevisionOnlyFileStillLoads)
-{
-	using namespace RocketForgeTraining;
-
-	nlohmann::json j = { { "segment_revision", "v1.0" } };
-	TrainingSegmentMetadata loaded = {};
-	GGL::JsonLoad(j, loaded);
-	ASSERT_EQ(loaded.segmentId, "v1.0");
-}
-
-TEST(BuildStorage, SegmentIdPresentButEmptyFallsBackToSegmentRevision)
-{
-	using namespace RocketForgeTraining;
-
-	nlohmann::json j = { { "segment_id", "" }, { "segment_revision", "v1.0" } };
-	TrainingSegmentMetadata loaded = {};
-	GGL::JsonLoad(j, loaded);
-	ASSERT_EQ(loaded.segmentId, "v1.0");
 }
 
 TEST(BuildStorage, ListSegmentsRepairsMissingActiveSegment)
@@ -526,7 +625,7 @@ TEST(BuildStorage, ListSegmentsRepairsMissingActiveSegment)
 namespace {
 	void MakeCheckpointFolder(const fs::path& root, uint64_t timesteps)
 	{
-		fs::create_directories(root / std::to_string(timesteps));
+		RocketForgeTests::MakeCheckpointFolder(root / std::to_string(timesteps));
 	}
 }
 
@@ -753,7 +852,7 @@ TEST(BuildStorage, InitialSkillBaselineAppliesOnlyBeforeScratchTraining)
 	ASSERT_TRUE(storage.ResolveSegmentSkillStartRatings(segment, initialMu).empty());
 
 	segment.endTimestep = 0;
-	fs::create_directories(storage.SegmentTempCheckpointsRoot(segment.folderName) / "500");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentTempCheckpointsRoot(segment.folderName) / "500");
 	ASSERT_TRUE(storage.ResolveSegmentSkillStartRatings(segment, initialMu).empty());
 
 	fs::remove_all(root);
@@ -763,17 +862,90 @@ TEST(BuildStorage, SkillBaselineInvalidValuesRemainUnknown)
 {
 	TrainingSegmentMetadata segment;
 	nlohmann::json document = {{"skill_start_ratings", {{"1v1", 123.5}, {"2v2", "invalid"}, {"3v3", nullptr}}}};
-	GGL::JsonLoad(document, segment);
+	RocketForge::JsonLoad(document, segment);
 	ASSERT_EQ(segment.skillStartRatings.size(), 1u);
 	ASSERT_EQ(segment.skillStartRatings.at("1v1"), 123.5);
 
 	nlohmann::json saved;
-	GGL::JsonSave(segment, saved);
+	RocketForge::JsonSave(segment, saved);
 	ASSERT_EQ(saved["skill_start_ratings"].size(), 1u);
 
 	TrainingSegmentMetadata legacy;
-	GGL::JsonLoad(nlohmann::json::object(), legacy);
+	RocketForge::JsonLoad(nlohmann::json::object(), legacy);
 	ASSERT_TRUE(legacy.skillStartRatings.empty());
+}
+
+TEST(BuildStorage, RatingsSavedWithoutAScaleStayWithoutOne) {
+	TrainingSegmentMetadata segment;
+	RocketForge::JsonLoad({{"skill_start_ratings", {{"1v1", 1000.0}}}}, segment);
+	segment.notes = "edited before the conversion";
+
+	nlohmann::json saved;
+	RocketForge::JsonSave(segment, saved);
+	EXPECT_EQ(saved["skill_start_ratings"]["1v1"], 1000.0);
+	EXPECT_FALSE(saved.contains(RocketForge::MMR_SCALE_KEY));
+
+	// Ratings this build sets itself are on its own scale.
+	TrainingSegmentMetadata unrated;
+	RocketForge::JsonLoad(nlohmann::json::object(), unrated);
+	unrated.skillStartRatings = {{"1v1", 1000.0}};
+	RocketForge::JsonSave(unrated, saved);
+	EXPECT_EQ(saved[RocketForge::MMR_SCALE_KEY], RocketForge::MMR_SCALE_VERSION);
+}
+
+TEST(BuildStorage, UnknownRatingScaleSkipsTheRatingsAndKeepsTheSegment) {
+	const fs::path root = TempBuildStorageRoot("skill_unknown_scale");
+	BuildStorage storage(root, "Learning");
+
+	for (const std::string& id : {std::string("v1.00"), std::string("v1.01")}) {
+		TrainingSegmentMetadata segment;
+		segment.segmentId = id;
+		segment.folderName = id + "_starter";
+		segment.skillStartRatings = {{"1v1", 500.0}};
+		storage.SaveSegment(segment);
+	}
+
+	// A newer build's scale version must not hide the build's other segments, or this one.
+	const fs::path newerFile = storage.SegmentRoot("v1.01_starter") / BuildStorage::SEGMENT_FILE_NAME;
+	nlohmann::json newer = nlohmann::json::parse(std::ifstream(newerFile));
+	newer[RocketForge::MMR_SCALE_KEY] = 3;
+	std::ofstream(newerFile) << newer.dump();
+
+	const fs::path checkpoint = storage.SegmentTempCheckpointsRoot("v1.01_starter") / "500";
+	fs::create_directories(checkpoint);
+	std::ofstream(checkpoint / "RUNNING_STATS.json") << R"({"mmr_scale_version":"2","skill_ratings":{"1v1":{"mu":2400}}})";
+
+	const std::vector<TrainingSegmentMetadata> segments = storage.ListSegments();
+	ASSERT_EQ(segments.size(), 2u);
+
+	for (const TrainingSegmentMetadata& segment : segments) {
+		SCOPED_TRACE(segment.segmentId);
+		if (segment.segmentId == "v1.01")
+			ASSERT_TRUE(segment.skillStartRatings.empty());
+		else
+			ASSERT_EQ(segment.skillStartRatings.at("1v1"), 500.0);
+	}
+
+	ASSERT_TRUE(BuildStorage::ReadCheckpointSkillMeans(checkpoint).empty());
+
+	fs::remove_all(root);
+}
+
+TEST(StoredSkillRatings, AverageCheckpointSkillRatingSkipsPriorsAndAnUnknownScale) {
+	const RocketForge::SkillTrackerConfig defaults;
+
+	// The untouched 2v2 prior isn't a measured rating.
+	const nlohmann::json ratings = {
+		{"1v1", {{"mu", 100.0}, {"sigma", 50.0}}},
+		{"2v2", {{"mu", defaults.initialMu}, {"sigma", defaults.initialSigma}}}
+	};
+	nlohmann::json stats = {{"skill_ratings", ratings}};
+	const std::optional<double> average = RocketForge::AverageCheckpointSkillRating(stats, "stats");
+	ASSERT_TRUE(average.has_value());
+	ASSERT_NEAR(*average, 100.0, 1e-6);
+
+	stats[RocketForge::MMR_SCALE_KEY] = 3;
+	ASSERT_FALSE(RocketForge::AverageCheckpointSkillRating(stats, "newer stats").has_value());
 }
 
 TEST(BuildStorage, RecordSavedCheckpointUpdatesOnlyKnownSegment)
@@ -810,7 +982,7 @@ TEST(BuildStorage, RecordSavedCheckpointUpdatesOnlyKnownSegment)
 	beforeIn.close();
 
 	// If a save scans history, this deliberately unreconciled folder would change it.
-	fs::create_directories(storage.SegmentCheckpointsRoot(historical.folderName) / "999");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(historical.folderName) / "999");
 
 	const fs::path checkpoint = storage.SegmentCheckpointsRoot(active.folderName) / "250";
 	fs::create_directories(checkpoint);
@@ -820,8 +992,8 @@ TEST(BuildStorage, RecordSavedCheckpointUpdatesOnlyKnownSegment)
 
 	const fs::path checkpoint275 = storage.SegmentCheckpointsRoot(active.folderName) / "275";
 	const fs::path checkpoint300 = storage.SegmentCheckpointsRoot(active.folderName) / "300";
-	fs::create_directories(checkpoint275);
-	fs::create_directories(checkpoint300);
+	RocketForgeTests::MakeCheckpointFolder(checkpoint275);
+	RocketForgeTests::MakeCheckpointFolder(checkpoint300);
 
 	bool recorded275 = false;
 	bool recorded300 = false;
@@ -874,7 +1046,7 @@ TEST(BuildStorage, RecordSavedCheckpointRepairsPartialPriorTransaction)
 	storage.SaveSegment(segment);
 
 	const fs::path checkpoint250 = storage.SegmentCheckpointsRoot(segment.folderName) / "250";
-	fs::create_directories(checkpoint250);
+	RocketForgeTests::MakeCheckpointFolder(checkpoint250);
 	ASSERT_TRUE(storage.RecordSavedCheckpoint(segment.segmentId, segment.folderName, 250, checkpoint250));
 
 	// Simulate termination between the atomic segment and Build replacements.
@@ -884,7 +1056,7 @@ TEST(BuildStorage, RecordSavedCheckpointRepairsPartialPriorTransaction)
 	storage.SaveBuild(staleBuild);
 
 	const fs::path checkpoint300 = storage.SegmentCheckpointsRoot(segment.folderName) / "300";
-	fs::create_directories(checkpoint300);
+	RocketForgeTests::MakeCheckpointFolder(checkpoint300);
 	ASSERT_TRUE(storage.RecordSavedCheckpoint(segment.segmentId, segment.folderName, 300, checkpoint300));
 
 	const BuildMetadata repaired = storage.LoadBuild();
@@ -913,7 +1085,7 @@ TEST(BuildStorage, AutosavesRemainSeparateFromDurableMetadata)
 	(void)storage.ListSegments();
 
 	const fs::path autosave = storage.SegmentTempCheckpointsRoot(segment.folderName) / "200";
-	fs::create_directories(autosave);
+	RocketForgeTests::MakeCheckpointFolder(autosave);
 	ASSERT_TRUE(storage.RecordSavedCheckpoint(segment.segmentId, segment.folderName, 200, autosave));
 
 	std::optional<TrainingSegmentMetadata> loaded = storage.LoadSegmentByFolderName(segment.folderName);
@@ -929,7 +1101,7 @@ TEST(BuildStorage, AutosavesRemainSeparateFromDurableMetadata)
 	ASSERT_EQ(latest->timesteps, 200u);
 
 	const fs::path durable = storage.SegmentCheckpointsRoot(segment.folderName) / "200";
-	fs::create_directories(durable);
+	RocketForgeTests::MakeCheckpointFolder(durable);
 	ASSERT_TRUE(storage.RecordSavedCheckpoint(segment.segmentId, segment.folderName, 200, durable));
 	ASSERT_TRUE(storage.RecordSavedCheckpoint(segment.segmentId, segment.folderName, 200, durable));
 
@@ -943,7 +1115,7 @@ TEST(BuildStorage, AutosavesRemainSeparateFromDurableMetadata)
 
 	fs::remove_all(autosave);
 	const fs::path next = storage.SegmentTempCheckpointsRoot(segment.folderName) / "300";
-	fs::create_directories(next);
+	RocketForgeTests::MakeCheckpointFolder(next);
 	ASSERT_TRUE(storage.RecordSavedCheckpoint(segment.segmentId, segment.folderName, 300, next));
 	ASSERT_EQ(storage.LoadSegmentByFolderName(segment.folderName)->checkpoints.size(), 1u);
 	ASSERT_EQ(storage.LoadBuild().activeTimesteps, 200u);
@@ -965,8 +1137,8 @@ TEST(BuildStorage, DirectCheckpointRejectsInvalidIdentityAndPrunedHistory)
 
 	const fs::path first = storage.SegmentCheckpointsRoot(segment.folderName) / "100";
 	const fs::path next = storage.SegmentCheckpointsRoot(segment.folderName) / "200";
-	fs::create_directories(first);
-	fs::create_directories(next);
+	RocketForgeTests::MakeCheckpointFolder(first);
+	RocketForgeTests::MakeCheckpointFolder(next);
 	ASSERT_FALSE(storage.RecordSavedCheckpoint("v9.99", segment.folderName, 100, first));
 	ASSERT_FALSE(storage.RecordSavedCheckpoint(segment.segmentId, segment.folderName, 200, first));
 	ASSERT_FALSE(storage.LoadSegmentByFolderName("../v1.00_starter"));
@@ -998,7 +1170,7 @@ TEST(BuildStorage, RegistryReturnsReconciledSegmentsForReuse)
 	segment.folderName = "v1.00_starter";
 	segment.buildName = "V1";
 	storage.SaveSegment(segment);
-	fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "100");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "100");
 
 	std::map<std::string, std::vector<TrainingSegmentMetadata>> catalog;
 	catalog["obsolete"] = {};
@@ -1023,7 +1195,7 @@ TEST(BuildStorage, CrossProcessCheckpointAndRepairAreSerialized)
 	segment.startTimestep = 100;
 	storage.SaveSegment(segment);
 	for (const int timesteps : {250, 300})
-		fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
+		RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
 
 	const fs::path gate = root / "start.gate";
 	QProcess first;
@@ -1065,4 +1237,41 @@ TEST(TrainingBuildLock, RejectsOtherWritersAndReleasesOnExit)
 		EXPECT_THROW(TrainingBuildLock second(root), std::runtime_error);
 	}
 	EXPECT_NO_THROW(TrainingBuildLock next(root));
+}
+
+TEST(SettingsFileLock, HoldsOnlyItsOwnFileAndLeavesNothingBehind) {
+	const fs::path root = RocketForgeTests::TestTempDir("settings-lock");
+	const fs::path settingsPath = root / "preset.json";
+
+	{
+		const SettingsFileLock held(settingsPath);
+		EXPECT_THROW(SettingsFileLock second(settingsPath), std::runtime_error);
+		EXPECT_NO_THROW(SettingsFileLock other(root / "other.json"));
+	}
+
+	EXPECT_NO_THROW(SettingsFileLock next(settingsPath));
+	EXPECT_TRUE(fs::is_empty(root));
+}
+
+TEST(TrainingBuildLock, LockingAllBuildsNamesTheOneInUse) {
+	const fs::path models = RocketForgeTests::TestTempDir("lock-all-builds");
+	for (const char* buildName : {"First", "Second"})
+		BuildStorage(models, buildName).EnsureBuildExists();
+	fs::create_directories(models / "imported");
+
+	{
+		const TrainingBuildLock trainer(models / "Second");
+
+		try {
+			LockAllBuilds(models);
+			FAIL() << "a build in use must be refused";
+		} catch (const std::runtime_error& error) {
+			EXPECT_NE(std::string(error.what()).find("build Second is in use"), std::string::npos) << error.what();
+		}
+	}
+
+	// A refused attempt must not keep the builds it had already locked.
+	const std::vector<std::unique_ptr<TrainingBuildLock>> locks = LockAllBuilds(models);
+	EXPECT_EQ(locks.size(), size_t(2));
+	EXPECT_THROW(TrainingBuildLock(models / "First"), std::runtime_error);
 }

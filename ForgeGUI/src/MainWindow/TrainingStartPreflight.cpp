@@ -3,8 +3,11 @@
 #include <AgentModelPaths.h>
 #include <ForgeTraining.h>
 #include <TrainingStage.h>
-#include <GigaLearnCPP/TrainingStorage.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 #include <ParamTesting/ParamTestExpansion.h>
+#include <Settings/MachineSettings.h>
+#include <StageQueue/StageQueueRunner.h>
+#include <StageQueue/UnusedPolicies.h>
 #include <StaticOpponents/StaticOpponentSelection.h>
 #include <Storage/BuildStorage.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
@@ -24,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace RocketForge;
@@ -190,7 +194,7 @@ namespace
         const std::filesystem::path setupPath =
             storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME;
 
-        if (!GGL::JsonSaveToFile(snapshot, setupPath, error))
+        if (!RocketForge::JsonSaveToFile(snapshot, setupPath, error))
             return false;
 
         segment.setupHash = setupHash;
@@ -198,6 +202,78 @@ namespace
         storage.SaveSegment(segment);
 
         return true;
+    }
+
+    /** The Agent setup fields that overrides name directly, by DiffAgentSetupSnapshots' field names. */
+    std::set<std::string> AgentFieldsNamedByOverrides(const std::vector<StageParameterOverride>& overrides) {
+        std::set<std::string> fields;
+
+        for (const StageParameterOverride& override : overrides) {
+            if (override.kind == StageParameterOverrideKind::Hyperparameter && override.group == "Environment")
+                fields.insert(override.name == "Obs Builder" ? std::string("Observation Builder") : override.name);
+        }
+
+        return fields;
+    }
+
+    /** AgentFieldsNamedByOverrides plus the fields a mode change configures along with it. */
+    std::set<std::string> AgentFieldsSetByOverrides(
+        const ForgeSettings& settings,
+        StageSettings entry,
+        const std::vector<StageParameterOverride>& overrides
+    ) {
+        // An override equal to the stage's own value changes nothing below, but the user still chose it.
+        std::set<std::string> fields = AgentFieldsNamedByOverrides(overrides);
+
+        if (overrides.empty())
+            return fields;
+
+        entry.agentSetupOverride.reset();
+        entry.parameterOverrides = overrides;
+
+        try {
+            const auto overridden = CreateTrainingStage(settings.agentName, entry.stageName, settings.globals, entry);
+            entry.parameterOverrides.clear();
+            const auto plain = CreateTrainingStage(settings.agentName, entry.stageName, settings.globals, entry);
+
+            if (overridden && overridden->agent && plain && plain->agent) {
+                const std::vector<AgentSetupDiff> changes =
+                    DiffAgentSetupSnapshots(CaptureAgentSetupSnapshot(*plain->agent), CaptureAgentSetupSnapshot(*overridden->agent));
+
+                for (const AgentSetupDiff& change : changes)
+                    fields.insert(change.field);
+            }
+        } catch (const std::exception&) {
+            // Overrides recorded for another stage may not apply to this one; the names above still count.
+        }
+
+        return fields;
+    }
+
+    /**
+     * Returns no differences when overrides explain them all, on this entry now or on the saved segment when it trained.
+     * Otherwise returns every difference that "Use Saved Agent Setup" would undo.
+     */
+    std::vector<AgentSetupDiff> UnexplainedAgentSetupDiffs(
+        const ForgeSettings& settings,
+        const StageSettings& entry,
+        const TrainingSetupSnapshot& saved,
+        std::vector<AgentSetupDiff> diffs
+    ) {
+        std::set<std::string> explained = AgentFieldsSetByOverrides(settings, entry, entry.parameterOverrides);
+        explained.merge(AgentFieldsSetByOverrides(settings, entry, saved.parameterOverrides));
+
+        const bool allExplained =
+            std::all_of(diffs.begin(), diffs.end(), [&](const AgentSetupDiff& diff) { return explained.contains(diff.field); });
+
+        if (allExplained)
+            return {};
+
+        // The saved setup replaces the fields a mode change configured, but not those an override on this entry names.
+        const std::set<std::string> named = AgentFieldsNamedByOverrides(entry.parameterOverrides);
+        std::erase_if(diffs, [&](const AgentSetupDiff& diff) { return named.contains(diff.field); });
+
+        return diffs;
     }
 
     QString FormatSetupDiffText(
@@ -257,36 +333,13 @@ namespace
             segment.setupHash,
             currentHash);
     }
-
-    CheckpointInfo InspectSegmentForPreflight(const BuildStorage& storage, const std::string& segmentId)
-    {
-        CheckpointInfo info;
-
-        if (segmentId.empty())
-            return info;
-
-        std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(segmentId);
-        info.segmentExists = segment.has_value();
-
-        if (!segment.has_value())
-            return info;
-        info.stageName = segment->stageName;
-        info.parentSegmentId = segment->parentSegmentId;
-
-        const std::set<int64_t> checkpoints =
-            GGL::TrainingStorage::FindNumberedDirs(storage.SegmentCheckpointsRoot(segment->folderName));
-        info.hasCheckpoints = !checkpoints.empty();
-        if (info.hasCheckpoints)
-            info.latestTimesteps = static_cast<uint64_t>(*checkpoints.rbegin());
-        return info;
-    }
 }
 
 namespace ForgeGUI
 {
     std::filesystem::path TrainingBuildRoot(const ForgeSettings& settings)
     {
-        const std::string buildName = settings.buildName.empty() ? std::string(GGL::DEFAULT_BUILD_NAME) : settings.buildName;
+        const std::string buildName = settings.buildName.empty() ? std::string(RocketForge::DEFAULT_BUILD_NAME) : settings.buildName;
         BuildStorage storage(ResolveAgentModelsFolder(settings.agentName), buildName);
 
         return std::filesystem::absolute(storage.BuildRoot());
@@ -299,7 +352,7 @@ namespace ForgeGUI
         for (int i = 0; i < (int)settings.stages.size(); ++i) {
             const StageSettings& stage = settings.stages[i];
 
-            if (!stage.staticOpponentsEnabled)
+            if (!StageTrainsAgainstStaticOpponents(settings.agentName, stage.stageName, stage.staticOpponentsEnabled))
                 continue;
 
             const QString stageName = QString::fromStdString(stage.stageName.empty()
@@ -311,9 +364,7 @@ namespace ForgeGUI
         if (enabledStages.empty())
             return {};
 
-        const std::string buildName = settings.buildName.empty()
-            ? std::string(GGL::DEFAULT_BUILD_NAME)
-            : settings.buildName;
+        const std::string buildName = settings.buildName.empty() ? std::string(RocketForge::DEFAULT_BUILD_NAME) : settings.buildName;
 
         try {
             const std::vector<StaticOpponentSelectionEntry> entries = LoadStaticOpponentSelection(settings.agentName, buildName);
@@ -348,6 +399,24 @@ namespace ForgeGUI
         return {};
     }
 
+    QString ApplyMachineSettings(ForgeSettings& settings, const std::filesystem::path& machineSettingsPath)
+    {
+        const MachineSettingsLoadResult loaded = LoadMachineSettings(machineSettingsPath);
+
+        if (!loaded.ok) {
+            QStringList errors;
+            for (const std::string& error : loaded.errors)
+                errors << QString::fromStdString(error);
+
+            return QString("The machine settings file %1 can't be used. Fix it in Machine Settings... or remove it.\n\n%2")
+                .arg(QString::fromStdString(machineSettingsPath.string()), errors.join("\n"));
+        }
+
+        settings.globals.executionOverrides = loaded.value.executionOverrides;
+        settings.globals.fitGamesToStages = true;
+        return {};
+    }
+
     std::vector<std::string> ValidateSettingsForStart(const ForgeSettings& settings)
     {
         const std::string buildName = BuildNameOrDefault(settings);
@@ -357,27 +426,98 @@ namespace ForgeGUI
 
         std::vector<std::string> errors = ValidateForgeSettings(settings);
         const std::vector<std::string> buildErrors = ValidateParamTestAgainstBuild(settings, inspect);
+        const std::vector<std::string> planErrors = ValidateQueuePlan(settings);
         errors.insert(errors.end(), buildErrors.begin(), buildErrors.end());
+        errors.insert(errors.end(), planErrors.begin(), planErrors.end());
 
         return errors;
     }
 
-    void PrepareSettingsForQueuePreflight(ForgeSettings& settings, BuildStorage& storage)
-    {
-        if (!settings.stages.empty() &&
-            settings.stages.front().bootstrap.mode == BootstrapConfig::Mode::ContinueLatest) {
-            const BuildMetadata build = storage.LoadBuild();
-            settings.stages.front().bootstrap.selectedExistingVersionId = build.activeSegmentId;
+    bool ConfirmChangedFinishedSegments(QWidget* parent, ForgeSettings& settings) {
+        if (settings.stages.empty() || settings.agentName.empty())
+            return true;
+
+        const BuildStorage storage(ResolveAgentModelsFolder(settings.agentName), BuildNameOrDefault(settings));
+        std::vector<FinishedEntryChange> finished;
+
+        try {
+            finished = FindFinishedEntriesWithChangedOverrides(settings, storage);
+        } catch (const std::exception& error) {
+            QMessageBox::warning(parent, "Cannot start training", QString::fromUtf8(error.what()));
+            return false;
         }
 
-        PrepareQueueLineage(settings, MakePreflightInspector(storage));
-    }
+        if (finished.empty())
+            return true;
 
-    SegmentInspector MakePreflightInspector(const BuildStorage& storage)
-    {
-        return [&storage](const std::string&, const std::string&, const std::string& segmentId) {
-            return InspectSegmentForPreflight(storage, segmentId);
-        };
+        QStringList rows;
+
+        for (const FinishedEntryChange& entry : finished) {
+            const QString stageName = QString::fromStdString(settings.stages[entry.stageIndex].stageName);
+            rows << QString("Segment %1 (%2) finished as %3:\n%4")
+                        .arg(entry.stageIndex + 1)
+                        .arg(stageName, QString::fromStdString(entry.segmentId), FormatSetupDiffText(entry.changes, {}, {}));
+        }
+
+        QMessageBox message(parent);
+        message.setIcon(QMessageBox::Question);
+        message.setWindowTitle("Finished Segments Changed");
+        message.setText("These segments already reached their target, and their overrides have changed since:\n\n" + rows.join("\n\n"));
+        message.setInformativeText("Train Again trains each of them as a new segment from where it first started, "
+                                   "and then the segments after it that build on it. The finished segments stay in the build.\n\n"
+                                   "Keep Finished skips them, so the changes have no effect.");
+        QPushButton* trainButton = message.addButton("Train Again", QMessageBox::AcceptRole);
+        QPushButton* keepButton = message.addButton("Keep Finished", QMessageBox::ActionRole);
+        message.addButton(QMessageBox::Cancel);
+        message.setDefaultButton(trainButton);
+        message.exec();
+
+        if (message.clickedButton() == keepButton)
+            return true;
+        if (message.clickedButton() != trainButton)
+            return false;
+
+        ForgeSettings restarted = settings;
+        RestartFinishedEntries(restarted, storage, finished);
+
+        const std::vector<QueueCheckpoint> checkpoints = ResolveQueueCheckpoints(restarted, storage);
+
+        for (const FinishedEntryChange& entry : finished) {
+            const std::string& startId = checkpoints[entry.stageIndex].segmentId;
+
+            // Empty for a new model, or when the row before it is trained again too.
+            if (startId.empty())
+                continue;
+
+            const std::optional<TrainingSegmentMetadata> start = storage.LoadSegmentById(startId);
+            const std::optional<ResolvedCheckpoint> latest = start ? storage.LatestSegmentCheckpoint(start->folderName) : std::nullopt;
+
+            if (latest && latest->timesteps < restarted.stages[entry.stageIndex].EffectiveTarget())
+                continue;
+
+            const QString problem =
+                latest ? "is already at its target, so there is nothing to train again" : "no longer has a checkpoint in this build";
+            QMessageBox::warning(
+                parent,
+                "Cannot start training",
+                QString("Segment %1 starts from %2, which %3.\n\n"
+                        "Change its target, or choose another start under Bootstrap Segment From.")
+                    .arg(entry.stageIndex + 1)
+                    .arg(QString::fromStdString(startId), problem)
+            );
+            return false;
+        }
+
+        // The new segments can take a version that a later row asks for.
+        const std::vector<std::string> planErrors = ValidateQueuePlan(restarted);
+
+        if (!planErrors.empty()) {
+            QMessageBox::warning(parent, "Cannot start training", QString::fromStdString(planErrors.front()));
+            return false;
+        }
+
+        settings = std::move(restarted);
+        return true;
     }
 
     bool ResolveAgentSetupOverridesForContinuation(QWidget* parent, ForgeSettings& settings)
@@ -386,34 +526,29 @@ namespace ForgeGUI
             return true;
 
         BuildStorage storage(ResolveAgentModelsFolder(settings.agentName), settings.buildName);
-        PrepareSettingsForQueuePreflight(settings, storage);
-        const SegmentInspector inspector = MakePreflightInspector(storage);
+        const auto checkpoints = ResolveQueueCheckpoints(settings, storage);
 
         for (int i = 0; i < (int)settings.stages.size(); ++i) {
             StageSettings& entry = settings.stages[i];
             entry.agentSetupOverride.reset();
 
-            const StageAction action = DecideAction(settings, (size_t)i, inspector);
+            const QueueCheckpoint& checkpoint = checkpoints[i];
 
-            if (action.kind == ActionKind::Skip)
-                continue;
+            // The row starts from what the row before it is about to train, so the answer for that row holds for this one too.
+            const bool followsTrainingRow =
+                checkpoint.kind == ActionKind::StartNew && !IsChainStart(settings, i) && checkpoints[i - 1].kind != ActionKind::Skip;
 
-            bool startNewFromSource = false;
-            std::string segmentId;
-
-            if (action.kind == ActionKind::Continue) {
-                segmentId = action.continueSegmentId;
-            } else if (action.kind == ActionKind::StartNew && !action.startNewSourceSegmentId.empty()) {
-                segmentId = action.startNewSourceSegmentId;
-                startNewFromSource = true;
-            } else {
+            if (followsTrainingRow) {
+                entry.agentSetupOverride = settings.stages[i - 1].agentSetupOverride;
+                entry.preserveRestoredAgentSetup = settings.stages[i - 1].preserveRestoredAgentSetup;
                 continue;
             }
 
-            if (segmentId.empty())
+            if (checkpoint.kind == ActionKind::Skip || checkpoint.segmentId.empty())
                 continue;
 
-            std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(segmentId);
+            const bool startNewFromSource = checkpoint.kind == ActionKind::StartNew;
+            std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(checkpoint.segmentId);
 
             if (!segment.has_value())
                 continue;
@@ -430,9 +565,7 @@ namespace ForgeGUI
                 return false;
             }
 
-            StageSettings currentEntry = entry;
-            currentEntry.agentSetupOverride.reset();
-            auto currentStage = CreateTrainingStage(settings.agentName, entry.stageName, settings.globals, currentEntry);
+            auto currentStage = CreateTrainingStage(settings.agentName, entry.stageName, settings.globals, entry);
 
             if (!currentStage || !currentStage->agent)
                 continue;
@@ -440,9 +573,9 @@ namespace ForgeGUI
             AgentSetupSnapshot currentSetup = CaptureAgentSetupSnapshot(*currentStage->agent);
 
             if (savedSnapshot && savedSnapshot->agentSetup) {
-                // Simulator and predictor follow the checkpoint automatically,
+                // What a lineage passes on follows the checkpoint automatically,
                 // even if the user chooses current network/training settings in the existing setup comparison.
-                CopyAgentSimulation(currentSetup, *savedSnapshot->agentSetup);
+                CopyAgentLineage(currentSetup, *savedSnapshot->agentSetup);
                 entry.agentSetupOverride = currentSetup;
             }
 
@@ -478,7 +611,12 @@ namespace ForgeGUI
                 continue;
             }
 
-            const std::vector<AgentSetupDiff> diffs = DiffAgentSetupSnapshots(savedSnapshot->agentSetup.value(), currentSetup);
+            const std::vector<AgentSetupDiff> diffs = UnexplainedAgentSetupDiffs(
+                settings,
+                entry,
+                *savedSnapshot,
+                DiffAgentSetupSnapshots(savedSnapshot->agentSetup.value(), currentSetup)
+            );
 
             if (diffs.empty())
                 continue;
@@ -496,7 +634,11 @@ namespace ForgeGUI
 
             if (choice == AgentSetupMismatchChoice::UseSaved) {
                 entry.agentSetupOverride = savedSnapshot->agentSetup.value();
-            } else if (action.kind == ActionKind::Continue) {
+                entry.preserveRestoredAgentSetup = true;
+            } else if (checkpoint.kind == ActionKind::Continue && !entry.paramTestOrigin &&
+                       entry.parameterOverrides == savedSnapshot->parameterOverrides) {
+                // With edited overrides, ConfirmContinueSegmentMetadataOverwrite still asks whether to overwrite the segment,
+                // and it stops a param test, whose arms must each train under one setup.
                 entry.allowSegmentSetupMismatch = true;
             }
         }
@@ -511,24 +653,16 @@ namespace ForgeGUI
 
         const std::string& buildName = settings.buildName;
         BuildStorage storage(ResolveAgentModelsFolder(settings.agentName), buildName);
-        PrepareSettingsForQueuePreflight(settings, storage);
-        const SegmentInspector inspector = MakePreflightInspector(storage);
+        const auto checkpoints = ResolveQueueCheckpoints(settings, storage);
 
         for (int i = 0; i < (int)settings.stages.size(); ++i) {
             StageSettings& entry = settings.stages[i];
-            const StageAction action = DecideAction(settings, (size_t)i, inspector);
+            const QueueCheckpoint& checkpoint = checkpoints[i];
 
-            if (action.kind != ActionKind::Continue)
-                continue;
-            if (entry.allowSegmentSetupMismatch)
+            if (checkpoint.kind != ActionKind::Continue || checkpoint.segmentId.empty() || entry.allowSegmentSetupMismatch)
                 continue;
 
-            const std::string segmentId = action.continueSegmentId;
-
-            if (segmentId.empty())
-                continue;
-
-            std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(segmentId);
+            std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(checkpoint.segmentId);
 
             if (!segment.has_value())
                 continue;
@@ -539,7 +673,9 @@ namespace ForgeGUI
                 continue;
 
             stage->ApplySegmentId(segment->segmentId, entry.versionNotes);
-            GGL::LearnerRuntimeConfig& runtimeConfig = stage->learnerConfig.runtime;
+            stage->ApplyParameterOverrides();
+
+            RocketForge::LearnerRuntimeConfig& runtimeConfig = stage->learnerConfig.runtime;
             runtimeConfig.buildName = buildName;
             runtimeConfig.segmentId = segment->segmentId;
             runtimeConfig.trainingStageName = segment->stageName;
@@ -552,31 +688,88 @@ namespace ForgeGUI
                 continue;
 
             const QString differences = BuildSegmentSetupDiffText(storage, segment.value(), snapshot, setupHash);
-            const QString message = QString(
-                "Segment %1 already has saved metadata for training stage \"%2\".\n\n"
-                "The current row uses training stage \"%3\" and would overwrite these saved setup differences:\n"
-                "%4\n\n"
-                "Continuing without a revision increment will overwrite that segment's metadata.\n\n"
-                "Recommended: choose Next Minor or Next Major to preserve the existing segment history.\n\n"
-                "Continue and overwrite metadata for this segment?")
-                .arg(QString::fromStdString(segment->segmentId),
-                     QString::fromStdString(segment->stageName),
-                     QString::fromStdString(entry.stageName),
-                     differences);
 
-            const QMessageBox::StandardButton choice = QMessageBox::warning(
-                parent,
-                "Overwrite Segment Metadata?",
-                message,
-                QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No);
+            if (entry.paramTestOrigin && settings.paramTest) {
+                const std::string& armName = settings.paramTest->arms.at(entry.paramTestOrigin->armIndex).name;
+                QMessageBox::warning(
+                    parent,
+                    "Cannot start training",
+                    QString("Arm \"%1\" has trained part of %2 with a different setup than it has now:\n%3\n\n"
+                            "Reset the arm to train it again, or change its setup back.")
+                        .arg(QString::fromStdString(armName), QString::fromStdString(segment->segmentId), differences)
+                );
+                return false;
+            }
 
-            if (choice != QMessageBox::Yes)
+            const QString message = QString("Segment %1 (%2) continues %3, which was trained on stage \"%4\" with a different setup:\n%5")
+                                        .arg(
+                                            QString::number(i + 1),
+                                            QString::fromStdString(entry.stageName),
+                                            QString::fromStdString(segment->segmentId),
+                                            QString::fromStdString(segment->stageName),
+                                            differences
+                                        );
+            const bool isTransfer = entry.transfer.has_value();
+            const QString transferNote = isTransfer ? " The teacher's fade starts over." : "";
+
+            QMessageBox prompt(parent);
+            prompt.setIcon(QMessageBox::Warning);
+            prompt.setWindowTitle("Segment Setup Changed");
+            prompt.setText(message);
+            prompt.setInformativeText(
+                "Start New Segment trains on from the latest checkpoint in a new segment and keeps this one as it is." + transferNote +
+                "\n\n"
+                "Overwrite keeps training the same segment and replaces its saved setup."
+            );
+            QPushButton* newButton = prompt.addButton("Start New Segment", QMessageBox::AcceptRole);
+            QPushButton* overwriteButton = prompt.addButton("Overwrite", QMessageBox::DestructiveRole);
+            prompt.addButton(QMessageBox::Cancel);
+            prompt.setDefaultButton(isTransfer ? overwriteButton : newButton);
+            prompt.exec();
+
+            if (prompt.clickedButton() == overwriteButton)
+                entry.allowSegmentSetupMismatch = true;
+            else if (prompt.clickedButton() != newButton)
                 return false;
 
-            entry.allowSegmentSetupMismatch = true;
+            entry.setupChangesConfirmed = true;
+
+            // Without allowSegmentSetupMismatch the runner itself branches a new segment from the latest checkpoint.
         }
 
         return true;
+    }
+
+    bool ConfirmUnusedPolicies(QWidget* parent, ForgeSettings& settings, const std::filesystem::path& settingsPath) {
+        const BuildStorage storage(ResolveAgentModelsFolder(settings.agentName), BuildNameOrDefault(settings));
+        const std::vector<UnusedPolicies> unused = FindUnusedPolicies(settings, storage, settingsPath);
+
+        if (unused.empty())
+            return true;
+
+        QStringList starts;
+
+        for (const UnusedPolicies& entry : unused) {
+            const QString segmentId = QString::fromStdString(entry.startSegmentId);
+            if (!starts.contains(segmentId))
+                starts << segmentId;
+        }
+
+        QMessageBox prompt(parent);
+        prompt.setIcon(QMessageBox::Question);
+        prompt.setWindowTitle("Files From Later Training");
+        prompt.setText(QString("Continuing from %1. Later training left %2 that this run won't use.")
+                           .arg(starts.join(", "), QString::fromStdString(DescribeUnusedPolicies(unused))));
+        prompt.setInformativeText("Delete removes them for good once training has loaded its checkpoint. Keep leaves them in the build.\n\n"
+                                  "Segments and their checkpoints stay either way; delete those in File Management.");
+        QPushButton* deleteButton = prompt.addButton("Delete", QMessageBox::AcceptRole);
+        QPushButton* keepButton = prompt.addButton("Keep", QMessageBox::ActionRole);
+        prompt.addButton(QMessageBox::Cancel);
+        prompt.setDefaultButton(deleteButton);
+        prompt.exec();
+
+        settings.globals.deleteUnusedPolicies = prompt.clickedButton() == deleteButton;
+
+        return prompt.clickedButton() == deleteButton || prompt.clickedButton() == keepButton;
     }
 }

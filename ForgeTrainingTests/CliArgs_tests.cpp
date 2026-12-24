@@ -79,3 +79,23 @@ TEST(ClosestMatches, PrefersPrefixesThenEditDistance)
 	EXPECT_TRUE(ClosestMatches("zzz", { "abc" }).empty());
 	EXPECT_EQ(ClosestMatches("EXAMPLE", { "example-agent" }), std::vector<std::string>{ "example-agent" });
 }
+
+TEST(CliArgs, ParsesRepeatableMultiValueOptions) {
+	const CliOptionSpec spec{{"--agent"}, {"--json"}, 0, {"--route"}};
+
+	const CliArgs args = CliArgs::Parse({"--agent", "a", "--route", "soccar:1v1=v1.0", "--route", "hoops:2v2=v2.0"}, spec);
+
+	EXPECT_EQ(args.GetAll("--route"), (std::vector<std::string>{"soccar:1v1=v1.0", "hoops:2v2=v2.0"}));
+	EXPECT_TRUE(args.GetAll("--missing").empty());
+
+	EXPECT_THROW(CliArgs::Parse({"--route"}, spec), CliUsageError);
+	EXPECT_THROW(CliArgs::Parse({"--route", ""}, spec), CliUsageError);
+	EXPECT_THROW(CliArgs::Parse({"--route", "--json"}, spec), CliUsageError);
+
+	try {
+		CliArgs::Parse({"--roote", "1v1=v1.0"}, spec);
+		FAIL() << "expected CliUsageError";
+	} catch (const CliUsageError& error) {
+		EXPECT_NE(std::string(error.what()).find("--route"), std::string::npos) << error.what();
+	}
+}

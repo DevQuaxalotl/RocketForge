@@ -1,12 +1,16 @@
 #include <gtest/gtest.h>
 
+#include "ModelBenchmark/CheckpointFingerprint.h"
 #include "ModelBenchmark/ModelBenchmarkExport.h"
 #include "ModelBenchmark/ModelBenchmarkRoster.h"
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+
+#include <nlohmann/json.hpp>
 
 #include <filesystem>
 #include <fstream>
@@ -34,7 +38,7 @@ namespace {
 		const fs::path modelsRoot = RocketForgeTests::TestTempDir(label) / "Agent" / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(ROSTER_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(ROSTER_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = ROSTER_AGENT;
 			agent->modelPath = modelsRoot;
@@ -95,6 +99,21 @@ TEST(ModelBenchmarkRoster, ResolvesPathlessSegmentEntry)
 	EXPECT_EQ(roster.exportModels[0].buildName, ROSTER_BUILD);
 }
 
+TEST(ModelBenchmarkRoster, ReportsEveryModelOfAnotherGameMode) {
+	MakeRosterModels("roster-game-mode");
+
+	ModelBenchmarkSettings settings;
+	settings.gameMode = RocketSim::GameMode::DROPSHOT;
+	settings.selectedModels = {SegmentEntry("v1.0"), SegmentEntry("v1.1")};
+
+	const bool allPrimary = false;
+	const ModelBenchmarkRoster roster = ResolveModelBenchmarkRoster(settings, allPrimary);
+
+	ASSERT_EQ(roster.errors.size(), size_t(2));
+	for (const std::string& error : roster.errors)
+		EXPECT_NE(error.find("is set up for Soccar, so it can't play a Dropshot benchmark"), std::string::npos) << error;
+}
+
 TEST(ModelBenchmarkRoster, SkipsExcludedAndResultsOnlyEntries)
 {
 	MakeRosterModels("roster-skips");
@@ -124,12 +143,10 @@ TEST(ModelBenchmarkRoster, WarnsAboutEachLibraryOnlyOption)
 	};
 	const Case cases[] = {
 		{ "fillMissingGames", [](ModelBenchmarkSettings& settings) { settings.fillMissingGames = false; } },
-		{ "matchSavedConditions", [](ModelBenchmarkSettings& settings) { settings.matchSavedConditions = false; } },
 		{ "libraryPath", [](ModelBenchmarkSettings& settings) { settings.libraryPath = "x.db"; } },
 		{ "reuseSelectedEngine", [](ModelBenchmarkSettings& settings) { settings.reuseSelectedEngine = false; } },
 		{ "reuseEngineVersions", [](ModelBenchmarkSettings& settings) { settings.reuseEngineVersions = { 3 }; } },
 		{ "reuseEnvironmentKeys", [](ModelBenchmarkSettings& settings) { settings.reuseEnvironmentKeys[2] = { "key" }; } },
-		{ "ratingTargetsOnly", [](ModelBenchmarkSettings& settings) { settings.ratingTargetsOnly = true; } },
 	};
 
 	ModelBenchmarkSettings defaults;
@@ -289,6 +306,99 @@ TEST(ModelBenchmarkRoster, ExistingPathKeepsItsSavedFingerprint)
 	ASSERT_TRUE(roster.errors.empty()) << roster.errors.front();
 	EXPECT_EQ(roster.exportModels[0].fingerprint, "saved");
 	EXPECT_TRUE(roster.warnings.empty());
+}
+
+TEST(ModelBenchmarkRoster, ReplacedCheckpointGetsItsNewFingerprint) {
+	const fs::path modelsRoot = MakeRosterModels("roster-replaced-checkpoint");
+
+	ModelBenchmarkSettings selected;
+	selected.selectedModels = {SegmentEntry("v1.0"), SegmentEntry("v1.1")};
+	const ModelBenchmarkRoster first = ResolveModelBenchmarkRoster(selected, false);
+	ASSERT_TRUE(first.errors.empty()) << first.errors.front();
+
+	// The entry is saved with the path and fingerprint it resolved to, then the weights at that path are replaced.
+	ModelBenchmarkSelectedModelSettings entry = SegmentEntry("v1.0");
+	entry.checkpointPath = first.config.models[0].checkpointPath;
+	entry.fingerprint = first.exportModels[0].fingerprint;
+	ASSERT_FALSE(entry.fingerprint.empty());
+
+	for (const fs::directory_entry& file : fs::directory_iterator(entry.checkpointPath)) {
+		if (file.is_regular_file() && file.path().extension() == ".lt")
+			std::ofstream(file.path(), std::ios::app) << "replaced";
+	}
+
+	ModelBenchmarkSettings settings;
+	settings.selectedModels = {entry, SegmentEntry("v1.1")};
+	const ModelBenchmarkRoster roster = ResolveModelBenchmarkRoster(settings, false);
+
+	ASSERT_TRUE(roster.errors.empty()) << roster.errors.front();
+	EXPECT_NE(roster.exportModels[0].fingerprint, entry.fingerprint);
+	EXPECT_FALSE(roster.exportModels[0].fingerprint.empty());
+	ASSERT_EQ(roster.warnings.size(), 1u);
+	EXPECT_NE(roster.warnings[0].find("changed since it was selected"), std::string::npos) << roster.warnings[0];
+}
+
+TEST(ModelBenchmarkRoster, AnotherSetupThanTheTrainedOneIsItsOwnModel) {
+	const fs::path modelsRoot = MakeRosterModels("roster-current-setup");
+	const int trainedTickSkip = 8, changedTickSkip = 4;
+
+	const auto useSetup = [&](int tickSkip, std::vector<int> criticLayers) {
+		AgentRegistry::RegisterOrReplace(ROSTER_AGENT, [modelsRoot, tickSkip, criticLayers] {
+			auto agent = std::make_unique<Agent>();
+			agent->agentName = ROSTER_AGENT;
+			agent->modelPath = modelsRoot;
+			agent->tickSkip = tickSkip;
+			agent->critic.layerSizes = criticLayers;
+
+			return agent;
+		});
+	};
+	const auto resolve = [](ModelBenchmarkAgentSetupSource source, const std::string& savedFingerprint = {}) {
+		ModelBenchmarkSelectedModelSettings entry = SegmentEntry("v1.0");
+		entry.agentSetupSource = source;
+		entry.fingerprint = savedFingerprint;
+
+		ModelBenchmarkSettings settings;
+		settings.selectedModels = {entry, SegmentEntry("v1.1")};
+		const bool allPrimary = false;
+
+		return ResolveModelBenchmarkRoster(settings, allPrimary);
+	};
+
+	const std::vector<int> trainedCritic = {8}, changedCritic = {16};
+	useSetup(trainedTickSkip, trainedCritic);
+	const nlohmann::json trainedSetup =
+		RocketForge::AgentSetupSnapshotToJson(RocketForge::CaptureAgentSetupSnapshot(*AgentRegistry::Create(ROSTER_AGENT)));
+	const fs::path setupPath = resolve(ModelBenchmarkAgentSetupSource::SavedSegment).config.models.at(0).trainingSetupPath;
+	WriteFile(setupPath, nlohmann::json{{"agent_setup", trainedSetup}}.dump());
+
+	const ModelBenchmarkRoster trained = resolve(ModelBenchmarkAgentSetupSource::SavedSegment);
+	ASSERT_TRUE(trained.errors.empty()) << trained.errors.front();
+	ASSERT_EQ(trained.config.models[0].agentSetupSource, ModelBenchmarkAgentSetupSource::SavedSegment);
+	const std::string trainedFingerprint = trained.exportModels[0].fingerprint;
+
+	// Current settings that play like the trained ones share their games.
+	useSetup(trainedTickSkip, changedCritic);
+	const ModelBenchmarkRoster unchanged = resolve(ModelBenchmarkAgentSetupSource::CurrentAgent);
+	ASSERT_TRUE(unchanged.errors.empty()) << unchanged.errors.front();
+	EXPECT_EQ(unchanged.exportModels[0].fingerprint, trainedFingerprint);
+
+	useSetup(changedTickSkip, trainedCritic);
+	EXPECT_EQ(resolve(ModelBenchmarkAgentSetupSource::SavedSegment).exportModels.at(0).fingerprint, trainedFingerprint);
+
+	const ModelBenchmarkRoster changed = resolve(ModelBenchmarkAgentSetupSource::CurrentAgent);
+	ASSERT_TRUE(changed.errors.empty()) << changed.errors.front();
+	const std::string changedFingerprint = changed.exportModels[0].fingerprint;
+	EXPECT_NE(changedFingerprint, trainedFingerprint);
+	EXPECT_EQ(CheckpointOfModelFingerprint(changedFingerprint), trainedFingerprint);
+	EXPECT_EQ(changed.config.models[0].displayName, trained.config.models[0].displayName + " (Current setup)");
+	EXPECT_EQ(resolve(ModelBenchmarkAgentSetupSource::CurrentAgent).exportModels.at(0).fingerprint, changedFingerprint);
+
+	// A model selected with one setup warns once the agent has another.
+	EXPECT_TRUE(resolve(ModelBenchmarkAgentSetupSource::CurrentAgent, changedFingerprint).warnings.empty());
+	const int newerTickSkip = 2;
+	useSetup(newerTickSkip, trainedCritic);
+	EXPECT_EQ(resolve(ModelBenchmarkAgentSetupSource::CurrentAgent, changedFingerprint).warnings.size(), size_t(1));
 }
 
 TEST(ModelBenchmarkRoster, SameModelTwiceIsAnError)

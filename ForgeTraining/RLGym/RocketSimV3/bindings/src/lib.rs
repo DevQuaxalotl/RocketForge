@@ -3,7 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 use glam::{Mat3A, Vec3A};
 use rocketsim::{
-    Arena, ArenaConfig, ArenaEvent, BallState, BoostPadState, CarBodyConfig, CarControls, CarState,
+    Arena, ArenaConfig, ArenaEvent, BallState, CarBodyConfig, CarBodyPreset, CarControls, CarState,
     GameMode, RaycastHitInfo, Team, TileDamageState, TileStates, UserInfoType, consts,
 };
 use std::cell::RefCell;
@@ -129,26 +129,60 @@ pub struct RsfCarConfig {
     pub back_wheels: RsfWheelPairConfig,
     pub three_wheels: u8,
     pub dodge_deadzone: f32,
+    /// RSF_CAR_PRESET_* index of a stock body, or RSF_CAR_PRESET_CUSTOM.
+    /// A stock body takes the engine's own geometry and steering curves, and only dodgeDeadzone from this config.
+    pub preset: i8,
 }
 
-impl From<&RsfCarConfig> for CarBodyConfig {
-    fn from(c: &RsfCarConfig) -> Self {
-        rocketsim::CarBodyConfig {
-            hitbox_size: c.hitbox_size.into(),
-            hitbox_pos_offset: c.hitbox_pos_offset.into(),
-            front_wheels: rocketsim::WheelPairConfig {
-                wheel_radius: c.front_wheels.wheel_radius,
-                suspension_rest_length: c.front_wheels.suspension_rest_length,
-                connection_point_offset: c.front_wheels.connection_point_offset.into(),
-            },
-            back_wheels: rocketsim::WheelPairConfig {
-                wheel_radius: c.back_wheels.wheel_radius,
-                suspension_rest_length: c.back_wheels.suspension_rest_length,
-                connection_point_offset: c.back_wheels.connection_point_offset.into(),
-            },
-            three_wheels: c.three_wheels != 0,
-            dodge_deadzone: c.dodge_deadzone,
+pub const RSF_CAR_PRESET_CUSTOM: i8 = -1;
+pub const RSF_CAR_PRESET_OCTANE: i8 = 0;
+pub const RSF_CAR_PRESET_DOMINUS: i8 = 1;
+pub const RSF_CAR_PRESET_PLANK: i8 = 2;
+pub const RSF_CAR_PRESET_BREAKOUT: i8 = 3;
+pub const RSF_CAR_PRESET_HYBRID: i8 = 4;
+pub const RSF_CAR_PRESET_MERC: i8 = 5;
+pub const RSF_CAR_PRESET_PSYCLOPS: i8 = 6;
+
+/// Stock bodies in RSF_CAR_PRESET_* order, which is also CarBodyPreset::ALL's order.
+const PRESET_BODIES: [CarBodyConfig; CarBodyPreset::ALL.len()] = [
+    CarBodyConfig::OCTANE,
+    CarBodyConfig::DOMINUS,
+    CarBodyConfig::PLANK,
+    CarBodyConfig::BREAKOUT,
+    CarBodyConfig::HYBRID,
+    CarBodyConfig::MERC,
+    CarBodyConfig::PSYCLOPS,
+];
+
+impl From<&RsfWheelPairConfig> for rocketsim::WheelPairConfig {
+    fn from(w: &RsfWheelPairConfig) -> Self {
+        Self {
+            wheel_radius: w.wheel_radius,
+            suspension_rest_length: w.suspension_rest_length,
+            connection_point_offset: w.connection_point_offset.into(),
         }
+    }
+}
+
+impl TryFrom<&RsfCarConfig> for CarBodyConfig {
+    type Error = String;
+
+    fn try_from(c: &RsfCarConfig) -> Result<Self, Self::Error> {
+        let body = if c.preset == RSF_CAR_PRESET_CUSTOM {
+            CarBodyConfig::custom(
+                c.hitbox_size.into(),
+                c.hitbox_pos_offset.into(),
+                (&c.front_wheels).into(),
+                (&c.back_wheels).into(),
+            )
+            .with_three_wheels(c.three_wheels != 0)
+        } else {
+            *usize::try_from(c.preset)
+                .ok()
+                .and_then(|i| PRESET_BODIES.get(i))
+                .ok_or_else(|| "unknown car preset".to_owned())?
+        };
+        Ok(body.with_dodge_deadzone(c.dodge_deadzone))
     }
 }
 
@@ -203,10 +237,10 @@ impl From<&CarState> for RsfCarState {
                 ang_vel: s.phys.ang_vel.into(),
             },
             controls: s.controls.into(),
-            prev_controls: s.prev_controls.into(),
-            is_on_ground: s.is_on_ground as u8,
-            wheels_with_contact: s.wheels_with_contact.map(|b| b.is_some() as u8),
-            wheel_contacts: s.wheels_with_contact.map(|b| b.unwrap_or_default().into()),
+            prev_controls: (*s.prev_controls()).into(),
+            is_on_ground: s.is_on_ground() as u8,
+            wheels_with_contact: s.wheels_with_contact().map(|b| b.is_some() as u8),
+            wheel_contacts: s.wheels_with_contact().map(|b| b.unwrap_or_default().into()),
             has_jumped: s.has_jumped as u8,
             has_double_jumped: s.has_double_jumped as u8,
             has_flipped: s.has_flipped as u8,
@@ -229,8 +263,8 @@ impl From<&CarState> for RsfCarState {
             auto_flip_timer: s.auto_flip_timer,
             auto_flip_torque_scale: s.auto_flip_torque_scale,
             bump_cooldown_timer: s.bump_cooldown_timer,
-            has_world_contact: s.world_contact_normal.is_some() as u8,
-            world_contact_normal: s.world_contact_normal.unwrap_or(Vec3A::ZERO).into(),
+            has_world_contact: s.world_contact_normal().is_some() as u8,
+            world_contact_normal: s.world_contact_normal().unwrap_or(Vec3A::ZERO).into(),
             is_demoed: s.is_demoed as u8,
             demo_respawn_timer: s.demo_respawn_timer,
             bump_cooldown_victim: s.bump_cooldown_victim.unwrap_or(0) as u32,
@@ -241,50 +275,50 @@ impl From<&CarState> for RsfCarState {
     }
 }
 
+/// Copies every field; restored wheel contacts carry placeholder hit details, which the next tick replaces with measured ones.
 impl From<&RsfCarState> for CarState {
     fn from(s: &RsfCarState) -> Self {
-        CarState {
-            phys: rocketsim::PhysState {
-                pos: s.phys.pos.into(),
-                rot_mat: s.phys.rot_mat.into(),
-                vel: s.phys.vel.into(),
-                ang_vel: s.phys.ang_vel.into(),
-            },
-            controls: s.controls.into(),
-            prev_controls: s.prev_controls.into(),
-            is_on_ground: s.is_on_ground != 0,
-            wheels_with_contact: std::array::from_fn(|i| {
-                (s.wheels_with_contact[i] != 0).then(|| s.wheel_contacts[i].into())
-            }),
-            has_jumped: s.has_jumped != 0,
-            has_double_jumped: s.has_double_jumped != 0,
-            has_flipped: s.has_flipped != 0,
-            flip_rel_torque: s.flip_rel_torque.into(),
-            jump_ticks: s.jump_ticks,
-            jump_hold_broken: s.jump_hold_broken != 0,
-            flip_time: s.flip_time,
-            is_flipping: s.is_flipping != 0,
-            is_jumping: s.is_jumping != 0,
-            air_time: s.air_time,
-            air_time_since_jump: s.air_time_since_jump,
-            boost: s.boost,
-            time_since_boosted: s.time_since_boosted,
-            is_boosting: s.is_boosting != 0,
-            boosting_time: s.boosting_time,
-            is_supersonic: s.is_supersonic != 0,
-            supersonic_grace_timer: s.supersonic_grace_timer,
-            handbrake_val: s.handbrake_val,
-            is_auto_flipping: s.is_auto_flipping != 0,
-            auto_flip_timer: s.auto_flip_timer,
-            auto_flip_torque_scale: s.auto_flip_torque_scale,
-            bump_cooldown_timer: s.bump_cooldown_timer,
-            bump_cooldown_victim: (s.has_bump_cooldown_victim != 0)
-                .then_some(s.bump_cooldown_victim as usize),
-            last_extra_hit_tick: (s.has_last_extra_hit_tick != 0).then_some(s.last_extra_hit_tick),
-            world_contact_normal: (s.has_world_contact != 0).then(|| s.world_contact_normal.into()),
-            is_demoed: s.is_demoed != 0,
-            demo_respawn_timer: s.demo_respawn_timer,
-        }
+        // CarState's contact cache is private, so the state starts from the default and takes the contacts through setters.
+        let mut state = CarState::DEFAULT;
+        state.phys = rocketsim::PhysState {
+            pos: s.phys.pos.into(),
+            rot_mat: s.phys.rot_mat.into(),
+            vel: s.phys.vel.into(),
+            ang_vel: s.phys.ang_vel.into(),
+        };
+        state.controls = s.controls.into();
+        state.has_jumped = s.has_jumped != 0;
+        state.has_double_jumped = s.has_double_jumped != 0;
+        state.has_flipped = s.has_flipped != 0;
+        state.flip_rel_torque = s.flip_rel_torque.into();
+        state.jump_ticks = s.jump_ticks;
+        state.jump_hold_broken = s.jump_hold_broken != 0;
+        state.flip_time = s.flip_time;
+        state.is_flipping = s.is_flipping != 0;
+        state.is_jumping = s.is_jumping != 0;
+        state.air_time = s.air_time;
+        state.air_time_since_jump = s.air_time_since_jump;
+        state.boost = s.boost;
+        state.time_since_boosted = s.time_since_boosted;
+        state.is_boosting = s.is_boosting != 0;
+        state.boosting_time = s.boosting_time;
+        state.is_supersonic = s.is_supersonic != 0;
+        state.supersonic_grace_timer = s.supersonic_grace_timer;
+        state.handbrake_val = s.handbrake_val;
+        state.is_auto_flipping = s.is_auto_flipping != 0;
+        state.auto_flip_timer = s.auto_flip_timer;
+        state.auto_flip_torque_scale = s.auto_flip_torque_scale;
+        state.bump_cooldown_timer = s.bump_cooldown_timer;
+        state.bump_cooldown_victim =
+            (s.has_bump_cooldown_victim != 0).then_some(s.bump_cooldown_victim as usize);
+        state.last_extra_hit_tick = (s.has_last_extra_hit_tick != 0).then_some(s.last_extra_hit_tick);
+        state.is_demoed = s.is_demoed != 0;
+        state.demo_respawn_timer = s.demo_respawn_timer;
+
+        state.set_contact_flags(s.is_on_ground != 0, s.wheels_with_contact.map(|w| w != 0));
+        state.set_world_contact_normal((s.has_world_contact != 0).then(|| s.world_contact_normal.into()));
+        state.set_prev_controls(s.prev_controls.into());
+        state
     }
 }
 
@@ -346,6 +380,8 @@ impl From<&RsfBallState> for BallState {
                 last_damage_tick: (s.ds_has_damage_tick != 0).then_some(s.ds_last_damage_tick),
             },
             tick_count_since_kickoff: s.tick_count_since_kickoff,
+            // A set ball is awake, so a teleport never leaves it asleep.
+            ..BallState::DEFAULT
         }
     }
 }
@@ -467,7 +503,7 @@ fn guarded<T>(fallback: T, f: impl FnOnce() -> Result<T, String>) -> T {
 /// ABI revision for matching generated headers and libraries.
 #[unsafe(no_mangle)]
 pub extern "C" fn rsf_abi_version() -> u32 {
-    2
+    4
 }
 /// Thread-local message, valid until the next API call on the same thread.
 #[unsafe(no_mangle)]
@@ -631,9 +667,9 @@ pub unsafe extern "C" fn rsf_arena_add_car(
         let body = if config.is_null() {
             CarBodyConfig::OCTANE
         } else {
-            unsafe { input(config)? }.into()
+            CarBodyConfig::try_from(unsafe { input(config)? })?
         };
-        if !body.hitbox_size.is_finite() || body.hitbox_size.min_element() <= 0.0 {
+        if !body.hitbox_size().is_finite() || body.hitbox_size().min_element() <= 0.0 {
             return Err("invalid hitbox".to_owned());
         }
         Ok(unsafe { arena(p)? }.arena.add_car(team, body) as u32)
@@ -770,7 +806,7 @@ pub unsafe extern "C" fn rsf_arena_set_car_state(
         let a = unsafe { arena(p)? };
         let i = car_index(a, idx)?;
         let state = unsafe { input(state)? };
-        a.arena.set_car_state(i, state.into());
+        a.arena.seed_car_state(i, state.into());
         Ok(0)
     })
 }
@@ -853,10 +889,17 @@ pub unsafe extern "C" fn rsf_arena_set_ball_state(
         Ok(0)
     })
 }
+/// Mixed into a kickoff's seed for the arena's own generator, so where cars respawn doesn't follow from where they kicked off.
+const RESPAWN_SEED_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Starts a kickoff. A seed of 0 or more picks the spawns and reseeds the arena, so later respawns repeat too.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rsf_arena_reset_kickoff(p: *mut FfiArena, seed: i64) -> c_int {
     guarded(-1, || {
         let a = unsafe { arena(p)? };
+        if seed >= 0 {
+            a.arena.rng.seed(seed as u64 ^ RESPAWN_SEED_MIX);
+        }
         a.arena
             .reset_to_random_kickoff((seed >= 0).then_some(seed as u64));
         a.events.clear();
@@ -926,12 +969,10 @@ pub unsafe extern "C" fn rsf_arena_set_pad_state(
         {
             return Err("inconsistent pad state".to_owned());
         }
-        a.arena.set_boost_pad_state(
-            i,
-            BoostPadState {
-                cooldown: s.cooldown,
-            },
-        );
+        // Only the cooldown is set; the cars touching the pad stay, so a car on it doesn't pick it up again.
+        let mut state = a.arena.get_boost_pad_state(i);
+        state.cooldown = s.cooldown;
+        a.arena.set_boost_pad_state(i, state);
         Ok(0)
     })
 }
@@ -974,7 +1015,7 @@ pub struct RsfBump {
 }
 
 /// Caller-allocated output of rsf_arena_step_snapshot.
-/// The caller sets every pointer and count; the call fills the buffers and writes bumpsWritten and isBallScored.
+/// The caller sets every pointer and count; the call fills the buffers and writes bumpsWritten, isBallScored and lastScoredTick.
 /// Counts must equal the arena's: numCars = rsf_arena_num_cars, numPads = rsf_arena_num_pads,
 /// numTiles = rsf_arena_num_tiles (0 outside Dropshot). A buffer pointer may be null only when its count is 0.
 #[repr(C)]
@@ -999,6 +1040,8 @@ pub struct RsfStepOutput {
     pub bumps_written: u32,
     /// rsf_arena_is_ball_scored after the last tick.
     pub is_ball_scored: u8,
+    /// Latest tick of the step, counted from 1, after which rsf_arena_is_ball_scored held; 0 when none.
+    pub last_scored_tick: u32,
 }
 
 /// Owned ball-only arena for predicting ball trajectories. Each handle requires exclusive access.
@@ -1086,7 +1129,7 @@ pub unsafe extern "C" fn rsf_arena_step_snapshot(
         }
         for (i, result) in results.iter_mut().enumerate() {
             *result = RsfStepCarResult {
-                was_on_ground: a.arena.get_car_state(i).is_on_ground as u8,
+                was_on_ground: a.arena.get_car_state(i).is_on_ground() as u8,
                 ..Default::default()
             };
         }
@@ -1095,6 +1138,7 @@ pub unsafe extern "C" fn rsf_arena_step_snapshot(
         }
 
         let mut bump_count = 0u32;
+        let mut last_scored_tick = 0u32;
         for tick in 0..u64::from(ticks) {
             let ball_pos_before: RsfVec3 = a.arena.get_ball_state().pos.into();
             for event in a.arena.step_tick() {
@@ -1122,7 +1166,10 @@ pub unsafe extern "C" fn rsf_arena_step_snapshot(
                 }
             }
             for (i, result) in results.iter_mut().enumerate() {
-                result.was_on_ground |= a.arena.get_car_state(i).is_on_ground as u8;
+                result.was_on_ground |= a.arena.get_car_state(i).is_on_ground() as u8;
+            }
+            if a.arena.is_ball_scored() {
+                last_scored_tick = tick as u32 + 1;
             }
         }
 
@@ -1138,15 +1185,14 @@ pub unsafe extern "C" fn rsf_arena_step_snapshot(
         }
         out.bumps_written = bump_count;
         out.is_ball_scored = a.arena.is_ball_scored() as u8;
+        out.last_scored_tick = last_scored_tick;
         Ok(0)
     })
 }
 
 /// Teleports a car like rsf_arena_set_car_state, but keeps the native state callers usually cannot map:
-/// jumpHoldBroken, lastExtraHitTick (with hasLastExtraHitTick),
-/// and the hit details of each wheel that `mapped` marks in contact and that already was.
-/// wheelsWithContact comes from `mapped`, as does every other field;
-/// a wheel newly marked in contact takes its hit details from `mapped`.
+/// jumpHoldBroken and lastExtraHitTick (with hasLastExtraHitTick).
+/// Every other field comes from `mapped`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rsf_arena_set_car_state_preserving(
     p: *mut FfiArena,
@@ -1157,16 +1203,11 @@ pub unsafe extern "C" fn rsf_arena_set_car_state_preserving(
         let a = unsafe { arena(p)? };
         let i = car_index(a, idx)?;
         let mapped = unsafe { input(mapped)? };
-        let native = *a.arena.get_car_state(i);
+        let native = a.arena.get_car_state(i);
         let mut state = CarState::from(mapped);
         state.jump_hold_broken = native.jump_hold_broken;
         state.last_extra_hit_tick = native.last_extra_hit_tick;
-        for (wheel, native_wheel) in state.wheels_with_contact.iter_mut().zip(native.wheels_with_contact) {
-            if wheel.is_some() && native_wheel.is_some() {
-                *wheel = native_wheel;
-            }
-        }
-        a.arena.set_car_state(i, state);
+        a.arena.seed_car_state(i, state);
         Ok(0)
     })
 }
@@ -1286,7 +1327,9 @@ pub unsafe extern "C" fn rsf_ball_predictor_set_tiles(
 }
 
 /// Predicts `num_ticks` ball states from `start`; out[i] is the state after i + 1 ticks.
-/// Each prediction is independent: it starts from `start` and the predictor's saved tiles.
+/// A prediction starts from `start` and the predictor's saved tiles.
+/// With a nonzero `keep_tiles` it starts from the tiles as the last prediction left them,
+/// for extending that prediction from its final state.
 /// The predictor has no game clock, so dsLastDamageTick is an age in both `start` and `out`:
 /// ticks since the ball last damaged tiles (the game's rsf_arena_tick_count minus its dsLastDamageTick).
 /// Returns the first index whose state scores, -1 if none does, or INT32_MIN on failure.
@@ -1295,6 +1338,7 @@ pub unsafe extern "C" fn rsf_ball_predict(
     p: *mut FfiBallPredictor,
     start: *const RsfBallState,
     num_ticks: u32,
+    keep_tiles: u8,
     out: *mut RsfBallState,
 ) -> i32 {
     guarded(i32::MIN, || {
@@ -1308,7 +1352,7 @@ pub unsafe extern "C" fn rsf_ball_predict(
 
         // Contacts cached by an earlier prediction would otherwise leak into this one.
         arena.clear_persistent_manifolds();
-        if let Some(tiles) = predictor.tiles {
+        if let Some(tiles) = predictor.tiles.filter(|_| keep_tiles == 0) {
             arena.set_tile_states(tiles);
         }
 

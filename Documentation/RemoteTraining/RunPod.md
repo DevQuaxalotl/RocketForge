@@ -17,6 +17,9 @@ Docker Hub, Cloudflare R2, W&B, the local environment file, the smoke test, and 
    - **Container Image:** `docker.io/DOCKERHUB_USER/rocketforge:latest`
    - **Registry Credentials:** the registry authentication that you added.
    - **Container Disk:** **40 GB**, for libtorch, build artifacts, and checkpoints.
+   - **Volume Disk:** **0 GB**.
+     RunPod mounts a volume at `/workspace` by default, which would hide the image's own `/workspace/RocketForge`.
+     If you need a volume, give it another mount path.
    - **Environment Variables:** connect each variable to its matching secret.
    - **Start Command:** leave it empty.
      The trainer defaults to the saved training queue of the agent baked into `forge_app_state.json`.
@@ -46,6 +49,8 @@ Docker Hub, Cloudflare R2, W&B, the local environment file, the smoke test, and 
    stop-training
    ```
 
+   While the pod is still seeding, this ends the seed and terminates the pod without training.
+   If the disk holds checkpoints from an earlier start of the same pod, they're exported first.
    To skip the current stage and continue with the next queued one, run `kill -USR1 1` instead.
 
 ## Self-termination
@@ -55,7 +60,7 @@ What happens next depends on the export:
 
 - **The export succeeds:** the entrypoint calls `runpodctl remove pod $RUNPOD_POD_ID`,
   and the pod self-terminates, so billing stops with no idle time.
-  Look for `[entrypoint] Export verified. Self-terminating RunPod pod ...`.
+  Look for `[entrypoint] Nothing left to save. Self-terminating RunPod pod ...`.
 - **The export fails:** the pod idles with an `Export FAILED — idling` banner.
   Idling protects the checkpoints from being destroyed with the disk.
   Fix the credentials, run the export again, and then terminate the pod manually.
@@ -68,4 +73,4 @@ Self-termination happens only on a RunPod pod with R2 configured.
 |---|---|
 | The pod is stuck pulling, or shows an authentication error. | Check the RunPod **Container Registry Auth** username and token, and confirm that the image tag exists. |
 | The pod didn't self-terminate. | `runpodctl` is missing, or `RUNPOD_POD_ID` isn't set. Terminate the pod manually. |
-| The pod exits immediately, and the UI shows **No such container**. | The trainer stopped at startup, so the container exited and the pod self-terminated; the message means that the container is already gone. Check the pod log for `No version metadata or checkpoints found ... Use StartNewStage`, which means that your `continueExisting` queue's checkpoints weren't seeded. Run `push_models.ps1` so that R2 has them, or make the first stage a new one. A `Seeding Bots/.../Models` line means that the image is stale; rebuild it. |
+| The pod exits immediately, and the UI shows **No such container**. | The trainer stopped at startup, so the container exited and the pod self-terminated; the message means that the container is already gone. Check the pod log for a segment that `was not found`, which means that your `continueExisting` queue's checkpoints weren't seeded. Run `push_models.ps1` so that R2 has them, or make the first stage a new one. A `Seeding Bots/.../Models` line means that the image is stale; rebuild it. |

@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <algorithm>
 #include <iterator>
+#include <map>
+#include <utility>
 
 #ifdef __linux__
 #include <sched.h>
@@ -24,7 +26,7 @@
 
 #include <iostream>
 
-RLGC::ThreadPool RLGC::g_ThreadPool = {};
+RLGC::ThreadPool RLGC::g_ThreadPool;
 
 int RLGC::ParseCgroupV2CpuMaxCores(const std::string& contents) {
 	std::istringstream iss(contents);
@@ -55,9 +57,9 @@ int RLGC::ParseCgroupV1QuotaCores(long long quotaUs, long long periodUs) {
 	return (int)cores;
 }
 
-unsigned int RLGC::ResolveThreadCount(unsigned int hardwareConcurrency, int envOverride, int cgroupQuotaCores) {
-	if (envOverride > 0)
-		return (unsigned int)envOverride;   // explicit user override always wins
+unsigned int RLGC::ResolveThreadCount(unsigned int hardwareConcurrency, int threads, int cgroupQuotaCores) {
+	if (threads > 0)
+		return (unsigned int)threads; // an explicit count always wins
 
 	unsigned int n = hardwareConcurrency;
 	if (cgroupQuotaCores > 0 && (unsigned int)cgroupQuotaCores < n)
@@ -122,10 +124,10 @@ std::vector<int> RLGC::SelectBestNodeCpus(const std::vector<std::vector<int>>& n
 	return best;
 }
 
-unsigned int RLGC::ResolvePinnedThreadCount(unsigned int hardwareConcurrency, int envOverride, int cgroupQuotaCores, size_t cpuLimit) {
-	unsigned int base = ResolveThreadCount(hardwareConcurrency, envOverride, cgroupQuotaCores);
-	if (envOverride > 0)
-		return base;                       // explicit override wins; not node-capped
+unsigned int RLGC::ResolvePinnedThreadCount(unsigned int hardwareConcurrency, int threads, int cgroupQuotaCores, size_t cpuLimit) {
+	unsigned int base = ResolveThreadCount(hardwareConcurrency, threads, cgroupQuotaCores);
+	if (threads > 0)
+		return base; // an explicit count wins; not node-capped
 	if (cpuLimit > 0 && cpuLimit < (size_t)base)
 		base = (unsigned int)cpuLimit; // cap to one NUMA node's CPUs, or the affinity mask's CPUs on Windows
 	if (base < 1)
@@ -180,6 +182,22 @@ const std::vector<int>& RLGC::PreferredNodeCpus() {
 	return cpus;
 }
 
+RLGC::ScopedThreadPriorityBoost::ScopedThreadPriorityBoost() {
+#ifdef _WIN32
+	const HANDLE thread = GetCurrentThread();
+	_previous = GetThreadPriority(thread);
+	_raised = _previous != THREAD_PRIORITY_ERROR_RETURN && _previous < THREAD_PRIORITY_HIGHEST &&
+		SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+#endif
+}
+
+RLGC::ScopedThreadPriorityBoost::~ScopedThreadPriorityBoost() {
+#ifdef _WIN32
+	if (_raised)
+		SetThreadPriority(GetCurrentThread(), _previous);
+#endif
+}
+
 void RLGC::PinCurrentThreadToPreferredNode() {
 #ifdef __linux__
 	const std::vector<int>& cpus = PreferredNodeCpus();
@@ -227,31 +245,6 @@ static int DetectCgroupCpuQuotaCores() {
 	return 0;
 }
 
-// Read an integer environment variable, or invalidValue when unset/unparseable.
-static int ReadIntEnv(const char* name, int invalidValue) {
-	const char* raw = nullptr;
-#ifdef _WIN32
-	char* buf = nullptr;
-	size_t len = 0;
-	if (_dupenv_s(&buf, &len, name) == 0)
-		raw = buf;
-#else
-	raw = std::getenv(name);
-#endif
-	int value = invalidValue;
-	if (raw) {
-		try {
-			value = std::stoi(raw);
-		} catch (...) {
-			value = invalidValue;
-		}
-	}
-#ifdef _WIN32
-	free(buf);
-#endif
-	return value;
-}
-
 std::vector<int> RLGC::SelectPerformanceCoreCpus(const std::vector<ProcessorCoreInfo>& cores) {
 	if (cores.empty())
 		return {};
@@ -277,7 +270,7 @@ std::vector<int> RLGC::SelectPerformanceCoreCpus(const std::vector<ProcessorCore
 }
 
 #ifdef _WIN32
-// Cores with their efficiency class. Callers must have checked there is only one processor group, so bit positions are CPU indices.
+// Cores with their efficiency class. Bit positions are CPU indices only when there is a single processor group.
 static std::vector<RLGC::ProcessorCoreInfo> ReadProcessorCores() {
 	DWORD bufferBytes = 0;
 	GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bufferBytes);
@@ -315,6 +308,29 @@ static size_t ProcessAffinityCpuCount() {
 	if (!GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask))
 		return 0;
 	return (size_t)std::popcount((unsigned long long)processMask);
+}
+#else
+// The physical cores behind the CPUs the pool is pinned to, all of one class. Empty when the topology can't be read.
+static std::vector<RLGC::ProcessorCoreInfo> ReadProcessorCores() {
+	std::map<std::pair<int, int>, RLGC::ProcessorCoreInfo> coresByPackageAndId;
+
+	for (int cpu : RLGC::PreferredNodeCpus()) {
+		const std::string topology = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
+		std::ifstream packageFile(topology + "physical_package_id");
+		std::ifstream coreFile(topology + "core_id");
+
+		int package = 0, core = 0;
+		if (!(packageFile >> package) || !(coreFile >> core))
+			return {};
+
+		coresByPackageAndId[{package, core}].logicalCpus.push_back(cpu);
+	}
+
+	std::vector<RLGC::ProcessorCoreInfo> cores;
+	for (const auto& [id, core] : coresByPackageAndId)
+		cores.push_back(core);
+
+	return cores;
 }
 #endif
 
@@ -363,7 +379,7 @@ bool RLGC::RestrictProcessToPerformanceCores() {
 #endif
 }
 
-unsigned int RLGC::EffectiveThreadCount() {
+unsigned int RLGC::ThreadPool::ResolveThreads(int threads) {
 #ifdef _WIN32
 	// Cap at the CPUs the process affinity allows.
 	const size_t cpuLimit = ProcessAffinityCpuCount();
@@ -371,15 +387,76 @@ unsigned int RLGC::EffectiveThreadCount() {
 	const size_t cpuLimit = PreferredNodeCpus().size();
 #endif
 
-	return ResolvePinnedThreadCount(std::thread::hardware_concurrency(), ReadIntEnv("RLGC_NUM_THREADS", 0), DetectCgroupCpuQuotaCores(), cpuLimit);
+	return ResolvePinnedThreadCount(std::thread::hardware_concurrency(), threads, DetectCgroupCpuQuotaCores(), cpuLimit);
 }
 
-int RLGC::ResolveIdleSpinMicros(int envOverride) {
-	if (envOverride >= 0)
-		return envOverride;
-	return DEFAULT_IDLE_SPIN_MICROS;
+bool RLGC::ThreadPool::Configure(const ThreadPoolConfig& config) {
+	std::lock_guard lock(_configMutex);
+	if (_tp)
+		return config == _config;
+
+	_config = config;
+	return true;
 }
 
-int RLGC::EffectiveIdleSpinMicros() {
-	return ResolveIdleSpinMicros(ReadIntEnv("RLGC_SPIN_US", -1));
+unsigned int RLGC::ThreadPool::ResolvedThreadCount() const {
+	std::lock_guard lock(_configMutex);
+	return _tp ? (unsigned int)_tp->size() : ResolveThreads(_config.threads);
+}
+
+RLGC::MachineCpuCounts RLGC::CountCpus(const std::vector<ProcessorCoreInfo>& cores, int threadLimit) {
+	const auto capped = [threadLimit](size_t count) { return (int)std::min(count, (size_t)threadLimit); };
+
+	MachineCpuCounts counts;
+	counts.allCores.automaticThreads = threadLimit;
+	counts.allCores.physicalCores = cores.empty() ? threadLimit : capped(cores.size());
+
+	const std::vector<int> performanceCpus = SelectPerformanceCoreCpus(cores);
+	counts.hybrid = !performanceCpus.empty();
+	if (!counts.hybrid)
+		return counts;
+
+	const auto byClass = [](const ProcessorCoreInfo& a, const ProcessorCoreInfo& b) { return a.efficiencyClass < b.efficiencyClass; };
+	const int highestClass = std::max_element(cores.begin(), cores.end(), byClass)->efficiencyClass;
+	const auto isPerformanceCore = [highestClass](const ProcessorCoreInfo& core) { return core.efficiencyClass == highestClass; };
+
+	counts.performanceCores.automaticThreads = capped(performanceCpus.size());
+	counts.performanceCores.physicalCores = capped(std::count_if(cores.begin(), cores.end(), isPerformanceCore));
+	return counts;
+}
+
+RLGC::MachineCpuCounts RLGC::ReadMachineCpuCounts() {
+	std::vector<ProcessorCoreInfo> cores = ReadProcessorCores();
+
+#ifdef _WIN32
+	// RestrictProcessToPerformanceCores can't pick cores across processor groups, so such a machine counts as uniform.
+	if (GetActiveProcessorGroupCount() > 1) {
+		for (ProcessorCoreInfo& core : cores)
+			core.efficiencyClass = 0;
+	}
+#endif
+
+	const int automaticThreads = (int)ThreadPool().ResolvedThreadCount();
+	return CountCpus(cores, automaticThreads);
+}
+
+void RLGC::RunJobsAndRethrow(const std::function<void(int)>& job, int count) {
+	std::mutex mutex;
+	std::exception_ptr error;
+	g_ThreadPool.StartBatchedJobs(
+		[&](int index) {
+			try {
+				job(index);
+			} catch (...) {
+				std::lock_guard lock(mutex);
+				if (!error)
+					error = std::current_exception();
+			}
+		},
+		count,
+		false
+	);
+
+	if (error)
+		std::rethrow_exception(error);
 }

@@ -87,6 +87,8 @@ namespace RocketForge::SimulationAnalysis
 				throw CliUsageError("--max-ticks must be positive");
 			if (options.teamSize < 1 || options.teamSize > 3)
 				throw CliUsageError("--team-size must be between 1 and 3");
+			if (args.Get("--team-size") && options.stageResetName.empty())
+				throw CliUsageError("--team-size needs --stage-reset; the other reset modes don't add cars");
 			if (options.temperature <= 0.f)
 				throw CliUsageError("--temperature must be positive");
 
@@ -129,7 +131,7 @@ namespace RocketForge::SimulationAnalysis
 			const std::filesystem::path settingsPath = ResolveSettingsPath(args, options.agentName);
 			options.buildName = ResolveBuild(args, options.agentName, settingsPath);
 
-			const GGL::SegmentVersionSummary segment = ResolveSegment(args, options.agentName, options.buildName);
+			const RocketForge::SegmentVersionSummary segment = ResolveSegment(args, options.agentName, options.buildName);
 			options.segmentId = segment.id;
 
 			if (!hasSetupPath)

@@ -1,8 +1,8 @@
 #include <gtest/gtest.h>
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
 #include <Inference/InferenceModelSource.h>
 #include <StageQueue/StageQueueRunner.h>
@@ -41,7 +41,7 @@ namespace {
 
 	fs::path RegisterSimulationAgent(const std::string& name, int engine = 2) {
 		const fs::path root = RocketForgeTests::TestTempDir(name);
-		AgentRegistry::Register(name, [=] {
+		AgentRegistry::RegisterOrReplace(name, [=] {
 			std::unique_ptr<Agent> agent = std::make_unique<Agent>();
 			agent->agentName = name;
 			agent->modelPath = root;
@@ -74,13 +74,13 @@ TEST(AgentSimulation, LegacySnapshotsRestoreRecordedEngineAndIgnoreTheirPredicti
 		snapshot.agentSetup = CaptureAgentSetupSnapshot(Agent{});
 
 		nlohmann::json encoded;
-		GGL::JsonSave(snapshot, encoded);
+		RocketForge::JsonSave(snapshot, encoded);
 		encoded["agent_setup"].erase("training_engine_version");
 		encoded["agent_setup"].erase("ball_prediction_engine_version");
 		encoded["agent_setup"]["ball_pred_tick_rate"] = 60;
 
 		TrainingSetupSnapshot loaded;
-		ASSERT_TRUE(GGL::JsonLoad(encoded, loaded).empty());
+		ASSERT_TRUE(RocketForge::JsonLoad(encoded, loaded).empty());
 		ASSERT_TRUE(loaded.agentSetup);
 		EXPECT_EQ(loaded.agentSetup->trainingEngineVersion, engine == 0 ? 2 : engine);
 		EXPECT_EQ(loaded.agentSetup->ballPredictionEngineVersion, engine == 0 ? 2 : engine);
@@ -95,6 +95,29 @@ TEST(AgentSimulation, ContradictoryRecordedEnginesThrow) {
 
 	setup.trainingEngineVersion = 2;
 	EXPECT_NO_THROW(ResolveAgentSimulation(setup, 2));
+}
+
+TEST(AgentSimulation, SegmentsTrainedOnAnAddedEngineLoad) {
+	const int addedEngine = RocketSim::FIRST_CUSTOM_ENGINE_ID;
+	const fs::path path = RocketForgeTests::TestTempDir("added-engine") / "training_setup.json";
+
+	TrainingSetupSnapshot snapshot;
+	snapshot.engineVersion = addedEngine;
+	snapshot.agentSetup = CaptureAgentSetupSnapshot(Agent{});
+	snapshot.agentSetup->trainingEngineVersion = addedEngine;
+
+	nlohmann::json encoded;
+	RocketForge::JsonSave(snapshot, encoded);
+	std::ofstream(path) << encoded;
+
+	const std::optional<AgentSetupSnapshot> loaded = LoadModelAgentSetup(path);
+	ASSERT_TRUE(loaded);
+	EXPECT_EQ(loaded->trainingEngineVersion, addedEngine);
+
+	// 4 to 99 belong to no engine.
+	encoded["engine_version"] = addedEngine - 1;
+	std::ofstream(path) << encoded;
+	EXPECT_THROW(LoadModelAgentSetup(path), std::runtime_error);
 }
 
 TEST(AgentSimulation, RequiredEnginesIncludeThePredictorEvenWhenPredictionIsOff) {
@@ -146,7 +169,7 @@ TEST(AgentSimulation, ContinuedQueueAndDescendantsRestoreSavedProfileWithoutRewr
 	segment.stageName = "stage";
 	segment.folderName = storage.MakeSegmentFolderName(segment.segmentId, segment.stageName);
 	storage.SaveSegment(segment);
-	fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "100");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "100");
 
 	TrainingSetupSnapshot snapshot;
 	snapshot.engineVersion = 3;
@@ -154,7 +177,7 @@ TEST(AgentSimulation, ContinuedQueueAndDescendantsRestoreSavedProfileWithoutRewr
 	snapshot.agentSetup->trainingEngineVersion = 3;
 	snapshot.agentSetup->ballPredictionEngineVersion = 2;
 	const fs::path path = storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME;
-	ASSERT_TRUE(GGL::JsonSaveToFile(snapshot, path));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(snapshot, path));
 	const fs::file_time_type before = fs::last_write_time(path);
 
 	ForgeSettings settings;
@@ -171,6 +194,11 @@ TEST(AgentSimulation, ContinuedQueueAndDescendantsRestoreSavedProfileWithoutRewr
 	settings.stages = { stage, StageSettings{} };
 	settings.stages[1].stageName = "next";
 	settings.stages[1].targetTotalTimesteps = 2000;
+
+	ForgeSettings implicit = settings;
+	implicit.stages[0].agentSetupOverride.reset();
+	ResolveTrainingSimulation(implicit);
+	ASSERT_TRUE(implicit.stages[0].agentSetupOverride);
 
 	EXPECT_EQ(ResolveTrainingSimulation(settings), (std::vector<RocketSim::EngineId>{ RocketSim::EngineId::V3, RocketSim::EngineId::V2 }));
 	for (const StageSettings& entry : settings.stages) {

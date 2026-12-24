@@ -1,20 +1,29 @@
 #pragma once
 
+#include <QPointer>
 #include <QString>
 #include <QWidget>
 
 #include "Common/TableSortController.h"
 #include "Common/ModelCatalog.h"
 
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <TrainingSetup/SegmentVersioning.h>
 
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <vector>
+
+namespace RocketForgeTraining {
+    class TrainingBuildLock;
+}
 
 class QTableWidget;
 class QPushButton;
+class QToolButton;
+class QMenu;
+class QAction;
 class QLabel;
 class QComboBox;
 class AgentComboBox;
@@ -22,13 +31,14 @@ class QCheckBox;
 class QGroupBox;
 class QLineEdit;
 class TrainingSetupWindow;
+struct ExportSegmentChoice;
 namespace RocketForge { class TrainingStage; }
 
 /**
  * Widget for reviewing and managing saved training segments.
  * It provides destructive actions, RLBot and Bob submittal exports,
  * and access to the saved training-setup snapshot for each version.
- **/
+ */
 class VersionManagementDialog : public QWidget
 {
     Q_OBJECT
@@ -44,6 +54,8 @@ public:
         const QString& activeStageName,
         const QString& activeVersionId,
         QWidget* parent = nullptr);
+
+    /** Shows a build's files. While a dialog is open the change waits, because the dialog's question is about the files shown. */
     void SetContext(
         const QString& agentName,
         const QString& buildName,
@@ -55,6 +67,12 @@ public:
         const QString& activeStageName,
         const QString& activeVersionId);
 
+    /**
+     * Sets what readies an agent's saves before an import writes to them.
+     * It returns false when they can't be used, which cancels the import.
+     */
+    void SetSavePreparation(std::function<bool(const QString& agentName)> prepareSaves);
+
 public slots:
     void Refresh();
 
@@ -63,6 +81,13 @@ private slots:
     void PruneOldModels();
     void ImportExternalModel();
     void ExportRLBot();
+
+    /** Opens the multi-mode local RLBot export dialog pre-seeded with any selected segments. */
+    void ExportRLBotMultiMode();
+
+    /** Exports or removes each selected segment individually as its own RLBot bot. */
+    void ExportRLBotSelectedSeparately();
+
     void ExportForSubmittal();
     void EditNotes();
     void MoveBranch();
@@ -76,17 +101,33 @@ private:
 
     void RefreshFromCatalog();
     void ApplyCatalogUpdate();
+    void ApplyDeferredContext();
     QString CurrentAgentName() const;
     QString CurrentBuildName() const;
     QString CurrentStageName() const;
     QString CurrentBranchName() const;
-    bool IsViewingActiveTrainingStage() const;
     bool IsActiveTrainingRow(int row) const;
     bool IsImportedModelFolderRow(int row) const;
     bool CanMutateRow(int row);
+
+    /** Changing a segment goes through its stage. Returns false, after naming the stage, when a row's stage no longer exists. */
+    bool StagesExist(const std::vector<int>& rows);
+
+    /**
+     * Locks every build the rows are in until locks is destroyed, so no other trainer runs in them meanwhile.
+     * Leaves out the build this window trains, whose active segment CanMutateRow protects.
+     * Returns false, after saying which build is in use, when another trainer holds one.
+     */
+    bool LockBuilds(
+        const std::vector<int>& rows,
+        const QString& title,
+        std::vector<std::unique_ptr<RocketForgeTraining::TrainingBuildLock>>& locks
+    );
     std::string SelectedVersionId() const;
     std::vector<int> SelectedRows() const;
     int SelectedRow() const;
+    bool HasAnyExportableSegment() const;
+    std::vector<ExportSegmentChoice> CollectExportableSegments(bool requireDurableCheckpoints) const;
     void ApplyRowFilters();
     std::vector<int> CaptureColumnWidths() const;
     void RestoreColumnWidths(const std::vector<int>& columnWidths);
@@ -103,7 +144,6 @@ private:
     void RefreshBranches();
     void UpdateActionButtons();
     void UpdateDialogWidth();
-    void WithStage(const std::function<void(RocketForge::TrainingStage*)>& fn);
     void WithStageForRow(int row, const std::function<void(RocketForge::TrainingStage*)>& fn);
 	
 	/** Each column a version can have in order of sort priority */
@@ -154,6 +194,7 @@ private:
     QString m_activeBuildName;
     QString m_activeStageName;
     bool m_trainingActive = false;
+    std::function<bool(const QString& agentName)> m_prepareSaves;
     QString m_activeVersionId;
     AgentComboBox* m_agentCombo = nullptr;
     QComboBox* m_buildCombo = nullptr;
@@ -169,11 +210,15 @@ private:
     QPushButton* m_moveBranchBtn = nullptr;
     QPushButton* m_activeBtn = nullptr;
     QLabel* m_readOnlyLabel = nullptr;
-    QPushButton* m_rlbotBtn = nullptr;
+    QLabel* m_unreadableFilesLabel = nullptr;
+    QToolButton* m_rlbotBtn = nullptr;
+    QMenu* m_rlbotMenu = nullptr;
+    QAction* m_rlbotMultiModeAction = nullptr;
+    QAction* m_rlbotBatchSeparateAction = nullptr;
     QPushButton* m_submittalBtn = nullptr;
-    TrainingSetupWindow* m_trainingSetupWindow = nullptr;
+    QPointer<TrainingSetupWindow> m_trainingSetupWindow;
     TableSortController m_sortController;
-    std::vector<GGL::SegmentVersionSummary> m_versions;
+    std::vector<RocketForge::SegmentVersionSummary> m_versions;
     std::vector<std::string> m_versionBuildNames;
     std::vector<std::string> m_versionStageNames;
     std::vector<bool> m_versionIsImportedModelFolder;
@@ -181,4 +226,7 @@ private:
     std::shared_ptr<const ModelCatalogSnapshot> m_catalog;
     QString m_pendingBuild;
     bool m_catalogUpdateDeferred = false;
+
+    /** The change SetContext was last asked for while a dialog was open. */
+    std::function<void()> m_deferredContext;
 };

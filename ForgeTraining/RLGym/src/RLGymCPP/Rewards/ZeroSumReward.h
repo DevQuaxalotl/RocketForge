@@ -25,8 +25,14 @@ namespace RLGC {
 
 		ZeroSumReward(Reward* child, ZeroSumSettings settings);
 
+		/** The team settings, then the wrapped reward's own. */
+		std::string DescribeSettings() const override;
+
 		/** Writes wrapped values to caller-owned storage; out must not alias _lastRewards. */
 		void GetAllRewardsInto(const GameState& state, bool final, std::vector<float>& out) override;
+
+		/** Throws std::logic_error: a player's reward depends on both teams', so only the functions for all players can give it. */
+		float GetReward(const Player& player, const GameState& state, bool isFinal) override;
 
 	protected:
 		virtual std::vector<float> GetAllRewards(const GameState& state, bool final) override;

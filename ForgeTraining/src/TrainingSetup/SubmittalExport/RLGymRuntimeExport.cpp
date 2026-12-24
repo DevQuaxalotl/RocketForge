@@ -32,19 +32,13 @@ namespace RocketForgeTraining::SubmittalExportInternal
 				"#define RG_DIVIDER std::string(40, '=')\n";
 		}
 
-		std::string MakeMinimalRLGymCMake(const std::set<fs::path>& selectedComponentFiles)
-		{
+		std::string MakeMinimalRLGymCMake(const std::set<fs::path>& runtimeFiles) {
 			std::ostringstream cmake;
-			cmake <<
-				"cmake_minimum_required(VERSION 3.8)\n\n"
-				"project(RLGym)\n\n"
-				"add_library(RLGym STATIC\n"
-				"    src/RLGymCPP/Gamestates/GameState.cpp\n"
-				"    src/RLGymCPP/Gamestates/Player.cpp\n"
-				"    src/RLGymCPP/Gamestates/StateUtil.cpp\n"
-				"    src/RLGymCPP/BallPrediction/PredictionContext.cpp\n";
+			cmake << "cmake_minimum_required(VERSION 3.8)\n\n"
+					 "project(RLGym)\n\n"
+					 "add_library(RLGym STATIC\n";
 
-			for (const fs::path& relative : selectedComponentFiles) {
+			for (const fs::path& relative : runtimeFiles) {
 				if (IsCppSourceFile(relative))
 					cmake << "    " << relative.generic_string() << "\n";
 			}
@@ -75,14 +69,22 @@ namespace RocketForgeTraining::SubmittalExportInternal
 			"src/RLGymCPP/BasicTypes/Lists.h",
 			"src/RLGymCPP/CommonValues.h",
 			"src/RLGymCPP/Framework.h",
+			"src/RLGymCPP/TypeName.cpp",
+			"src/RLGymCPP/TypeName.h",
+			"src/RLGymCPP/Gamestates/DropshotTileLayout.cpp",
+			"src/RLGymCPP/Gamestates/DropshotTileLayout.h",
 			"src/RLGymCPP/Gamestates/GameState.cpp",
 			"src/RLGymCPP/Gamestates/GameState.h",
 			"src/RLGymCPP/Gamestates/Player.cpp",
 			"src/RLGymCPP/Gamestates/Player.h",
 			"src/RLGymCPP/Gamestates/StateUtil.cpp",
 			"src/RLGymCPP/Gamestates/StateUtil.h",
+			"src/RLGymCPP/Math.cpp",
 			"src/RLGymCPP/Math.h",
+			"src/RLGymCPP/ObsBuilders/CarSlots.h",
 			"src/RLGymCPP/ObsBuilders/ObsBuilder.h",
+			"src/RLGymCPP/ObsBuilders/AdvancedObs.h",
+			"src/RLGymCPP/ObsBuilders/AdvancedObs.cpp",
 			"src/RLGymCPP/BallPrediction/PredictionContext.cpp",
 			"src/RLGymCPP/BallPrediction/PredictionContext.h",
 			"src/RLGymCPP/BallPrediction/ProfiledObsBuilder.h",
@@ -90,7 +92,7 @@ namespace RocketForgeTraining::SubmittalExportInternal
 
 		rlgymFiles.insert(selectedComponentFiles.begin(), selectedComponentFiles.end());
 		CopyExplicitFiles(sourceRoot, destinationRoot, rlgymFiles);
-		WriteTextFile(destinationRoot / "CMakeLists.txt", MakeMinimalRLGymCMake(selectedComponentFiles));
+		WriteTextFile(destinationRoot / "CMakeLists.txt", MakeMinimalRLGymCMake(rlgymFiles));
 		WriteTextFile(destinationRoot / "src" / "RLGymCPP" / "Framework.h", MakeMinimalRLGymFramework());
 
 		const fs::path simSource = sourceRoot / "Sim";

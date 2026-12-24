@@ -2,14 +2,15 @@
 
 #include "CheckpointFingerprint.h"
 
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
 #include <Storage/BuildStorage.h>
+#include <Storage/StagedPath.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <limits>
 #include <map>
-#include <random>
 #include <system_error>
 
 using namespace std;
@@ -42,8 +43,7 @@ namespace
 		return (value >= 0.0 ? "+" : "") + Fixed(value, decimals);
 	}
 
-	string OptionalElo(bool available, double value)
-	{
+	string OptionalMmr(bool available, double value) {
 		return available ? Signed(value) : "N/A";
 	}
 
@@ -143,9 +143,8 @@ namespace
 		void WriteSummary()
 		{
 			const ModelBenchmarkResult& result = _result;
-			const size_t eloRatedGames = (size_t)count_if(result.games.begin(), result.games.end(), [](const auto& game) {
-				return game.includedInRating;
-			});
+			const size_t mmrRatedGames =
+				(size_t)count_if(result.games.begin(), result.games.end(), [](const auto& game) { return game.includedInRating; });
 
 			string modelNames;
 			for (size_t i = 0; i < result.modelNames.size(); ++i)
@@ -155,7 +154,16 @@ namespace
 			_writer.Row({ "Field", "Value" }, HEADER_ROW);
 			_writer.Row({ "Library Format Version", "1" });
 			_writer.Row({ "Run ID", _input.runId });
+			_writer.Row({"Game Mode", RocketForge::FormatGameModeName(result.gameMode)});
 			_writer.Row({ "RocketSim Versions", ModelBenchmarkRocketSimVersionsText(result.rocketSimVersions) });
+
+			// The names above are for reading; an import needs the ids to tell added simulators apart.
+			string simulatorIds;
+			for (const int version : ResolveModelBenchmarkSimulatorVersions(result.rocketSimVersions))
+				simulatorIds += (simulatorIds.empty() ? "" : ", ") + to_string(version);
+
+			_writer.Row({"Simulator IDs", simulatorIds});
+
 			if (!_input.environmentComparisonNote.empty())
 				_writer.Row({ "Environment Comparison", _input.environmentComparisonNote });
 
@@ -172,7 +180,8 @@ namespace
 			_writer.Row({ "Maximum Games", to_string(result.maxGames) });
 			_writer.Row({ "Scored Games", to_string(result.scoredGames) });
 			_writer.Row({ "No-Result Games", to_string(result.noResultGames) });
-			_writer.Row({ "Elo-Rated Games", to_string(eloRatedGames) });
+			_writer.Row({"MMR-Rated Games", to_string(mmrRatedGames)});
+			_writer.Row({"MMR Scale Version", to_string(RocketForge::MMR_SCALE_VERSION)});
 			_writer.Row({ "Total Elapsed Seconds", Fixed(result.elapsedSeconds, 3) });
 			_writer.Row({ "Simulation Seconds", Fixed(result.simulationSeconds, 3) });
 			_writer.Row({ "Simulation Games / Second", Fixed(result.gamesPerSecond, 2) });
@@ -185,26 +194,35 @@ namespace
 			_writer.Row({ "Kickoff Goal Window Seconds", Fixed(result.kickoffGoalWindowSeconds, 3) });
 			_writer.Row({ "Stochastic Kickoff", result.kickoffInferenceSettingsMixed ? "Mixed" : YesNo(result.stochasticKickoff) });
 			_writer.Row({ "Kickoff Temperature", result.kickoffInferenceSettingsMixed ? "N/A" : Fixed(result.kickoffTemperature, 3) });
+			_writer.Row({"Action Sampling", result.sampleActions ? "Sampled from the policy" : "Most likely action"});
+			_writer.Row({"Matched Entropy", result.matchedEntropy > 0.0f ? Fixed(result.matchedEntropy, 3) : "Off"});
+
+			const string startLibraryText = result.startLibraryPath.filename().string() + " (" + to_string(result.startLibraryStates) +
+				" states, " + result.startLibraryHash + ")";
+			const string kickoffText = result.startLibraryPath.empty() ? "Kickoffs" : "Kickoffs, entropy matched on " + startLibraryText;
+			_writer.Row({"Start States", result.kickoffStarts ? kickoffText : startLibraryText});
+
 			_writer.Row({ "Kickoff Goal Count", to_string(result.kickoffGoalCount) });
 			_writer.Row({ "Post-Kickoff Goal Count", to_string(result.postKickoffGoalCount) });
 
 			// Multiply in float: promoting to double first can change the last rounded digit.
-			const float confidencePercent = result.eloRangeConfidence * 100.0f;
-			_writer.Row({ "Elo Range Confidence", Fixed(confidencePercent, 2) + "%" });
-			_writer.Row({ "Overall Elo Available", YesNo(result.overallEloAvailable) });
-			_writer.Row({ "Kickoff Elo Available", YesNo(result.kickoffEloAvailable) });
-			_writer.Row({ "Post-Kickoff Elo Available", YesNo(result.postKickoffEloAvailable) });
-			_writer.Row({
-				"Pairing Note",
-				"Overall Elo connects models through every eligible matchup, including indirect comparisons through shared opponents. "
-				"Each model pair has equal total rating weight, divided across the selected modes both models support. "
-				"Timing Elo splits those same outcomes by goal time; "
-				"all three Elo columns use the worst overall model's overall rating as zero, so timing Elo may be negative. "
-				"N/A means that timing subset does not connect every selected model. Records also include no-results from completed groups. "
-				"Optional statistics cover all physically completed simulation steps, including an unmatched half if a run is cancelled. "
-				"Event statistics are normalized to one game per five minutes of simulated game time. "
-				"Statistics are exported for all modes combined and separately for 1v1, 2v2, and 3v3."
-			});
+			const float confidencePercent = result.mmrRangeConfidence * 100.0f;
+			_writer.Row({"MMR Range Confidence", Fixed(confidencePercent, 2) + "%"});
+			_writer.Row({"Overall MMR Available", YesNo(result.overallMmrAvailable)});
+			_writer.Row({"Kickoff MMR Available", YesNo(result.kickoffMmrAvailable)});
+			_writer.Row({"Post-Kickoff MMR Available", YesNo(result.postKickoffMmrAvailable)});
+			_writer.Row(
+				{"Pairing Note",
+				 "Ratings use the same Gaussian performance model and MMR scale as skill tracking. "
+				 "Overall MMR connects models through every eligible matchup, including indirect comparisons through shared opponents. "
+				 "Each model pair has equal total rating weight, divided across the selected modes both models support. "
+				 "Timing MMR splits those same outcomes by goal time; "
+				 "all three MMR columns use the worst overall model's overall rating as zero, so timing MMR may be negative. "
+				 "N/A means that timing subset does not connect every selected model. Records also include no-results from completed groups. "
+				 "Optional statistics cover all physically completed simulation steps, including an unmatched half if a run is cancelled. "
+				 "Event statistics are normalized to one game per five minutes of simulated game time. "
+				 "Statistics are exported for all modes combined and separately for 1v1, 2v2, and 3v3."}
+			);
 			_writer.Row({ "Models", modelNames });
 			_writer.CloseWorksheet();
 		}
@@ -247,29 +265,40 @@ namespace
 		void WriteOverallRanking()
 		{
 			_writer.OpenWorksheet("Overall Ranking");
-			_writer.Row({
-				"Rank", "Model", "Benchmark Elo", "Elo Range Low", "Elo Range High",
-				"1v1 Elo", "2v2 Elo", "3v3 Elo", "Better Than",
-				"Record Wins", "Record Losses", "Record Win %", "Record No Results"
-			}, HEADER_ROW);
+			_writer.Row(
+				{"Rank",
+				 "Model",
+				 "MMR",
+				 "MMR Range Low",
+				 "MMR Range High",
+				 "1v1",
+				 "2v2",
+				 "3v3",
+				 "Better Than",
+				 "Record Wins",
+				 "Record Losses",
+				 "Record Win %",
+				 "Record No Results"},
+				HEADER_ROW
+			);
 
-			const bool overallAvailable = _result.overallEloAvailable;
+			const bool overallAvailable = _result.overallMmrAvailable;
 			for (const ModelBenchmarkRankingRow& row : _result.rankings) {
-				_writer.Row({
-					overallAvailable ? to_string(row.rank) : "N/A",
-					row.modelName,
-					OptionalElo(overallAvailable, row.relativeElo),
-					OptionalElo(overallAvailable, row.rangeLow),
-					OptionalElo(overallAvailable, row.rangeHigh),
-					OptionalElo(row.elo1v1Available, row.elo1v1),
-					OptionalElo(row.elo2v2Available, row.elo2v2),
-					OptionalElo(row.elo3v3Available, row.elo3v3),
-					row.betterThanSummary,
-					to_string(row.totalRecord.wins),
-					to_string(row.totalRecord.losses),
-					WinPercent(row.totalRecord),
-					to_string(row.totalRecord.noResults)
-				});
+				_writer.Row(
+					{overallAvailable ? to_string(row.rank) : "N/A",
+					 row.modelName,
+					 OptionalMmr(overallAvailable, row.relativeMmr),
+					 OptionalMmr(overallAvailable, row.rangeLow),
+					 OptionalMmr(overallAvailable, row.rangeHigh),
+					 OptionalMmr(row.mmr1v1Available, row.mmr1v1),
+					 OptionalMmr(row.mmr2v2Available, row.mmr2v2),
+					 OptionalMmr(row.mmr3v3Available, row.mmr3v3),
+					 row.betterThanSummary,
+					 to_string(row.totalRecord.wins),
+					 to_string(row.totalRecord.losses),
+					 WinPercent(row.totalRecord),
+					 to_string(row.totalRecord.noResults)}
+				);
 			}
 
 			_writer.CloseWorksheet();
@@ -286,30 +315,39 @@ namespace
 			});
 
 			_writer.OpenWorksheet("Goal-Timing Breakdown");
-			_writer.Row({
-				"Model", "Overall Elo",
-				"Kickoff Elo", "Kickoff Elo Range Low", "Kickoff Elo Range High", "Kickoff Games", "Kickoff Elo Available",
-				"Post-Kickoff Elo", "Post-Kickoff Elo Range Low", "Post-Kickoff Elo Range High",
-				"Post-Kickoff Games", "Post-Kickoff Elo Available",
-				"Kickoff Delta"
-			}, HEADER_ROW);
+			_writer.Row(
+				{"Model",
+				 "Overall MMR",
+				 "Kickoff MMR",
+				 "Kickoff MMR Range Low",
+				 "Kickoff MMR Range High",
+				 "Kickoff Games",
+				 "Kickoff MMR Available",
+				 "Post-Kickoff MMR",
+				 "Post-Kickoff MMR Range Low",
+				 "Post-Kickoff MMR Range High",
+				 "Post-Kickoff Games",
+				 "Post-Kickoff MMR Available",
+				 "Kickoff Delta"},
+				HEADER_ROW
+			);
 
 			for (const ModelBenchmarkBreakdownRow& row : sortedBreakdown) {
-				_writer.Row({
-					row.modelName,
-					OptionalElo(_result.overallEloAvailable, row.combinedElo),
-					OptionalElo(row.kickoffEloAvailable, row.kickoffElo),
-					OptionalElo(row.kickoffEloAvailable, row.kickoffRangeLow),
-					OptionalElo(row.kickoffEloAvailable, row.kickoffRangeHigh),
-					to_string(row.kickoffGames),
-					YesNo(row.kickoffEloAvailable),
-					OptionalElo(row.postKickoffEloAvailable, row.postKickoffElo),
-					OptionalElo(row.postKickoffEloAvailable, row.postKickoffRangeLow),
-					OptionalElo(row.postKickoffEloAvailable, row.postKickoffRangeHigh),
-					to_string(row.postKickoffGames),
-					YesNo(row.postKickoffEloAvailable),
-					OptionalElo(row.kickoffEloAvailable && row.postKickoffEloAvailable, row.kickoffDelta)
-				});
+				_writer.Row(
+					{row.modelName,
+					 OptionalMmr(_result.overallMmrAvailable, row.combinedMmr),
+					 OptionalMmr(row.kickoffMmrAvailable, row.kickoffMmr),
+					 OptionalMmr(row.kickoffMmrAvailable, row.kickoffRangeLow),
+					 OptionalMmr(row.kickoffMmrAvailable, row.kickoffRangeHigh),
+					 to_string(row.kickoffGames),
+					 YesNo(row.kickoffMmrAvailable),
+					 OptionalMmr(row.postKickoffMmrAvailable, row.postKickoffMmr),
+					 OptionalMmr(row.postKickoffMmrAvailable, row.postKickoffRangeLow),
+					 OptionalMmr(row.postKickoffMmrAvailable, row.postKickoffRangeHigh),
+					 to_string(row.postKickoffGames),
+					 YesNo(row.postKickoffMmrAvailable),
+					 OptionalMmr(row.kickoffMmrAvailable && row.postKickoffMmrAvailable, row.kickoffDelta)}
+				);
 			}
 
 			_writer.CloseWorksheet();
@@ -335,33 +373,45 @@ namespace
 			});
 
 			_writer.OpenWorksheet("Pairwise Summary");
-			_writer.Row({
-				"Model", "Opponent", "Mode", "Mode Elo",
-				"Combined Wins", "Combined Losses", "Combined Win %", "Combined No Results",
-				"Kickoff Wins", "Kickoff Losses", "Kickoff Win %",
-				"Post-Kickoff Wins", "Post-Kickoff Losses", "Post-Kickoff Win %",
-				"Kickoff vs Post-Kickoff Delta", "Timing Delta Available"
-			}, HEADER_ROW);
+			_writer.Row(
+				{"Model",
+				 "Opponent",
+				 "Mode",
+				 "Mode MMR",
+				 "Combined Wins",
+				 "Combined Losses",
+				 "Combined Win %",
+				 "Combined No Results",
+				 "Kickoff Wins",
+				 "Kickoff Losses",
+				 "Kickoff Win %",
+				 "Post-Kickoff Wins",
+				 "Post-Kickoff Losses",
+				 "Post-Kickoff Win %",
+				 "Kickoff vs Post-Kickoff Delta",
+				 "Timing Delta Available"},
+				HEADER_ROW
+			);
 
 			for (const ModelBenchmarkPairwiseRow& row : sortedPairwise) {
-				_writer.Row({
-					row.modelName,
-					row.opponentName,
-					row.modeName,
-					Signed(row.modeElo),
-					to_string(row.combined.wins),
-					to_string(row.combined.losses),
-					WinPercent(row.combined),
-					to_string(row.combined.noResults),
-					to_string(row.kickoff.wins),
-					to_string(row.kickoff.losses),
-					WinPercent(row.kickoff),
-					to_string(row.postKickoff.wins),
-					to_string(row.postKickoff.losses),
-					WinPercent(row.postKickoff),
-					row.timingDeltaAvailable ? Fixed(row.kickoffVsPostKickoffDeltaPercent, 1) + "%" : "N/A",
-					YesNo(row.timingDeltaAvailable)
-				});
+				_writer.Row(
+					{row.modelName,
+					 row.opponentName,
+					 row.modeName,
+					 OptionalMmr(row.modeMmrAvailable, row.modeMmr),
+					 to_string(row.combined.wins),
+					 to_string(row.combined.losses),
+					 WinPercent(row.combined),
+					 to_string(row.combined.noResults),
+					 to_string(row.kickoff.wins),
+					 to_string(row.kickoff.losses),
+					 WinPercent(row.kickoff),
+					 to_string(row.postKickoff.wins),
+					 to_string(row.postKickoff.losses),
+					 WinPercent(row.postKickoff),
+					 row.timingDeltaAvailable ? Fixed(row.kickoffVsPostKickoffDeltaPercent, 1) + "%" : "N/A",
+					 YesNo(row.timingDeltaAvailable)}
+				);
 			}
 
 			_writer.CloseWorksheet();
@@ -374,7 +424,7 @@ namespace
 				"Model A Index", "Model A", "Model B Index", "Model B",
 				"Blue Index", "Blue Model", "Orange Index", "Orange Model",
 				"Mode", "Goal Time Seconds", "Goal Timing", "Goal Scored", "Winner Index", "Winner",
-				"Included In Rating", "Mirror Completed"
+				"Included In Rating", "Mirror Completed", "Source Run", "Source Game ID"
 			};
 
 			const size_t maxRows = SpreadsheetXmlWriter::MAX_DATA_ROWS;
@@ -389,26 +439,29 @@ namespace
 				const size_t end = std::min(begin + maxRows, games.size());
 				for (size_t gameIndex = begin; gameIndex < end; ++gameIndex) {
 					const ModelBenchmarkGameMetadata& game = games[gameIndex];
-					_writer.Row({
-						to_string(game.gameId),
-						to_string(game.snapshotId),
-						to_string(game.modelA),
-						ModelName(game.modelA),
-						to_string(game.modelB),
-						ModelName(game.modelB),
-						to_string(game.blueModel),
-						ModelName(game.blueModel),
-						to_string(game.orangeModel),
-						ModelName(game.orangeModel),
-						to_string(game.mode) + "v" + to_string(game.mode),
-						Fixed(game.goalTimeSeconds, 3),
-						GoalTimingLabel(game.goalTiming),
-						YesNo(game.goalScored),
-						game.winner >= 0 ? to_string(game.winner) : "--",
-						ModelName(game.winner),
-						YesNo(game.includedInRating),
-						YesNo(game.mirrorCompleted)
-					});
+					const bool wasSaved = game.sourceRun >= 0;
+					_writer.Row(
+						{to_string(game.gameId),
+						 to_string(game.snapshotId),
+						 to_string(game.modelA),
+						 ModelName(game.modelA),
+						 to_string(game.modelB),
+						 ModelName(game.modelB),
+						 to_string(game.blueModel),
+						 ModelName(game.blueModel),
+						 to_string(game.orangeModel),
+						 ModelName(game.orangeModel),
+						 to_string(game.mode) + "v" + to_string(game.mode),
+						 Fixed(game.goalTimeSeconds, 3),
+						 GoalTimingLabel(game.goalTiming),
+						 YesNo(game.goalScored),
+						 game.winner >= 0 ? to_string(game.winner) : "--",
+						 ModelName(game.winner),
+						 YesNo(game.includedInRating),
+						 YesNo(game.mirrorCompleted),
+						 wasSaved ? to_string(game.sourceRun) : string(),
+						 wasSaved ? to_string(game.sourceGameId) : string()}
+					);
 				}
 
 				_writer.CloseWorksheet();
@@ -537,9 +590,7 @@ bool RocketForgeTraining::WriteModelBenchmarkExport(const fs::path& path, const 
 		return false;
 	}
 
-	// A unique staging name keeps concurrent exports to one path from sharing a temp file.
-	fs::path stagingPath = path;
-	stagingPath += "." + to_string(random_device{}()) + ".tmp";
+	const fs::path stagingPath = MakeStagingPath(path);
 
 	bool written = false;
 	try {
@@ -549,7 +600,8 @@ bool RocketForgeTraining::WriteModelBenchmarkExport(const fs::path& path, const 
 			SpreadsheetXmlWriter writer(file);
 			WorkbookWriter(writer, input).Write();
 			writer.Finish();
-			written = static_cast<bool>(file.flush());
+			file.close();
+			written = static_cast<bool>(file);
 		}
 	} catch (const exception& failure) {
 		if (error)
@@ -564,7 +616,7 @@ bool RocketForgeTraining::WriteModelBenchmarkExport(const fs::path& path, const 
 		return false;
 	}
 
-	fs::rename(stagingPath, path, filesystemError);
+	filesystemError = RenameWithRetry(stagingPath, path);
 	if (filesystemError) {
 		const string message = filesystemError.message();
 		fs::remove(stagingPath, filesystemError);

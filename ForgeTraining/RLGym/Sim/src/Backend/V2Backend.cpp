@@ -40,6 +40,10 @@ V2Backend::V2Backend(GameMode mode, const ArenaConfig& config, float tickRate) {
 
 	_arena = RocketSimV2::Arena::Create(mode, v2Config, tickRate);
 	_arena->SetCarBumpCallback(OnBump, this);
+
+	// v2 refuses the callback in the one mode that has no goals.
+	if (mode != GameMode::THE_VOID)
+		_arena->SetGoalScoreCallback(OnBallInGoal, this);
 }
 
 V2Backend::~V2Backend() {
@@ -58,6 +62,7 @@ void V2Backend::Step(int ticks, uint64_t startTick, const CarControls* controls,
 
 	out.bumps.clear();
 	_arena->tickCount = startTick;
+	_stepStartTick = startTick;
 	_stepResult = &out;
 	_arena->Step(ticks);
 	_stepResult = nullptr;
@@ -75,12 +80,68 @@ void V2Backend::ResetCarStepContact(uint32_t idx) {
 	_cars[idx]->ResetStepContactState();
 }
 
+CarContinuation V2Backend::GetCarContinuation(uint32_t idx) {
+	const RocketSimV2::Car& car = *_cars[idx];
+	const RocketSimV2::btVehicleRL& vehicle = car._bulletVehicle;
+
+	CarContinuation continuation;
+	continuation.motion = {car._rigidBody.getWorldTransform().m_origin, car._rigidBody.m_linearVelocity};
+
+	for (int i = 0; i < vehicle.getNumWheels(); i++) {
+		const RocketSimV2::btWheelInfoRL& wheel = vehicle.m_wheelInfo[i];
+		continuation.wheels[i] = {
+			wheel.m_steerAngle,
+			wheel.m_engineForce,
+			wheel.m_brake,
+			wheel.m_latFriction,
+			wheel.m_longFriction,
+			wheel.m_extraPushback,
+		};
+	}
+
+	return continuation;
+}
+
+void V2Backend::SetCarContinuation(uint32_t idx, const CarContinuation& continuation) {
+	RocketSimV2::Car& car = *_cars[idx];
+	car._rigidBody.getWorldTransform().m_origin = continuation.motion.pos;
+	car._rigidBody.m_linearVelocity = continuation.motion.vel;
+
+	RocketSimV2::btVehicleRL& vehicle = car._bulletVehicle;
+
+	for (int i = 0; i < vehicle.getNumWheels(); i++) {
+		RocketSimV2::btWheelInfoRL& wheel = vehicle.m_wheelInfo[i];
+		const CarContinuation::Wheel& saved = continuation.wheels[i];
+		wheel.m_steerAngle = saved.steerAngle;
+		wheel.m_engineForce = saved.engineForce;
+		wheel.m_brake = saved.brake;
+		wheel.m_latFriction = saved.latFriction;
+		wheel.m_longFriction = saved.longFriction;
+		wheel.m_extraPushback = saved.extraPushback;
+	}
+}
+
 BallState V2Backend::GetBallState() {
-	return _arena->ball->GetState();
+	BallState state = _arena->ball->GetState();
+
+	// v2 launches the ball by the ticks since it was last set, which a kickoff does.
+	state.ticksSinceKickoff = state.tickCountSinceUpdate;
+	return state;
 }
 
 void V2Backend::SetBallState(const BallState& state) {
 	_arena->ball->SetState(state);
+}
+
+BallContinuation V2Backend::GetBallContinuation() {
+	const btRigidBody& body = _arena->ball->_rigidBody;
+	return {{body.getWorldTransform().getOrigin(), body.getLinearVelocity()}};
+}
+
+void V2Backend::SetBallContinuation(const BallContinuation& continuation) {
+	btRigidBody& body = _arena->ball->_rigidBody;
+	body.getWorldTransform().setOrigin(continuation.motion.pos);
+	body.setLinearVelocity(continuation.motion.vel);
 }
 
 uint32_t V2Backend::NumPads() {
@@ -146,6 +207,13 @@ void V2Backend::OnBump(RocketSimV2::Arena*, RocketSimV2::Car* bumper, RocketSimV
 	V2Backend* backend = static_cast<V2Backend*>(userInfo);
 	if (backend->_stepResult)
 		backend->_stepResult->bumps.push_back({ backend->IndexOf(bumper), backend->IndexOf(victim), isDemo });
+}
+
+void V2Backend::OnBallInGoal(RocketSimV2::Arena* arena, Team, void* userInfo) {
+	// v2 calls this at the end of every tick the ball is in a goal, before it counts the tick.
+	V2Backend* backend = static_cast<V2Backend*>(userInfo);
+	if (backend->_stepResult)
+		backend->_stepResult->lastScoredTick = static_cast<int>(arena->tickCount - backend->_stepStartTick) + 1;
 }
 
 uint32_t V2Backend::IndexOf(const RocketSimV2::Car* car) const {

@@ -5,7 +5,9 @@
 #include "AgentModelPaths.h"
 #include "Storage/BuildStorage.h"
 
-#include <GigaLearnCPP/SkillReferenceRatings.h>
+#include <RocketForgeLearner/Ratings/SkillReferenceRatings.h>
+#include <RocketForgeLearner/Ratings/StoredSkillRatings.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 #include <nlohmann/json.hpp>
 
 #include <optional>
@@ -28,8 +30,7 @@ namespace
 		std::string targetBuild;
 		std::vector<SkillReferenceEntry> skillReferences;
 
-		void Serialize(GGL::JsonArchive& ar)
-		{
+		void Serialize(RocketForge::JsonArchive& ar) {
 			ar.Field("schema_version", schemaVersion);
 			ar.Field("target_agent", targetAgent);
 			ar.Field("target_build", targetBuild);
@@ -66,7 +67,7 @@ namespace
 
 	std::string BuildNameOrDefault(const std::string& buildName)
 	{
-		return buildName.empty() ? std::string(GGL::DEFAULT_BUILD_NAME) : buildName;
+		return buildName.empty() ? std::string(RocketForge::DEFAULT_BUILD_NAME) : buildName;
 	}
 
 	// The last component of a path saved on any OS; fs::path only splits on this OS's separators.
@@ -78,15 +79,21 @@ namespace
 	}
 }
 
-void RocketForgeTraining::SkillReferenceEntry::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForgeTraining::SkillReferenceEntry::Serialize(RocketForge::JsonArchive& ar) {
 	selection.Serialize(ar);
 
-	// Ratings load through GigaLearn's reader so training and this file agree on which modes are pending.
-	if (ar.IsSaving())
-		(*ar.Raw())[GGL::SKILL_REFERENCE_RATINGS_KEY] = skillRatings;
-	else if (ar.Contains(GGL::SKILL_REFERENCE_RATINGS_KEY))
-		skillRatings = GGL::ReadSkillReferenceRatings(ar.RawLoad()->at(GGL::SKILL_REFERENCE_RATINGS_KEY), MakeDisplayName(selection));
+	// Ratings load through the learner's reader so training and this file agree on which modes are pending.
+	// Ratings on an unknown scale stay pending; LoadSkillReferencesFromPath warns about those, since it knows the file.
+	if (ar.IsSaving()) {
+		int scaleVersion = RocketForge::MMR_SCALE_VERSION;
+		ar.Field(RocketForge::MMR_SCALE_KEY, scaleVersion);
+		ar.Field(RocketForge::SKILL_REFERENCE_RATINGS_KEY, skillRatings);
+	} else if (ar.Contains(RocketForge::SKILL_REFERENCE_RATINGS_KEY)) {
+		const auto& entry = *ar.RawLoad();
+		if (RocketForge::IsCurrentMmrScale(entry))
+			skillRatings =
+				RocketForge::ReadSkillReferenceRatings(entry.at(RocketForge::SKILL_REFERENCE_RATINGS_KEY), MakeDisplayName(selection));
+	}
 }
 
 std::vector<SkillReferenceEntry> RocketForgeTraining::StaticOpponentSelectionInternal::LoadSkillReferencesFromPath(const fs::path& path)
@@ -96,7 +103,16 @@ std::vector<SkillReferenceEntry> RocketForgeTraining::StaticOpponentSelectionInt
 		return {};
 
 	SkillReferenceDocument document = {};
-	GGL::JsonLoad(*j, document);
+	RocketForge::JsonLoad(*j, document);
+
+	const auto entries = j->find(RocketForge::SKILL_REFERENCES_LIST_KEY);
+
+	if (entries != j->end() && entries->is_array()) {
+		for (const nlohmann::json& entry : *entries) {
+			if (entry.is_object() && entry.contains(RocketForge::SKILL_REFERENCE_RATINGS_KEY))
+				RocketForge::ReadsStoredMmrScale(entry, path.string());
+		}
+	}
 
 	return DeduplicateReferences(document.skillReferences);
 }
@@ -114,7 +130,7 @@ void RocketForgeTraining::StaticOpponentSelectionInternal::SaveSkillReferencesTo
 	RequireResolvedSetups(SelectionsOf(document.skillReferences), "Skill reference");
 
 	nlohmann::json j;
-	GGL::JsonSave(document, j);
+	RocketForge::JsonSave(document, j);
 	WriteSelectionFile(path, j, SKILL_REFERENCE_FILE_KIND);
 }
 

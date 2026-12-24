@@ -5,11 +5,11 @@
 #include "RewardVisualizer/RewardComparisonWidget.h"
 
 #include <ForgeTraining.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <StageRegistry.h>
 #include <TrainingStage.h>
 #include <TrainingSetup/VersionManagement.h>
-#include <GigaLearnCPP/TrainingStorage.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
 
 #include <QAbstractItemView>
 #include <QComboBox>
@@ -52,8 +52,7 @@ namespace
         return item;
     }
 
-    QString SegmentDisplayLabel(const GGL::SegmentVersionSummary& segment)
-    {
+    QString SegmentDisplayLabel(const RocketForge::SegmentVersionSummary& segment) {
         QString label = QString::fromStdString(segment.id);
         if (segment.latestTimesteps > 0)
             label += QString(" - %1").arg(ForgeGUI::FormatTimesteps(segment.latestTimesteps));
@@ -130,8 +129,14 @@ TrainingSetupWindow::TrainingSetupWindow(const RocketForge::TrainingSetupSnapsho
     const int initialAgentIndex = m_agentCombo->findText(m_agentName);
     if (initialAgentIndex >= 0)
         m_agentCombo->setCurrentIndex(initialAgentIndex);
+
+    if (versionId.isEmpty())
+        m_stageDefaults = snapshot;
+
     RefreshBuildSelector(m_buildName);
     RefreshSegmentSelector(m_versionId);
+    if (m_stageDefaults)
+        m_segmentCombo->setCurrentIndex(0);
 
     connect(m_agentCombo, &QComboBox::currentTextChanged,
             this, &TrainingSetupWindow::OnAgentChanged);
@@ -140,12 +145,9 @@ TrainingSetupWindow::TrainingSetupWindow(const RocketForge::TrainingSetupSnapsho
     connect(m_segmentCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &TrainingSetupWindow::OnSegmentChanged);
 
-    const QString selectedVersionId = m_segmentCombo->currentData().toString();
-    const bool loadedSelectedSnapshot =
-        !selectedVersionId.isEmpty()
-        && selectedVersionId != m_versionId
-        && LoadSelectedSnapshot();
-    if (!loadedSelectedSnapshot) {
+    if (m_stageDefaults) {
+        ShowStageDefaults();
+    } else {
         RebuildPages();
         UpdateTitleLabels();
     }
@@ -168,8 +170,7 @@ void TrainingSetupWindow::OnAgentChanged(const QString& agentName)
     m_agentName = agentName;
     RefreshBuildSelector();
     RefreshSegmentSelector();
-    if (!LoadSelectedSnapshot())
-        LoadCurrentStageSnapshot();
+    LoadSelectedSnapshot();
 }
 
 void TrainingSetupWindow::OnBuildChanged(const QString& buildName)
@@ -179,8 +180,7 @@ void TrainingSetupWindow::OnBuildChanged(const QString& buildName)
 
     m_buildName = buildName.trimmed() == NoBuildLabel ? QString() : buildName.trimmed();
     RefreshSegmentSelector();
-    if (!LoadSelectedSnapshot())
-        LoadCurrentStageSnapshot();
+    LoadSelectedSnapshot();
 }
 
 void TrainingSetupWindow::OnSegmentChanged(int /*index*/)
@@ -242,13 +242,21 @@ void TrainingSetupWindow::RefreshSegmentSelector(const QString& preferredSegment
         m_buildName.toStdString(),
         {},
         false);
-    std::sort(m_segments.begin(), m_segments.end(), [](const GGL::SegmentVersionSummary& a, const GGL::SegmentVersionSummary& b) {
-        if (a.latestTimesteps != b.latestTimesteps)
-            return a.latestTimesteps < b.latestTimesteps;
-        return a.id < b.id;
-    });
+    std::sort(
+        m_segments.begin(),
+        m_segments.end(),
+        [](const RocketForge::SegmentVersionSummary& a, const RocketForge::SegmentVersionSummary& b) {
+            if (a.latestTimesteps != b.latestTimesteps)
+                return a.latestTimesteps < b.latestTimesteps;
+            return a.id < b.id;
+        }
 
-    for (const GGL::SegmentVersionSummary& segment : m_segments) {
+    );
+
+    if (m_stageDefaults && m_stageDefaults->agentName == m_agentName.toStdString())
+        m_segmentCombo->addItem(QString("Stage code - %1").arg(QString::fromStdString(m_stageDefaults->stageName)), QString());
+
+    for (const RocketForge::SegmentVersionSummary& segment : m_segments) {
         if (!std::filesystem::exists(std::filesystem::path(segment.rootPath) / RocketForge::TrainingSetupSnapshot::FILE_NAME))
             continue;
 
@@ -258,10 +266,9 @@ void TrainingSetupWindow::RefreshSegmentSelector(const QString& preferredSegment
     const bool hasSegments = m_segmentCombo->count() > 0;
     m_segmentCombo->setEnabled(hasSegments);
     if (hasSegments) {
-        int segmentIndex = preferredSegmentId.isEmpty() ? -1 : m_segmentCombo->findData(preferredSegmentId);
-        if (segmentIndex < 0)
-            segmentIndex = 0;
-        m_segmentCombo->setCurrentIndex(segmentIndex);
+        // The rows run from least to most trained. A preferred segment that isn't listed, such as an inactive one, leaves none selected.
+        const int mostTrained = m_segmentCombo->count() - 1;
+        m_segmentCombo->setCurrentIndex(preferredSegmentId.isEmpty() ? mostTrained : m_segmentCombo->findData(preferredSegmentId));
         if (m_statusLabel)
             m_statusLabel->setText("Showing the saved training setup for the selected segment.");
     } else if (m_statusLabel) {
@@ -271,45 +278,40 @@ void TrainingSetupWindow::RefreshSegmentSelector(const QString& preferredSegment
     m_updatingSelectors = false;
 }
 
-bool TrainingSetupWindow::LoadSelectedSnapshot()
-{
-    if (!m_segmentCombo || m_segmentCombo->currentIndex() < 0)
-        return false;
+void TrainingSetupWindow::LoadSelectedSnapshot() {
+    if (!m_segmentCombo)
+        return;
+
+    if (m_segmentCombo->currentIndex() < 0) {
+        ShowNoSnapshot();
+        return;
+    }
 
     const QString segmentId = m_segmentCombo->currentData().toString();
-    if (segmentId.isEmpty())
-        return false;
 
-    auto selected = std::find_if(m_segments.begin(), m_segments.end(), [&](const GGL::SegmentVersionSummary& segment) {
+    if (segmentId.isEmpty()) {
+        ShowStageDefaults();
+        return;
+    }
+
+    auto selected = std::find_if(m_segments.begin(), m_segments.end(), [&](const RocketForge::SegmentVersionSummary& segment) {
         return segment.id == segmentId.toStdString();
     });
     if (selected == m_segments.end())
-        return false;
-
-    const QString stageName = QString::fromStdString(selected->stageName);
-    auto stage = RocketForgeTraining::CreateTrainingStage(
-        m_agentName.toStdString(),
-        stageName.toStdString(),
-        RocketForgeTraining::GlobalSettings{},
-        RocketForgeTraining::StageSettings{});
-    if (!stage) {
-        if (m_statusLabel)
-            m_statusLabel->setText("Failed to create that training stage.");
-        return false;
-    }
-    stage->learnerConfig.runtime.buildName = m_buildName.toStdString();
+        return;
 
     std::optional<RocketForge::TrainingSetupSnapshot> snapshot =
         RocketForge::LoadTrainingSetupSnapshot(
             std::filesystem::path(selected->rootPath) / RocketForge::TrainingSetupSnapshot::FILE_NAME);
     if (!snapshot.has_value()) {
+        ShowNoSnapshot();
         if (m_statusLabel)
-            m_statusLabel->setText("No saved training setup was found for that segment.");
-        return false;
+            m_statusLabel->setText("The saved training setup of that segment couldn't be read.");
+        return;
     }
 
     const std::filesystem::path segmentRoot = std::filesystem::path(selected->rootPath);
-    const std::filesystem::path checkpointPath = GGL::TrainingStorage::GetMostRecentCheckpointIn(segmentRoot / "checkpoints");
+    const std::filesystem::path checkpointPath = RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(segmentRoot / "checkpoints");
 
     m_snapshot = snapshot.value();
     m_versionId = segmentId;
@@ -319,16 +321,22 @@ bool TrainingSetupWindow::LoadSelectedSnapshot()
     UpdateTitleLabels();
     if (m_statusLabel)
         m_statusLabel->setText("Showing the saved training setup for the selected segment.");
-    return true;
 }
 
-bool TrainingSetupWindow::LoadCurrentStageSnapshot()
-{
+void TrainingSetupWindow::ShowStageDefaults() {
+    m_snapshot = *m_stageDefaults;
+    m_versionId.clear();
     RebuildPages();
     UpdateTitleLabels();
-    if (m_statusLabel)
-        m_statusLabel->setText("No saved segment snapshot is selected. Showing the current queue snapshot.");
-    return true;
+    m_statusLabel->setText("Showing this stage as its code sets it up, without the queue's overrides.");
+}
+
+void TrainingSetupWindow::ShowNoSnapshot() {
+    m_snapshot = {};
+    m_snapshot.agentName = m_agentName.toStdString();
+    m_versionId.clear();
+    RebuildPages();
+    UpdateTitleLabels();
 }
 
 void TrainingSetupWindow::RebuildPages()
@@ -356,16 +364,18 @@ void TrainingSetupWindow::RebuildPages()
 void TrainingSetupWindow::UpdateTitleLabels()
 {
     if (m_titleLabel) {
-        m_titleLabel->setText(
-            QString("%1 / %2 / %3")
-                .arg(QString::fromStdString(m_snapshot.agentName))
-                .arg(m_buildName)
-                .arg(QString::fromStdString(m_snapshot.versionId)));
+        const QString unsavedName = m_snapshot.stageName.empty() ? "no saved setup" : "stage code";
+        m_titleLabel->setText(QString("%1 / %2 / %3")
+                                  .arg(QString::fromStdString(m_snapshot.agentName))
+                                  .arg(m_buildName)
+                                  .arg(m_versionId.isEmpty() ? unsavedName : m_versionId));
     }
 
     if (m_savedAtLabel) {
         if (m_snapshot.savedAt.empty()) {
             m_savedAtLabel->clear();
+        } else if (m_versionId.isEmpty()) {
+            m_savedAtLabel->setText("Training Stage: " + QString::fromStdString(m_snapshot.stageName));
         } else {
             m_savedAtLabel->setText(
                 QString("Saved: %1 | Training Stage: %2")

@@ -1,16 +1,22 @@
 #include "BuildStorage.h"
+#include "StagedPath.h"
+#include "TrainingSetup/SegmentVersioning.h"
+#include "TrainingSetup/HyperparameterOverrides.h"
+#include "TrainingSetup/MultiModeExportConfig.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
+#include <RocketForgeLearner/Ratings/SkillBenchmarkRegistry.h>
+#include <RocketForgeLearner/Ratings/StoredSkillRatings.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
+#include <RocketForgeInference/Networks/ModelNames.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cwctype>
 #include <mutex>
 #include <stdexcept>
 #include <cctype>
-#include <cerrno>
 #include <cmath>
 #include <ctime>
 #include <fstream>
@@ -160,24 +166,12 @@ namespace
 
 	std::optional<RocketForgeTraining::ResolvedCheckpoint> NewestCheckpointIn(const fs::path& root, bool isAutosave)
 	{
-		const std::set<int64_t> timesteps = GGL::TrainingStorage::FindNumberedDirs(root);
-		if (timesteps.empty())
+		const fs::path newest = RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(root);
+		if (newest.empty())
 			return std::nullopt;
 
-		const int64_t newest = *timesteps.rbegin();
-		return RocketForgeTraining::ResolvedCheckpoint{ root, MakePreferredCopy(root / std::to_string(newest)), static_cast<uint64_t>(newest), isAutosave };
-	}
-
-	uint64_t TryParseTimestepsFromPath(const std::string& pathText)
-	{
-		if (pathText.empty())
-			return 0;
-
-		const std::string name = fs::path(pathText).filename().string();
-		if (!GGL::TrainingStorage::IsAllDigits(name))
-			return 0;
-
-		return static_cast<uint64_t>(std::stoull(name));
+		const uint64_t timesteps = RocketForge::CheckpointFolders::TryParseFolderNumber(newest.filename().string()).value();
+		return RocketForgeTraining::ResolvedCheckpoint{root, newest, timesteps, isAutosave};
 	}
 
 	bool PathExists(const fs::path& path)
@@ -206,9 +200,12 @@ namespace
 			return std::nullopt;
 
 		RocketForgeTraining::TrainingSegmentMetadata segment = {};
-		const std::vector<std::string> errors = GGL::JsonLoad(j, segment);
+		const std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(j, segment);
 		if (strict && !errors.empty())
 			return std::nullopt;
+
+		if (j.contains("skill_start_ratings"))
+			RocketForge::ReadsStoredMmrScale(j, path.string());
 
 		return segment;
 	}
@@ -241,8 +238,8 @@ namespace
 		return folderName == RocketForgeTraining::BuildStorage::SEGMENTS_FOLDER_NAME ||
 			folderName == RocketForgeTraining::BuildStorage::RECENT_POLICY_VERSIONS_FOLDER_NAME ||
 			folderName == RocketForgeTraining::BuildStorage::SKILL_BENCHMARKS_FOLDER_NAME ||
-			folderName == GGL::TrainingStorage::IMPORTED_MODELS_FOLDER_NAME ||
-			folderName == "Static Models";
+			folderName == RocketForgeTraining::BuildStorage::IMPORTED_MODELS_FOLDER_NAME ||
+			folderName == RocketForgeTraining::RLBOT_MULTI_MODE_FOLDER_NAME || folderName == "Static Models";
 	}
 
 	bool NormalizeDirectSegmentFolders(const fs::path& buildRoot)
@@ -309,12 +306,13 @@ namespace
 	{
 		std::vector<RocketForgeTraining::SegmentCheckpoint> checkpoints = {};
 		const fs::path checkpointRoot = storage.SegmentCheckpointsRoot(segmentFolderName);
-		const std::set<int64_t> checkpointTimesteps = GGL::TrainingStorage::FindNumberedDirs(checkpointRoot);
+		const std::set<int64_t> checkpointTimesteps = RocketForge::CheckpointFolders::FindCheckpointDirs(checkpointRoot);
 
 		for (int64_t timesteps : checkpointTimesteps) {
+			const fs::path folder = checkpointRoot / std::to_string(timesteps);
 			RocketForgeTraining::SegmentCheckpoint checkpoint = {};
 			checkpoint.timesteps = static_cast<uint64_t>(timesteps);
-			checkpoint.path = storage.MakeRelativeToBuild(checkpointRoot / std::to_string(timesteps));
+			checkpoint.path = storage.MakeRelativeToBuild(folder);
 			checkpoints.push_back(checkpoint);
 		}
 
@@ -323,8 +321,7 @@ namespace
 
 	std::string InferSegmentIdFromFolderName(const std::string& folderName)
 	{
-		if (RocketForgeTraining::BuildStorage::TryParseSegmentRevision(folderName).has_value() ||
-			RocketForgeTraining::BuildStorage::TryParseSegmentId(folderName).has_value())
+		if (RocketForgeTraining::BuildStorage::TryParseSegmentRevision(folderName).has_value())
 			return folderName;
 
 		const size_t separator = folderName.find('_');
@@ -332,8 +329,7 @@ namespace
 			return {};
 
 		const std::string prefix = folderName.substr(0, separator);
-		if (RocketForgeTraining::BuildStorage::TryParseSegmentRevision(prefix).has_value() ||
-			RocketForgeTraining::BuildStorage::TryParseSegmentId(prefix).has_value())
+		if (RocketForgeTraining::BuildStorage::TryParseSegmentRevision(prefix).has_value())
 			return prefix;
 
 		return {};
@@ -353,11 +349,6 @@ namespace
 		}
 
 		if (!segment.checkpoints.empty()) {
-			if (segment.startTimestep == 0 && !segment.sourceCheckpointPath.empty()) {
-				segment.startTimestep = TryParseTimestepsFromPath(segment.sourceCheckpointPath);
-				changed = true;
-			}
-
 			const uint64_t latestTimesteps = segment.checkpoints.back().timesteps;
 			if (segment.endTimestep != latestTimesteps) {
 				segment.endTimestep = latestTimesteps;
@@ -506,97 +497,23 @@ namespace
 		return summary;
 	}
 
-	bool WriteJsonFile(const fs::path& path, const json& j)
-	{
-		fs::create_directories(path.parent_path());
-		std::ofstream fOut(path);
-		if (!fOut.good())
-			return false;
-		fOut << j.dump(4);
-		return true;
+	/** Writes through a staging file and a rename, so readers never see a partial file. Returns the OS error on failure. */
+	std::error_code WriteJsonFileAtomically(const fs::path& path, const json& j) {
+		const int indent = 4;
+		return RocketForgeTraining::ReplaceFileContents(path, j.dump(indent));
 	}
 
-#ifdef _WIN32
-	/** Errors from replacing a file that another handle holds open without FILE_SHARE_DELETE. **/
-	bool IsFileInUseError(DWORD error)
-	{
-		return error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
-	}
-#endif
-
-	/** Writes through a temp file and a rename, so readers never see a partial file. Returns the OS error on failure. **/
-	std::error_code WriteJsonFileAtomically(const fs::path& path, const json& j)
-	{
-		static std::atomic_uint64_t nextTempId = 1;
-		fs::create_directories(path.parent_path());
-
-		fs::path tempPath = path;
-#ifdef _WIN32
-		const uint64_t processId = GetCurrentProcessId();
-#else
-		const uint64_t processId = (uint64_t)getpid();
-#endif
-		tempPath += ".tmp." + std::to_string(processId) + "." + std::to_string(nextTempId.fetch_add(1));
-
-		{
-			errno = 0;
-			std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-			if (!out.good())
-				return std::error_code(errno ? errno : EIO, std::generic_category());
-
-			out << j.dump(4);
-			out.flush();
-			if (!out.good()) {
-				const std::error_code writeError(errno ? errno : EIO, std::generic_category());
-				out.close();
-				std::error_code cleanupError;
-				fs::remove(tempPath, cleanupError);
-				return writeError;
-			}
-		}
-
-#ifdef _WIN32
-		// Readers outside the storage lock, such as the GUI's model catalog, antivirus scanners, or file sync,
-		// hold the target open for moments at a time, and Windows refuses the replace while they do.
-		constexpr int REPLACE_ATTEMPTS = 40;
-		constexpr DWORD REPLACE_RETRY_DELAY_MS = 50;
-
-		DWORD replaceError = ERROR_SUCCESS;
-		for (int attempt = 0; attempt < REPLACE_ATTEMPTS; attempt++) {
-			if (MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-				return {};
-
-			replaceError = GetLastError();
-			if (!IsFileInUseError(replaceError))
-				break;
-
-			Sleep(REPLACE_RETRY_DELAY_MS);
-		}
-
-		std::error_code cleanupError;
-		fs::remove(tempPath, cleanupError);
-
-		return std::error_code((int)replaceError, std::system_category());
-#else
-		std::error_code error;
-		fs::rename(tempPath, path, error);
-		if (error) {
-			std::error_code cleanupError;
-			fs::remove(tempPath, cleanupError);
-		}
-
-		return error;
-#endif
+	// Listing tidies up the files it reads. Saves in another format stay as they are until the converter has backed them up.
+	bool ListingMayTidyFiles(const fs::path& agentModelsFolder) {
+		return RocketForge::SaveFormatOf(agentModelsFolder) == RocketForge::SAVE_FORMAT_VERSION;
 	}
 
 	std::string DescribeSaveFailure(const std::string& what, const fs::path& path, const std::error_code& error)
 	{
 		std::string message = "BuildStorage: failed to save " + what + ": " + path.string() + ": " + error.message();
 
-#ifdef _WIN32
-		if (error.category() == std::system_category() && IsFileInUseError((DWORD)error.value()))
+		if (RocketForgeTraining::IsFileInUseError(error))
 			message += " (another program may be holding the file open, or it may be read-only)";
-#endif
 
 		return message;
 	}
@@ -617,6 +534,9 @@ namespace
 		if (!j.is_object())
 			return;
 
+		// Windows can't replace a file that is still open.
+		fIn.close();
+
 		bool changed = false;
 		if (j.contains("target_build") && j["target_build"].is_string()) {
 			j["target_build"] = newBuildName;
@@ -634,32 +554,27 @@ namespace
 			}
 		}
 
-		if (changed)
-			(void)WriteJsonFile(path, j);
+		if (changed) {
+			if (const std::error_code error = WriteJsonFileAtomically(path, j))
+				RG_LOG("Warning: " << DescribeSaveFailure("the new build name", path, error));
+		}
 	}
 }
 
-void RocketForgeTraining::SegmentCheckpoint::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForgeTraining::SegmentCheckpoint::Serialize(RocketForge::JsonArchive& ar) {
 	ar.Field("timesteps", timesteps);
 	ar.Field("path", path);
 }
 
-void RocketForgeTraining::TrainingSegmentMetadata::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForgeTraining::TrainingSegmentMetadata::Serialize(RocketForge::JsonArchive& ar) {
 	ar.Field("schema_version", schemaVersion, 1);
 	ar.Field("segment_id", segmentId);
-	
-	if (ar.IsLoading() && segmentId.empty())
-		ar.Field("segment_revision", segmentId);
-
-	// Legacy readers key off segment_revision; keep writing both until none remain.
-	if (ar.IsSaving())
-		(*ar.Raw())["segment_revision"] = segmentId;
-
 	ar.Field("folder_name", folderName);
 	ar.Field("build_name", buildName);
 	ar.FieldNullIfEmpty("parent_segment_id", parentSegmentId);
+	if (ar.IsLoading() || rowParentSegmentId.has_value())
+		ar.Field("row_parent_segment_id", rowParentSegmentId);
+
 	ar.Field("branch_name", branchName, std::string("main"));
 	ar.Field("status", status, std::string("active"));
 	ar.Field("stage_name", stageName);
@@ -672,20 +587,31 @@ void RocketForgeTraining::TrainingSegmentMetadata::Serialize(GGL::JsonArchive& a
 	ar.Field("total_training_seconds", totalTrainingSeconds);
 	ar.FieldNullIfEmpty("source_checkpoint_path", sourceCheckpointPath);
 
-	// Invalid optional ratings remain unknown, rather than becoming a zero baseline.
+	// Stamp the scale, so a build that changes it can convert these ratings.
+	if (ar.IsSaving() && !skillStartRatings.empty() && !skillStartRatingsLackScale) {
+		int scaleVersion = RocketForge::MMR_SCALE_VERSION;
+		ar.Field(RocketForge::MMR_SCALE_KEY, scaleVersion);
+	}
+
 	json ratings = skillStartRatings;
 	ar.Field("skill_start_ratings", ratings);
+
+	// Invalid optional ratings remain unknown, rather than becoming a zero baseline.
+	// So do ratings on an unknown scale; LoadSegmentMetadataFile warns about those, since it knows the file.
 	if (ar.IsLoading()) {
 		skillStartRatings.clear();
-		if (ratings.is_object()) {
+
+		if (ratings.is_object() && RocketForge::IsCurrentMmrScale(*ar.RawLoad())) {
 			for (const auto& [mode, rating] : ratings.items()) {
 				if (!mode.empty() && rating.is_number() && std::isfinite(rating.get<double>()))
 					skillStartRatings.emplace(mode, rating.get<double>());
 			}
 		}
+
+		skillStartRatingsLackScale = !skillStartRatings.empty() && !ar.Contains(RocketForge::MMR_SCALE_KEY);
 	}
 
-	GGL::JsonArchive wandb = ar.Child("wandb");
+	RocketForge::JsonArchive wandb = ar.Child("wandb");
 	wandb.Field("project", wandbProject);
 	wandb.Field("group", wandbGroup);
 	wandb.Field("run_name", wandbRunName);
@@ -696,18 +622,9 @@ void RocketForgeTraining::TrainingSegmentMetadata::Serialize(GGL::JsonArchive& a
 	ar.Field("eligible_rlbot", eligibleRLBot);
 	ar.Field("pinned", pinned);
 	ar.Field("checkpoints", checkpoints);
-
-	// Old files may predate last_trained_at and empty-string branch names.
-	if (ar.IsLoading()) {
-		if (!ar.Contains("last_trained_at"))
-			lastTrainedAt = updatedAt;
-		if (branchName.empty())
-			branchName = "main";
-	}
 }
 
-void RocketForgeTraining::BuildMetadata::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForgeTraining::BuildMetadata::Serialize(RocketForge::JsonArchive& ar) {
 	ar.Field("schema_version", schemaVersion, 1);
 	ar.Field("build_name", buildName);
 	ar.Field("folder_name", folderName);
@@ -719,8 +636,7 @@ void RocketForgeTraining::BuildMetadata::Serialize(GGL::JsonArchive& ar)
 	ar.Field("notes", notes);
 }
 
-void RocketForgeTraining::BuildSummary::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForgeTraining::BuildSummary::Serialize(RocketForge::JsonArchive& ar) {
 	ar.Field("build_name", buildName);
 	ar.Field("folder_name", folderName);
 	ar.Field("created_at", createdAt);
@@ -734,9 +650,9 @@ RocketForgeTraining::BuildStorage::BuildStorage(fs::path agentModelsFolder, std:
 	buildFolderName(SanitizeFolderPart(this->buildName))
 {
 	if (this->buildName.empty())
-		this->buildName = GGL::DEFAULT_BUILD_NAME;
+		this->buildName = RocketForge::DEFAULT_BUILD_NAME;
 	if (buildFolderName.empty())
-		buildFolderName = GGL::DEFAULT_BUILD_NAME;
+		buildFolderName = RocketForge::DEFAULT_BUILD_NAME;
 
 	const fs::path directRoot = this->agentModelsFolder / this->buildName;
 	const fs::path sanitizedRoot = this->agentModelsFolder / buildFolderName;
@@ -768,7 +684,7 @@ std::string RocketForgeTraining::BuildStorage::SanitizeFolderPart(const std::str
 	while (!result.empty() && (result.back() == '_' || result.back() == '.'))
 		result.pop_back();
 
-	return result.empty() ? GGL::DEFAULT_BUILD_NAME : result;
+	return result.empty() ? RocketForge::DEFAULT_BUILD_NAME : result;
 }
 
 std::string RocketForgeTraining::BuildStorage::MakeTimestamp()
@@ -797,8 +713,7 @@ std::string RocketForgeTraining::BuildStorage::MakeSetupHash(const RocketForge::
 	};
 
 	// Simulator choice is part of a training setup; source revisions are provenance only.
-	if (snapshot.engineVersion != 0)
-		j["engine_version"] = snapshot.engineVersion;
+	j["engine_version"] = snapshot.engineVersion;
 
 	if (snapshot.agentSetup.has_value())
 		j["agent_setup"] = RocketForge::AgentSetupSnapshotToHashJson(snapshot.agentSetup.value());
@@ -815,14 +730,12 @@ std::string RocketForgeTraining::BuildStorage::MakeSetupHash(const RocketForge::
 	}
 
 	for (const RocketForge::TrainingSetupParameter& parameter : snapshot.hyperparameters) {
-		if (!RocketForge::TrainingSetupParameterAffectsIdentity(parameter))
+		if (!RocketForge::TrainingSetupParameterInSetupHash(parameter))
 			continue;
 
-		j["hyperparameters"].push_back({
-			{ "group", parameter.group },
-			{ "name", parameter.name },
-			{ "value", parameter.value }
-		});
+		j["hyperparameters"].push_back(
+			{{"group", parameter.group}, {"name", parameter.name}, {"value", RocketForge::TrainingSetupIdentityValue(parameter)}}
+		);
 	}
 
 	const std::string serialized = j.dump();
@@ -842,51 +755,29 @@ bool RocketForgeTraining::BuildStorage::SegmentSetupHashMatches(
 	const RocketForge::TrainingSetupSnapshot& currentSnapshot,
 	const std::string& currentHash) const
 {
-	if (currentHash == segment.setupHash)
-		return true;
-
-	// Check if the difference is a field that doesn't matter to the training setup
 	const std::optional<RocketForge::TrainingSetupSnapshot> savedSnapshot =
 		RocketForge::LoadTrainingSetupSnapshot(
 			SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME);
+
+	if (currentHash == segment.setupHash)
+		return !savedSnapshot || RocketForge::DiffStageSetups(savedSnapshot->stageSetup, currentSnapshot.stageSetup).empty();
+
+	// Check if the difference is a field that doesn't matter to the training setup
 	return savedSnapshot.has_value() &&
 		RocketForge::DiffTrainingSetupSnapshots(savedSnapshot.value(), currentSnapshot).empty();
 }
 
 std::string RocketForgeTraining::BuildStorage::MakeSegmentId(int major, int minor)
 {
-	return GGL::MakeSegmentVersionId(major, minor);
+	return RocketForge::MakeSegmentVersionId(major, minor);
 }
 
-std::optional<GGL::SegmentVersionNumber> RocketForgeTraining::BuildStorage::TryParseSegmentRevision(const std::string& segmentId)
-{
-	GGL::SegmentVersionNumber parsed = {};
-	if (!GGL::TryParseSegmentVersionId(segmentId, parsed))
+std::optional<RocketForge::SegmentVersionNumber> RocketForgeTraining::BuildStorage::TryParseSegmentRevision(const std::string& segmentId) {
+	RocketForge::SegmentVersionNumber parsed = {};
+	if (!RocketForge::TryParseSegmentVersionId(segmentId, parsed))
 		return std::nullopt;
 
 	return parsed;
-}
-
-std::optional<int> RocketForgeTraining::BuildStorage::TryParseSegmentId(const std::string& segmentId)
-{
-	if (std::optional<GGL::SegmentVersionNumber> parsed = TryParseSegmentRevision(segmentId))
-		return parsed->major * 100000 + parsed->minor;
-
-	if (segmentId.size() >= 2 && segmentId[0] == 'S') {
-		for (size_t i = 1; i < segmentId.size(); i++) {
-			if (!std::isdigit(static_cast<unsigned char>(segmentId[i])))
-				return std::nullopt;
-		}
-
-		return std::stoi(segmentId.substr(1));
-	}
-
-	return std::nullopt;
-}
-
-fs::path RocketForgeTraining::BuildStorage::AgentModelsFolder() const
-{
-	return MakePreferredCopy(agentModelsFolder);
 }
 
 fs::path RocketForgeTraining::BuildStorage::BuildRegistryPath() const
@@ -948,14 +839,11 @@ std::optional<fs::path> RocketForgeTraining::BuildStorage::PromoteNewestAutosave
 		return std::nullopt;
 
 	const fs::path destination = SegmentCheckpointsRoot(segment.folderName) / latest->folder.filename();
-
-	// Copy under a non-numeric name and rename, so an interrupted copy is never mistaken for a checkpoint
-	fs::path staging = destination;
-	staging += ".promoting";
+	const fs::path staging = RocketForge::CheckpointFolders::StagingFolderFor(destination);
 	fs::remove_all(staging);
 	fs::create_directories(staging.parent_path());
 	fs::copy(latest->folder, staging, fs::copy_options::recursive);
-	fs::rename(staging, destination);
+	RocketForge::CheckpointFolders::PublishCheckpoint(staging, destination);
 
 	RefreshSegmentCheckpoints(segment, true);
 	SaveSegment(segment);
@@ -968,9 +856,47 @@ fs::path RocketForgeTraining::BuildStorage::RecentPolicyVersionsRoot() const
 	return MakePreferredCopy(BuildRoot() / RECENT_POLICY_VERSIONS_FOLDER_NAME);
 }
 
-fs::path RocketForgeTraining::BuildStorage::RecentPolicyVersionsRegistryPath() const
+std::vector<std::string> RocketForgeTraining::BuildStorage::RecentPolicyVersionSourceIds(
+	const std::string& segmentId, const std::string& checkpointSegmentFolder) const
 {
-	return MakePreferredCopy(RecentPolicyVersionsRoot() / RECENT_POLICY_VERSIONS_FILE_NAME);
+	// Read the parent links once. ListSegments also reconciles files, which would mutate a benchmark's source build.
+	StorageMetadataGuard lock(agentModelsFolder);
+	std::string current = segmentId;
+	std::map<std::string, std::string> parents;
+	if (IsDirectory(SegmentsRoot())) {
+		for (const auto& entry : fs::directory_iterator(SegmentsRoot())) {
+			const auto metadata = LoadSegmentMetadataFile(entry.path() / SEGMENT_FILE_NAME);
+			if (!metadata || metadata->segmentId.empty())
+				continue;
+			parents.emplace(metadata->segmentId, metadata->parentSegmentId);
+			if (entry.path().filename() == checkpointSegmentFolder)
+				current = metadata->segmentId;
+		}
+	}
+
+	std::vector<std::string> ids;
+	std::set<std::string> seen;
+	while (!current.empty() && seen.insert(current).second) {
+		ids.push_back(current);
+		const auto it = parents.find(current);
+		if (it == parents.end())
+			break;
+		current = it->second;
+	}
+	return ids;
+}
+
+std::vector<std::string> RocketForgeTraining::BuildStorage::RecentPolicyVersionSourceIds(const TrainingSegmentMetadata& segment) const
+{
+	std::vector<std::string> ids = { segment.segmentId };
+	if (segment.parentSegmentId.empty())
+		return ids;
+
+	for (const std::string& id : RecentPolicyVersionSourceIds(segment.parentSegmentId)) {
+		if (std::find(ids.begin(), ids.end(), id) == ids.end())
+			ids.push_back(id);
+	}
+	return ids;
 }
 
 fs::path RocketForgeTraining::BuildStorage::SkillBenchmarksRoot() const
@@ -980,7 +906,7 @@ fs::path RocketForgeTraining::BuildStorage::SkillBenchmarksRoot() const
 
 fs::path RocketForgeTraining::BuildStorage::SkillBenchmarksRegistryPath() const
 {
-	return MakePreferredCopy(SkillBenchmarksRoot() / SKILL_BENCHMARKS_FILE_NAME);
+	return RocketForge::SkillBenchmarkRegistry::RegistryPathIn(SkillBenchmarksRoot());
 }
 
 fs::path RocketForgeTraining::BuildStorage::RLBotExportsPath() const
@@ -1026,7 +952,7 @@ std::vector<RocketForgeTraining::BuildSummary> RocketForgeTraining::BuildStorage
 			if (j.is_object()) {
 				for (const json& item : j.value("builds", json::array())) {
 					BuildSummary summary = {};
-					GGL::JsonLoad(item, summary);
+					RocketForge::JsonLoad(item, summary);
 					registryBuilds.push_back(summary);
 				}
 			}
@@ -1036,22 +962,26 @@ std::vector<RocketForgeTraining::BuildSummary> RocketForgeTraining::BuildStorage
 	std::vector<BuildSummary> result = {};
 	std::set<std::string> knownFolders = {};
 	bool changed = false;
+	const bool mayTidyFiles = ListingMayTidyFiles(agentModelsFolder);
 
 	// Registry reads reconcile back to the filesystem so manual moves/deletes
 	// become durable metadata updates on the next refresh.
 	const auto addBuild = [&](const BuildSummary* registrySummary, const std::string& buildName) {
 		BuildStorage storage(agentModelsFolder, buildName);
 		const fs::path root = storage.BuildRoot();
-		if (!IsDirectory(root))
+		const std::string folderName = root.filename().string();
+		if (!IsDirectory(root) || knownFolders.contains(folderName))
 			return false;
 
-		changed = NormalizeDirectSegmentFolders(root) || changed;
+		if (mayTidyFiles)
+			changed = NormalizeDirectSegmentFolders(root) || changed;
+
 		const bool hasBuildMetadata = PathExists(storage.BuildMetadataPath());
 		const bool hasSegments = BuildRootHasSegments(root);
 		if (!hasBuildMetadata && !hasSegments)
 			return false;
 
-		if (!hasBuildMetadata) {
+		if (!hasBuildMetadata && mayTidyFiles) {
 			BuildMetadata build = storage.LoadBuild();
 			if (registrySummary && !registrySummary->createdAt.empty())
 				build.createdAt = registrySummary->createdAt;
@@ -1061,14 +991,28 @@ std::vector<RocketForgeTraining::BuildSummary> RocketForgeTraining::BuildStorage
 			changed = true;
 		}
 
-		std::vector<TrainingSegmentMetadata> segments = storage.ListSegments();
 		BuildMetadata metadata = storage.LoadBuild();
 		if (metadata.buildName.empty()) {
 			metadata.buildName = buildName;
 			changed = true;
 		}
+
+		// A copied folder brings the original's build.json along, and its name would then lead to the original.
+		std::error_code sameFolderError;
+
+		if (!fs::equivalent(BuildStorage(agentModelsFolder, metadata.buildName).BuildRoot(), root, sameFolderError)) {
+			metadata.buildName = folderName;
+			metadata.folderName = folderName;
+
+			// The segments take their build's name from this file.
+			if (mayTidyFiles)
+				storage.SaveBuild(metadata);
+
+			changed = true;
+		}
+
 		if (metadata.folderName.empty()) {
-			metadata.folderName = storage.BuildRoot().filename().string();
+			metadata.folderName = folderName;
 			changed = true;
 		}
 		if (metadata.createdAt.empty()) {
@@ -1079,8 +1023,15 @@ std::vector<RocketForgeTraining::BuildSummary> RocketForgeTraining::BuildStorage
 			metadata.updatedAt = metadata.createdAt;
 			changed = true;
 		}
-		if (changed)
+
+		if (changed && mayTidyFiles)
 			storage.SaveBuild(metadata);
+
+		// Listing the segments refreshes the build's totals in the same file.
+		std::vector<TrainingSegmentMetadata> segments = storage.ListSegments();
+
+		if (mayTidyFiles)
+			metadata = storage.LoadBuild();
 
 		const bool active = registrySummary ? registrySummary->active : false;
 		const BuildSummary summary = MakeBuildSummary(metadata, active);
@@ -1089,7 +1040,7 @@ std::vector<RocketForgeTraining::BuildSummary> RocketForgeTraining::BuildStorage
 		if (registrySummary && !BuildSummaryEquals(*registrySummary, summary))
 			changed = true;
 		result.push_back(summary);
-		knownFolders.insert(storage.BuildRoot().filename().string());
+		knownFolders.insert(folderName);
 		return true;
 	};
 
@@ -1135,7 +1086,7 @@ std::vector<RocketForgeTraining::BuildSummary> RocketForgeTraining::BuildStorage
 		changed = true;
 	}
 
-	if (changed)
+	if (changed && mayTidyFiles)
 		SaveBuilds(result);
 
 	return result;
@@ -1151,7 +1102,7 @@ void RocketForgeTraining::BuildStorage::SaveBuilds(const std::vector<BuildSummar
 
 	for (const BuildSummary& build : builds) {
 		json item;
-		GGL::JsonSave(build, item);
+		RocketForge::JsonSave(build, item);
 		j["builds"].push_back(item);
 	}
 
@@ -1181,10 +1132,10 @@ RocketForgeTraining::BuildMetadata RocketForgeTraining::BuildStorage::LoadBuild(
 		return {};
 
 	BuildMetadata build = {};
-	GGL::JsonLoad(j, build);
+	RocketForge::JsonLoad(j, build);
 
-	// build_name/folder_name default to the identity this BuildStorage was constructed
-	// with, but only when the key is genuinely absent (mirrors the old j.value() fallback).
+	// build_name and folder_name default to the identity this BuildStorage was constructed with,
+	// but only when the key is absent.
 	if (!j.contains("build_name"))
 		build.buildName = buildName;
 	if (!j.contains("folder_name"))
@@ -1197,7 +1148,7 @@ void RocketForgeTraining::BuildStorage::SaveBuild(const BuildMetadata& build) co
 {
 	StorageMetadataGuard lock(agentModelsFolder);
 	json j;
-	GGL::JsonSave(build, j);
+	RocketForge::JsonSave(build, j);
 
 	if (const std::error_code error = WriteJsonFileAtomically(BuildMetadataPath(), j))
 		throw std::runtime_error(DescribeSaveFailure("metadata", BuildMetadataPath(), error));
@@ -1206,6 +1157,9 @@ void RocketForgeTraining::BuildStorage::SaveBuild(const BuildMetadata& build) co
 void RocketForgeTraining::BuildStorage::EnsureBuildExists() const
 {
 	StorageMetadataGuard lock(agentModelsFolder);
+
+	// The first build marks a new Models folder; an unconverted one is refused before anything is written into it.
+	RocketForge::EnsureSaveFormatMarker(agentModelsFolder);
 	fs::create_directories(BuildRoot());
 	fs::create_directories(SegmentsRoot());
 	fs::create_directories(RecentPolicyVersionsRoot());
@@ -1277,7 +1231,8 @@ bool RocketForgeTraining::BuildStorage::RenameBuild(const std::string& newBuildN
 	if (newRoot != oldRoot && fs::exists(newRoot))
 		return fail("A build folder named \"" + newFolderName + "\" already exists.");
 
-	BuildMetadata build = LoadBuild();
+	const BuildMetadata original = LoadBuild();
+	BuildMetadata build = original;
 	const std::string timestamp = MakeTimestamp();
 
 	if (newRoot != oldRoot) {
@@ -1290,12 +1245,29 @@ bool RocketForgeTraining::BuildStorage::RenameBuild(const std::string& newBuildN
 	build.buildName = newBuildName;
 	build.folderName = newFolderName;
 	build.updatedAt = timestamp;
-	renamed.SaveBuild(build);
 
-	for (TrainingSegmentMetadata segment : renamed.ListSegments()) {
-		segment.buildName = newBuildName;
-		segment.updatedAt = timestamp;
-		renamed.SaveSegment(segment);
+	try {
+		renamed.SaveBuild(build);
+
+		for (TrainingSegmentMetadata segment : renamed.ListSegments()) {
+			segment.buildName = newBuildName;
+			segment.updatedAt = timestamp;
+			renamed.SaveSegment(segment);
+		}
+	} catch (const std::exception& saveError) {
+		// Back under its old folder name, the next listing gives the build's segments their old name again.
+		std::error_code moveBackError;
+		if (newRoot != oldRoot)
+			fs::rename(newRoot, oldRoot, moveBackError);
+
+		try {
+			if (!moveBackError)
+				SaveBuild(original);
+		} catch (const std::exception& restoreError) {
+			RG_LOG("Warning: could not restore the name of build " << buildName << ": " << restoreError.what());
+		}
+
+		return fail(std::string("Failed to save the renamed build: ") + saveError.what());
 	}
 
 	bool found = false;
@@ -1334,11 +1306,15 @@ std::vector<RocketForgeTraining::TrainingSegmentMetadata> RocketForgeTraining::B
 {
 	StorageMetadataGuard lock(agentModelsFolder);
 	std::vector<TrainingSegmentMetadata> result = {};
-	(void)NormalizeDirectSegmentFolders(BuildRoot());
+	const bool mayTidyFiles = ListingMayTidyFiles(agentModelsFolder);
+
+	if (mayTidyFiles)
+		(void)NormalizeDirectSegmentFolders(BuildRoot());
 
 	const fs::path root = SegmentsRoot();
 	if (!IsDirectory(root)) {
-		RefreshBuildMetadataFromSegments(*this, result);
+		if (mayTidyFiles)
+			RefreshBuildMetadataFromSegments(*this, result);
 		return result;
 	}
 
@@ -1356,14 +1332,14 @@ std::vector<RocketForgeTraining::TrainingSegmentMetadata> RocketForgeTraining::B
 
 		TrainingSegmentMetadata segment = loaded.value();
 		const std::string folderName = entry.path().filename().string();
-		if (RepairSegmentMetadata(*this, segment, folderName))
+		if (RepairSegmentMetadata(*this, segment, folderName) && mayTidyFiles)
 			SaveSegment(segment);
 		result.push_back(segment);
 	}
 
 	std::sort(result.begin(), result.end(), [](const TrainingSegmentMetadata& a, const TrainingSegmentMetadata& b) {
-		const std::optional<GGL::SegmentVersionNumber> aRevision = BuildStorage::TryParseSegmentRevision(a.segmentId);
-		const std::optional<GGL::SegmentVersionNumber> bRevision = BuildStorage::TryParseSegmentRevision(b.segmentId);
+		const std::optional<RocketForge::SegmentVersionNumber> aRevision = BuildStorage::TryParseSegmentRevision(a.segmentId);
+		const std::optional<RocketForge::SegmentVersionNumber> bRevision = BuildStorage::TryParseSegmentRevision(b.segmentId);
 		if (aRevision.has_value() && bRevision.has_value()) {
 			if (aRevision->major != bRevision->major)
 				return aRevision->major < bRevision->major;
@@ -1375,8 +1351,30 @@ std::vector<RocketForgeTraining::TrainingSegmentMetadata> RocketForgeTraining::B
 		return a.segmentId < b.segmentId;
 	});
 
-	RefreshBuildMetadataFromSegments(*this, result);
+	if (mayTidyFiles)
+		RefreshBuildMetadataFromSegments(*this, result);
+
 	return result;
+}
+
+std::vector<std::string> RocketForgeTraining::BuildStorage::UsedSegmentIds() const {
+	std::vector<std::string> ids;
+	std::set<std::string> readableFolders;
+
+	for (const TrainingSegmentMetadata& segment : ListSegments()) {
+		ids.push_back(segment.segmentId);
+		readableFolders.insert(segment.folderName);
+	}
+
+	std::error_code error;
+
+	for (const fs::directory_entry& entry : fs::directory_iterator(SegmentsRoot(), error)) {
+		const std::string folderName = entry.path().filename().string();
+		if (entry.is_directory(error) && !readableFolders.contains(folderName))
+			ids.push_back(folderName.substr(0, folderName.find('_')));
+	}
+
+	return ids;
 }
 
 std::optional<RocketForgeTraining::TrainingSegmentMetadata> RocketForgeTraining::BuildStorage::LoadSegmentById(const std::string& segmentId) const
@@ -1386,6 +1384,29 @@ std::optional<RocketForgeTraining::TrainingSegmentMetadata> RocketForgeTraining:
 			return segment;
 	}
 	return std::nullopt;
+}
+
+std::map<std::string, double> RocketForgeTraining::BuildStorage::ReadCheckpointSkillMeans(const fs::path& checkpoint) {
+	std::ifstream input(checkpoint / RocketForge::RUNNING_STATS_FILE_NAME);
+	if (!input)
+		return {};
+
+	const json stats = json::parse(input, nullptr, false);
+	const auto ratings = stats.find("skill_ratings");
+	if (ratings == stats.end() || !ratings->is_object())
+		return {};
+
+	std::map<std::string, double> means;
+	if (!RocketForge::ReadsStoredMmrScale(stats, (checkpoint / RocketForge::RUNNING_STATS_FILE_NAME).string()))
+		return {};
+
+	for (const auto& [mode, estimate] : ratings->items()) {
+		const auto mean = RocketForge::StoredSkillMean(estimate);
+		if (!mode.empty() && mean)
+			means.emplace(mode, *mean);
+	}
+
+	return means;
 }
 
 std::map<std::string, double> RocketForgeTraining::BuildStorage::ResolveSegmentSkillStartRatings(
@@ -1403,30 +1424,14 @@ std::map<std::string, double> RocketForgeTraining::BuildStorage::ResolveSegmentS
 	if (!segment.sourceCheckpointPath.empty())
 		candidates.push_back(ResolveBuildPath(segment.sourceCheckpointPath));
 
-	const uint64_t start = segment.startTimestep != 0 ? segment.startTimestep : TryParseTimestepsFromPath(segment.sourceCheckpointPath);
+	const uint64_t start = segment.startTimestep;
 	if (start > 0) {
 		candidates.push_back(SegmentCheckpointsRoot(segment.folderName) / std::to_string(start));
 		candidates.push_back(SegmentTempCheckpointsRoot(segment.folderName) / std::to_string(start));
 	}
 
 	for (const fs::path& checkpoint : candidates) {
-		std::ifstream input(checkpoint / "RUNNING_STATS.json");
-		if (!input)
-			continue;
-
-		const json stats = json::parse(input, nullptr, false);
-		if (!stats.is_object() || !stats.contains("skill_ratings") || !stats["skill_ratings"].is_object())
-			continue;
-
-		std::map<std::string, double> ratings;
-		for (const auto& [mode, estimate] : stats["skill_ratings"].items()) {
-			if (!mode.empty() && estimate.is_object() && estimate.contains("mu") && estimate["mu"].is_number()) {
-				const double mu = estimate["mu"].get<double>();
-				if (std::isfinite(mu))
-					ratings.emplace(mode, mu);
-			}
-		}
-
+		auto ratings = ReadCheckpointSkillMeans(checkpoint);
 		if (!ratings.empty())
 			return ratings;
 	}
@@ -1439,7 +1444,7 @@ void RocketForgeTraining::BuildStorage::SaveSegment(const TrainingSegmentMetadat
 {
 	StorageMetadataGuard lock(agentModelsFolder);
 	json j;
-	GGL::JsonSave(segment, j);
+	RocketForge::JsonSave(segment, j);
 
 	const fs::path path = SegmentRoot(segment.folderName) / SEGMENT_FILE_NAME;
 	if (const std::error_code error = WriteJsonFileAtomically(path, j))
@@ -1518,10 +1523,6 @@ bool RocketForgeTraining::BuildStorage::RecordSavedCheckpoint(
 	if (segment.endTimestep != previous)
 		return false;
 
-	// Legacy source counters need the full reconciliation path.
-	if (segment.startTimestep == 0 && !segment.sourceCheckpointPath.empty())
-		return false;
-
 	const uint64_t oldEndTimestep = segment.endTimestep;
 
 	// Autosaves remain separate: they are resume candidates, not durable snapshots.
@@ -1581,11 +1582,11 @@ bool RocketForgeTraining::BuildStorage::RecordSavedCheckpoint(
 
 std::string RocketForgeTraining::BuildStorage::AllocateSegmentId() const
 {
-	GGL::SegmentVersionNumber next = { 1, 0 };
+	RocketForge::SegmentVersionNumber next = {1, 0};
 	bool hasRevisionSegments = false;
 
-	for (const TrainingSegmentMetadata& segment : ListSegments()) {
-		const std::optional<GGL::SegmentVersionNumber> parsed = TryParseSegmentRevision(segment.segmentId);
+	for (const std::string& segmentId : UsedSegmentIds()) {
+		const std::optional<RocketForge::SegmentVersionNumber> parsed = TryParseSegmentRevision(segmentId);
 		if (!parsed.has_value())
 			continue;
 
@@ -1615,13 +1616,7 @@ void RocketForgeTraining::BuildStorage::RefreshSegmentCheckpoints(TrainingSegmen
 {
 	segment.checkpoints = ScanSegmentCheckpoints(*this, segment.folderName);
 
-	if (!segment.checkpoints.empty()) {
-		if (segment.startTimestep == 0 && !segment.sourceCheckpointPath.empty())
-			segment.startTimestep = TryParseTimestepsFromPath(segment.sourceCheckpointPath);
-		segment.endTimestep = segment.checkpoints.back().timesteps;
-	} else {
-		segment.endTimestep = 0;
-	}
+	segment.endTimestep = segment.checkpoints.empty() ? 0 : segment.checkpoints.back().timesteps;
 
 	const std::string timestamp = MakeTimestamp();
 	segment.updatedAt = timestamp;

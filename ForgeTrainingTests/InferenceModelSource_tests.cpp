@@ -3,7 +3,7 @@
 #include "TestSupport.h"
 
 #include <DebugRender/InferenceDebugRenderLoop.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <Inference/InferenceModelSource.h>
 #include <RocketSim/Engine.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
@@ -82,7 +82,7 @@ TEST(ResolveDebugEngines, UsesSavedSimulatorsAndRejectsBrokenMetadata) {
 
 	const fs::path root = RocketForgeTests::TestTempDir();
 	const std::string agentName = "DebugSimulationTest";
-	AgentRegistry::Register(agentName, [root] {
+	AgentRegistry::RegisterOrReplace(agentName, [root] {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = "DebugSimulationTest";
 		agent->trainingEngineVersion = 3;
@@ -106,7 +106,7 @@ TEST(ResolveDebugEngines, UsesSavedSimulatorsAndRejectsBrokenMetadata) {
 	snapshot.agentSetup->trainingEngineVersion = 3;
 	snapshot.agentSetup->ballPredictionEngineVersion = 2;
 	const fs::path setup = checkpoint.parent_path().parent_path() / TrainingSetupSnapshot::FILE_NAME;
-	ASSERT_TRUE(GGL::JsonSaveToFile(snapshot, setup));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(snapshot, setup));
 	EXPECT_EQ(ResolveDebugEngines(config), (std::vector<RocketSim::EngineId>{ RocketSim::EngineId::V3, RocketSim::EngineId::V2 }));
 	EXPECT_EQ(ResolveInferenceAgent(FromSegmentCheckpoint(agentName, checkpoint)).agent->ballPredictionEngineVersion, 2);
 

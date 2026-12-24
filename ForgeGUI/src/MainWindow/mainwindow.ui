@@ -60,7 +60,7 @@
         <item>
          <widget class="QGroupBox" name="workspaceGroup">
           <property name="title">
-           <string>Agent &amp; Build</string>
+           <string>Agent &amp;&amp; Build</string>
           </property>
           <layout class="QVBoxLayout" name="workspaceLayout">
            <property name="spacing">
@@ -241,6 +241,12 @@
                <property name="text"><string>Param test: read-only here. Edit it in the Param Testing tab.</string></property>
               </widget>
              </item>
+             <item>
+              <widget class="QLabel" name="settingsErrorLabel">
+               <property name="visible"><bool>false</bool></property>
+               <property name="text"><string>Settings file can't be read; nothing is saved. See the log.</string></property>
+              </widget>
+             </item>
             </layout>
            </item>
 
@@ -296,8 +302,11 @@
             </widget>
            </item>
            <item>
-            <widget class="QCheckBox" name="pruneSourceCheck">
-             <property name="text"><string>Prune Source Checkpoints</string></property>
+            <widget class="QCheckBox" name="debugMetricsCheck">
+             <property name="text"><string>Debug Metrics</string></property>
+             <property name="toolTip">
+              <string>Also send each subsystem's internal metrics to W&amp;B, under Debug. Useful for tracking down a problem; off keeps W&amp;B readable.</string>
+             </property>
             </widget>
            </item>
            <item>
@@ -309,10 +318,10 @@
             </widget>
            </item>
            <item>
-            <widget class="QCheckBox" name="performanceCoresCheck">
-             <property name="text"><string>Performance Cores Only</string></property>
+            <widget class="QPushButton" name="machineSettingsBtn">
+             <property name="text"><string>Machine Settings...</string></property>
              <property name="toolTip">
-              <string>Windows hybrid CPUs: run training on the performance cores only, with power throttling disabled. Takes effect when training starts; unticking needs an app restart.</string>
+              <string>Speed and memory settings for this machine, such as the microbatch size. They apply to every GUI and console run here and never change which segment a run continues.</string>
              </property>
             </widget>
            </item>
@@ -577,20 +586,30 @@
            </item>
            <item row="2" column="0">
             <widget class="QLabel">
-             <property name="text"><string>Total Time:</string></property>
+             <property name="text"><string>Game Hours:</string></property>
             </widget>
            </item>
            <item row="2" column="1">
-            <widget class="QLabel" name="totalTimeValueLabel">
+            <widget class="QLabel" name="gameHoursLabel">
              <property name="text"><string>N/A</string></property>
             </widget>
            </item>
            <item row="3" column="0">
             <widget class="QLabel">
-             <property name="text"><string>Session Time:</string></property>
+             <property name="text"><string>Total Time:</string></property>
             </widget>
            </item>
            <item row="3" column="1">
+            <widget class="QLabel" name="totalTimeValueLabel">
+             <property name="text"><string>N/A</string></property>
+            </widget>
+           </item>
+           <item row="4" column="0">
+            <widget class="QLabel">
+             <property name="text"><string>Session Time:</string></property>
+            </widget>
+           </item>
+           <item row="4" column="1">
             <widget class="QLabel" name="sessionTimeValueLabel">
              <property name="text"><string>N/A</string></property>
             </widget>
@@ -1014,7 +1033,7 @@
               </sizepolicy>
              </property>
              <property name="minimumSize">
-              <size><width>0</width><height>150</height></size>
+              <size><width>0</width><height>130</height></size>
              </property>
              <property name="font">
               <font>

@@ -21,6 +21,7 @@
 #include <numeric>
 #include <sstream>
 #include <iomanip>
+#include <utility>
 
 using namespace RocketForge;
 using namespace ForgeGUI;
@@ -96,6 +97,13 @@ static QTableWidgetItem* MakeItem(const QString& text = {})
     item->setTextAlignment(Qt::AlignCenter);
     item->setFlags(Qt::ItemIsEnabled);
     return item;
+}
+
+namespace {
+    /** The lowest and highest value a reward can add. A negative weight turns its range's maximum into the lowest one. */
+    std::pair<float, float> WeightedRange(const RewardTableEntry& reward) {
+        return std::minmax({reward.range.minValue * reward.weight, reward.range.maxValue * reward.weight});
+    }
 }
 
 static bool IsEvent(const RewardTableEntry& e)
@@ -246,14 +254,11 @@ void RewardComparisonWidget::PopulateTables(const std::vector<int>& order)
     const int n         = static_cast<int>(order.size());
     const bool splitCat = _splitCatCheck && _splitCatCheck->isChecked();
 
-    // --- Bar fractions: positive side = maxValue*weight clamped ≥0,
-    //                    negative side = |minValue*weight| clamped ≥0
-    // Scale denominator is the max of max(|pos|,|neg|) across the relevant group.
+    // A full bar is the largest value, in either direction, that any reward of the group can add.
     float maxAbsAll = 0.f, maxAbsEvt = 0.f, maxAbsCont = 0.f;
     for (const auto& e : _table.rewards) {
-        const float posAbs = std::max(e.range.maxValue * e.weight, 0.f);
-        const float negAbs = std::abs(std::min(e.range.minValue * e.weight, 0.f));
-        const float m      = std::max(posAbs, negAbs);
+        const auto [lowest, highest] = WeightedRange(e);
+        const float m = std::max(std::abs(lowest), std::abs(highest));
         maxAbsAll = std::max(maxAbsAll, m);
         if (IsEvent(e)) maxAbsEvt  = std::max(maxAbsEvt,  m);
         else             maxAbsCont = std::max(maxAbsCont, m);
@@ -318,8 +323,9 @@ void RewardComparisonWidget::PopulateTables(const std::vector<int>& order)
         _effMaxTable->setItem(row, 3, effItem);
 
         const float denom  = splitCat ? (IsEvent(e) ? maxAbsEvt : maxAbsCont) : maxAbsAll;
-        const float posFrac = std::max(e.range.maxValue * e.weight, 0.f) / denom;
-        const float negFrac = std::abs(std::min(e.range.minValue * e.weight, 0.f)) / denom;
+        const auto [lowest, highest] = WeightedRange(e);
+        const float posFrac = std::max(highest, 0.f) / denom;
+        const float negFrac = std::abs(std::min(lowest, 0.f)) / denom;
         auto* barItem = new QTableWidgetItem;
         barItem->setFlags(Qt::ItemIsEnabled);
         barItem->setData(Qt::UserRole,     static_cast<double>(posFrac));

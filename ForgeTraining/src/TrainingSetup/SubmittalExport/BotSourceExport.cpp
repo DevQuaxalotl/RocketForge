@@ -242,12 +242,16 @@ namespace RocketForgeTraining::SubmittalExportInternal
 			if (name == "DefaultObsPadded") {
 				return BuiltInComponentExport{
 					{
+						"src/RLGymCPP/ObsBuilders/CarSlots.h",
+						"src/RLGymCPP/ObsBuilders/DefaultObs.cpp",
+						"src/RLGymCPP/ObsBuilders/DefaultObs.h",
 						"src/RLGymCPP/ObsBuilders/DefaultObsPadded.cpp",
 						"src/RLGymCPP/ObsBuilders/DefaultObsPadded.h",
 					},
 					"#include <RLGymCPP/ObsBuilders/DefaultObsPadded.h>\n"
 					"REGISTER_OBS_BUILDER(\"DefaultObsPadded\", [](const Agent& agent) {\n"
-					"    return std::make_unique<RLGC::DefaultObsPadded>(agent.maxTeamSize);\n"
+					"    return RocketForge::MakeForBehaviorVersion<RLGC::DefaultObsPadded, RLGC::DefaultObsPaddedV1>(\n"
+					"        agent.behaviorVersion, agent.maxTeamSize);\n"
 					"})\n"
 				};
 			}
@@ -278,6 +282,20 @@ namespace RocketForgeTraining::SubmittalExportInternal
 				};
 			}
 
+			if (name == "EntityObs") {
+				return BuiltInComponentExport{
+					{
+						"src/RLGymCPP/ObsBuilders/AdvancedObs.cpp",
+						"src/RLGymCPP/ObsBuilders/AdvancedObs.h",
+						"src/RLGymCPP/ObsBuilders/CarSlots.h",
+					},
+					"#include <RocketForgeInference/EntityObs/EntityObs.h>\n"
+					"REGISTER_OBS_BUILDER(\"EntityObs\", [](const Agent& agent) {\n"
+					"    return std::make_unique<RocketForge::EntityObs>(agent.maxTeamSize);\n"
+					"})\n"
+				};
+			}
+
 			if (name == "AdvancedObsPadded") {
 				return BuiltInComponentExport{
 					{
@@ -285,10 +303,12 @@ namespace RocketForgeTraining::SubmittalExportInternal
 						"src/RLGymCPP/ObsBuilders/AdvancedObs.h",
 						"src/RLGymCPP/ObsBuilders/AdvancedObsPadded.cpp",
 						"src/RLGymCPP/ObsBuilders/AdvancedObsPadded.h",
+						"src/RLGymCPP/ObsBuilders/CarSlots.h",
 					},
 					"#include <RLGymCPP/ObsBuilders/AdvancedObsPadded.h>\n"
 					"REGISTER_OBS_BUILDER(\"AdvancedObsPadded\", [](const Agent& agent) {\n"
-					"    return std::make_unique<RLGC::AdvancedObsPadded>(agent.maxTeamSize);\n"
+					"    return RocketForge::MakeForBehaviorVersion<RLGC::AdvancedObsPadded, RLGC::AdvancedObsPaddedV1>(\n"
+					"        agent.behaviorVersion, agent.maxTeamSize);\n"
 					"})\n"
 				};
 			}
@@ -305,8 +325,8 @@ namespace RocketForgeTraining::SubmittalExportInternal
 						"src/RLGymCPP/ActionParsers/DefaultAction.h",
 					},
 					"#include <RLGymCPP/ActionParsers/DefaultAction.h>\n"
-					"REGISTER_ACTION_PARSER(\"DefaultAction\", [](const Agent&) {\n"
-					"    return std::make_unique<RLGC::DefaultAction>();\n"
+					"REGISTER_ACTION_PARSER(\"DefaultAction\", [](const Agent& agent) {\n"
+					"    return RocketForge::MakeForBehaviorVersion<RLGC::DefaultAction, RLGC::DefaultActionV1>(agent.behaviorVersion);\n"
 					"})\n"
 				};
 			}
@@ -346,54 +366,110 @@ namespace RocketForgeTraining::SubmittalExportInternal
 	BotSourceExport ResolveBotSourceExport(
 		const fs::path& botSourceRoot,
 		const std::string& agentName,
-		const std::string& obsBuilderName,
-		const std::string& actionParserName)
-	{
+		const std::set<std::string>& obsBuilderNames,
+		const std::set<std::string>& actionParserNames,
+		const std::set<std::string>& encoderNames
+	) {
 		const std::optional<fs::path> agentSource = FindRegistrationSource(botSourceRoot, "REGISTER_AGENT", agentName);
 		if (!agentSource.has_value())
 			throw std::runtime_error("Unable to find the source file that registers agent '" + agentName + "'.");
 
 		std::vector<fs::path> seeds;
 		BotSourceExport result = {};
+		std::set<std::string> emittedRegistrations;
 
-		const std::string selectedObs = obsBuilderName.empty() ? "DefaultObsPadded" : obsBuilderName;
-		const std::optional<fs::path> obsSource = FindRegistrationSource(botSourceRoot, "REGISTER_OBS_BUILDER", selectedObs);
-		if (obsSource.has_value()) {
-			if (obsSource.value() == agentSource.value())
-				throw std::runtime_error(
-					"Observation builder '" + selectedObs +
-					"' is registered in the agent source. Move that registration into the "
-					"observation builder source so the runtime export can omit the agent class.");
-			seeds.push_back(obsSource.value());
+		auto appendBuiltIn = [&](const BuiltInComponentExport& builtIn) {
+			result.rlgymFiles.insert(builtIn.rlgymFiles.begin(), builtIn.rlgymFiles.end());
+			if (emittedRegistrations.insert(builtIn.registrationSource).second)
+				result.registrationSource += builtIn.registrationSource + "\n";
+		};
+
+		std::set<std::string> normalizedObsNames;
+
+		if (obsBuilderNames.empty()) {
+			normalizedObsNames.insert("DefaultObsPadded");
 		} else {
-			const std::optional<BuiltInComponentExport> builtIn = GetBuiltInObsExport(selectedObs);
-			if (!builtIn.has_value())
-				throw std::runtime_error(
-					"Unable to export observation builder '" + selectedObs +
-					"'. Put its REGISTER_OBS_BUILDER call in its own source file so the exporter "
-					"can include only that implementation.");
-			result.rlgymFiles.insert(builtIn->rlgymFiles.begin(), builtIn->rlgymFiles.end());
-			result.registrationSource += builtIn->registrationSource + "\n";
+			for (const std::string& name : obsBuilderNames)
+				normalizedObsNames.insert(name.empty() ? "DefaultObsPadded" : name);
 		}
 
-		const std::string selectedAction = actionParserName.empty() ? "DefaultAction" : actionParserName;
-		const std::optional<fs::path> actionSource = FindRegistrationSource(botSourceRoot, "REGISTER_ACTION_PARSER", selectedAction);
-		if (actionSource.has_value()) {
-			if (actionSource.value() == agentSource.value())
-				throw std::runtime_error(
-					"Action parser '" + selectedAction +
-					"' is registered in the agent source. Move that registration into the "
-					"action parser source so the runtime export can omit the agent class.");
-			seeds.push_back(actionSource.value());
+		for (const std::string& selectedObs : normalizedObsNames) {
+			const std::optional<fs::path> obsSource = FindRegistrationSource(botSourceRoot, "REGISTER_OBS_BUILDER", selectedObs);
+
+			if (obsSource.has_value()) {
+				if (obsSource.value() == agentSource.value())
+					throw std::runtime_error(
+						"Observation builder '" + selectedObs +
+						"' is registered in the agent source. Move that registration into the "
+						"observation builder source so the runtime export can omit the agent class."
+					);
+				seeds.push_back(obsSource.value());
+			} else {
+				const std::optional<BuiltInComponentExport> builtIn = GetBuiltInObsExport(selectedObs);
+				if (!builtIn.has_value())
+					throw std::runtime_error(
+						"Unable to export observation builder '" + selectedObs +
+						"'. Put its REGISTER_OBS_BUILDER call in its own source file so the exporter "
+						"can include only that implementation."
+					);
+				appendBuiltIn(*builtIn);
+
+				// Both ExampleBot network presets can be selected by a checkpoint's saved setup in the same executable.
+				if (selectedObs == "EntityObs" || selectedObs == "AdvancedObsPadded") {
+					const auto alternate = GetBuiltInObsExport(selectedObs == "EntityObs" ? "AdvancedObsPadded" : "EntityObs");
+					appendBuiltIn(*alternate);
+				}
+			}
+		}
+
+		std::set<std::string> normalizedActionNames;
+
+		if (actionParserNames.empty()) {
+			normalizedActionNames.insert("DefaultAction");
 		} else {
-			const std::optional<BuiltInComponentExport> builtIn = GetBuiltInActionExport(selectedAction);
-			if (!builtIn.has_value())
+			for (const std::string& name : actionParserNames)
+				normalizedActionNames.insert(name.empty() ? "DefaultAction" : name);
+		}
+
+		for (const std::string& selectedAction : normalizedActionNames) {
+			const std::optional<fs::path> actionSource = FindRegistrationSource(botSourceRoot, "REGISTER_ACTION_PARSER", selectedAction);
+
+			if (actionSource.has_value()) {
+				if (actionSource.value() == agentSource.value())
+					throw std::runtime_error(
+						"Action parser '" + selectedAction +
+						"' is registered in the agent source. Move that registration into the "
+						"action parser source so the runtime export can omit the agent class."
+					);
+				seeds.push_back(actionSource.value());
+			} else {
+				const std::optional<BuiltInComponentExport> builtIn = GetBuiltInActionExport(selectedAction);
+				if (!builtIn.has_value())
+					throw std::runtime_error(
+						"Unable to export action parser '" + selectedAction +
+						"'. Put its REGISTER_ACTION_PARSER call in its own source file so the exporter "
+						"can include only that implementation."
+					);
+				appendBuiltIn(*builtIn);
+			}
+		}
+
+		for (const std::string& encoderName : encoderNames) {
+			const std::optional<fs::path> encoderSource = FindRegistrationSource(botSourceRoot, "REGISTER_ENCODER", encoderName);
+			if (!encoderSource.has_value())
 				throw std::runtime_error(
-					"Unable to export action parser '" + selectedAction +
-					"'. Put its REGISTER_ACTION_PARSER call in its own source file so the exporter "
-					"can include only that implementation.");
-			result.rlgymFiles.insert(builtIn->rlgymFiles.begin(), builtIn->rlgymFiles.end());
-			result.registrationSource += builtIn->registrationSource + "\n";
+					"Unable to export encoder '" + encoderName +
+					"'. Put its REGISTER_ENCODER call, with the name written as a string literal, in a source file of this bot."
+				);
+
+			if (encoderSource.value() == agentSource.value())
+				throw std::runtime_error(
+					"Encoder '" + encoderName +
+					"' is registered in the agent source. Move that registration into the "
+					"encoder source so the runtime export can omit the agent class."
+				);
+
+			seeds.push_back(encoderSource.value());
 		}
 
 		result.botFiles = CollectLocalSourceClosure(botSourceRoot, seeds);
@@ -405,16 +481,31 @@ namespace RocketForgeTraining::SubmittalExportInternal
 		const std::set<fs::path> includedRLGymFiles = CollectIncludedRLGymFiles(botSourceRoot, result.botFiles);
 		result.rlgymFiles.insert(includedRLGymFiles.begin(), includedRLGymFiles.end());
 
-		result.registrationSource =
-			"#include <GigaLearnInfer/Agent.h>\n"
-			"#include <GigaLearnInfer/AgentRegistry.h>\n"
-			"#include <RLGymCPP/ActionParsers/ActionParser.h>\n"
-			"#include <RLGymCPP/ObsBuilders/ObsBuilder.h>\n"
-			"#include <GigaLearnInfer/AgentComponentRegistry.h>\n\n"
-			"REGISTER_AGENT(\"" + EscapeTomlString(agentName) + "\", Agent)\n\n" +
-			result.registrationSource;
+		result.registrationSource = "#include <RocketForgeInference/Agents/Agent.h>\n"
+									"#include <RocketForgeInference/Agents/AgentRegistry.h>\n"
+									"#include <RLGymCPP/ActionParsers/ActionParser.h>\n"
+									"#include <RLGymCPP/ObsBuilders/ObsBuilder.h>\n"
+									"#include <RocketForgeInference/Agents/AgentComponentRegistry.h>\n\n"
+									"REGISTER_AGENT(\"" +
+			EscapeTomlString(agentName) + "\", Agent)\n\n" + result.registrationSource;
 
 		return result;
+	}
+
+	BotSourceExport ResolveBotSourceExport(
+		const fs::path& botSourceRoot,
+		const std::string& agentName,
+		const std::string& obsBuilderName,
+		const std::string& actionParserName,
+		const std::set<std::string>& encoderNames
+	) {
+		return ResolveBotSourceExport(
+			botSourceRoot,
+			agentName,
+			std::set<std::string>{obsBuilderName},
+			std::set<std::string>{actionParserName},
+			encoderNames
+		);
 	}
 
 	std::string MakeBotsCMake(const fs::path& botFolderName, const std::set<fs::path>& botFiles)
@@ -443,11 +534,10 @@ namespace RocketForgeTraining::SubmittalExportInternal
 		for (const fs::path& includeDirectory : includeDirectories)
 			cmake << "    \"" << EscapeCMakeString(includeDirectory.generic_string()) << "\"\n";
 
-		cmake <<
-			")\n"
-			"target_compile_features(ExportedAgent PRIVATE cxx_std_20)\n"
-			"target_link_libraries(ExportedAgent PUBLIC GigaLearnInfer)\n"
-			"target_sources(Agents INTERFACE $<TARGET_OBJECTS:ExportedAgent>)\n";
+		cmake << ")\n"
+				 "target_compile_features(ExportedAgent PRIVATE cxx_std_20)\n"
+				 "target_link_libraries(ExportedAgent PUBLIC RocketForgeInference)\n"
+				 "target_sources(Agents INTERFACE $<TARGET_OBJECTS:ExportedAgent>)\n";
 
 		return cmake.str();
 	}

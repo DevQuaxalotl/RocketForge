@@ -10,8 +10,9 @@
 #include "Storage/TrainingBuildLock.h"
 #include "TrainingSetup/VersionManagement.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 
 #include <algorithm>
 
@@ -28,7 +29,7 @@ namespace {
 	vector<ResolvedCheckpoint> ListCheckpointsIn(const fs::path& root, bool isAutosave)
 	{
 		vector<ResolvedCheckpoint> checkpoints;
-		for (int64_t timesteps : GGL::TrainingStorage::FindNumberedDirs(root))
+		for (int64_t timesteps : RocketForge::CheckpointFolders::FindCheckpointDirs(root))
 			checkpoints.push_back({ root, root / to_string(timesteps), static_cast<uint64_t>(timesteps), isAutosave });
 
 		return checkpoints;
@@ -143,22 +144,21 @@ string RocketForge::Cli::ResolveBuild(const CliArgs& args, const string& agentNa
 	if (!fs::exists(settingsPath)) {
 		if (args.Get("--file").has_value())
 			throw CliUsageError("settings file not found: " + settingsPath.string());
-		return GGL::DEFAULT_BUILD_NAME;
+		return RocketForge::DEFAULT_BUILD_NAME;
 	}
 
 	const ForgeSettingsLoadResult settings = LoadForgeSettings(settingsPath);
 	if (!settings.ok) {
 		string message = "could not load " + settingsPath.string();
-		for (const string& error : settings.errors)
-			message += "\n  " + error;
+		for (const JsonError& error : settings.errors)
+			message += "\n  " + error.ToString();
 		throw CliRuntimeError(message);
 	}
 
-	return settings.value.buildName.empty() ? string(GGL::DEFAULT_BUILD_NAME) : settings.value.buildName;
+	return settings.value.buildName.empty() ? string(RocketForge::DEFAULT_BUILD_NAME) : settings.value.buildName;
 }
 
-GGL::SegmentVersionSummary RocketForge::Cli::ResolveSegment(const CliArgs& args, const string& agentName, const string& buildName)
-{
+RocketForge::SegmentVersionSummary RocketForge::Cli::ResolveSegment(const CliArgs& args, const string& agentName, const string& buildName) {
 	string segmentId = args.Get("--segment").value_or("");
 	if (segmentId.empty()) {
 		segmentId = BuildStorage(ResolveAgentModelsFolder(agentName), buildName).LoadBuild().activeSegmentId;
@@ -167,15 +167,17 @@ GGL::SegmentVersionSummary RocketForge::Cli::ResolveSegment(const CliArgs& args,
 	}
 
 	const bool includeInactive = true;
-	const vector<GGL::SegmentVersionSummary> segments = ListBuildVersions(agentName, buildName, {}, includeInactive);
+	const vector<RocketForge::SegmentVersionSummary> segments = ListBuildVersions(agentName, buildName, {}, includeInactive);
 
 	vector<string> segmentIds;
-	for (const GGL::SegmentVersionSummary& segment : segments)
+	for (const RocketForge::SegmentVersionSummary& segment : segments)
 		segmentIds.push_back(segment.id);
 
 	RequireKnownName("segment", segmentId, segmentIds, "list segments --agent " + agentName + " --build " + buildName);
 
-	return *std::find_if(segments.begin(), segments.end(), [&](const GGL::SegmentVersionSummary& segment) { return segment.id == segmentId; });
+	return *std::find_if(segments.begin(), segments.end(), [&](const RocketForge::SegmentVersionSummary& segment) {
+		return segment.id == segmentId;
+	});
 }
 
 ResolvedCheckpoint RocketForge::Cli::ResolveCheckpoint(const CliArgs& args, const fs::path& segmentRoot)

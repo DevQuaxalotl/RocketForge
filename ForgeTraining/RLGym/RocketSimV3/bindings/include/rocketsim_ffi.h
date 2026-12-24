@@ -9,6 +9,22 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define RSF_CAR_PRESET_CUSTOM -1
+
+#define RSF_CAR_PRESET_OCTANE 0
+
+#define RSF_CAR_PRESET_DOMINUS 1
+
+#define RSF_CAR_PRESET_PLANK 2
+
+#define RSF_CAR_PRESET_BREAKOUT 3
+
+#define RSF_CAR_PRESET_HYBRID 4
+
+#define RSF_CAR_PRESET_MERC 5
+
+#define RSF_CAR_PRESET_PSYCLOPS 6
+
 #define RSF_EVENT_CAR_HIT_BALL 0
 
 #define RSF_EVENT_CAR_HIT_CAR 1
@@ -57,6 +73,11 @@ typedef struct RsfCarConfig {
   struct RsfWheelPairConfig backWheels;
   uint8_t threeWheels;
   float dodgeDeadzone;
+  /**
+   * RSF_CAR_PRESET_* index of a stock body, or RSF_CAR_PRESET_CUSTOM.
+   * A stock body takes the engine's own geometry and steering curves, and only dodgeDeadzone from this config.
+   */
+  int8_t preset;
 } RsfCarConfig;
 
 typedef struct RsfRaycastHit {
@@ -238,7 +259,7 @@ typedef struct RsfBump {
 
 /**
  * Caller-allocated output of rsf_arena_step_snapshot.
- * The caller sets every pointer and count; the call fills the buffers and writes bumpsWritten and isBallScored.
+ * The caller sets every pointer and count; the call fills the buffers and writes bumpsWritten, isBallScored and lastScoredTick.
  * Counts must equal the arena's: numCars = rsf_arena_num_cars, numPads = rsf_arena_num_pads,
  * numTiles = rsf_arena_num_tiles (0 outside Dropshot). A buffer pointer may be null only when its count is 0.
  */
@@ -279,6 +300,10 @@ typedef struct RsfStepOutput {
    * rsf_arena_is_ball_scored after the last tick.
    */
   uint8_t isBallScored;
+  /**
+   * Latest tick of the step, counted from 1, after which rsf_arena_is_ball_scored held; 0 when none.
+   */
+  uint32_t lastScoredTick;
 } RsfStepOutput;
 
 #ifdef __cplusplus
@@ -368,7 +393,11 @@ int rsf_arena_get_ball_state(struct RsfArena *p, struct RsfBallState *out);
 
 int rsf_arena_set_ball_state(struct RsfArena *p, const struct RsfBallState *s);
 
-int rsf_arena_reset_kickoff(struct RsfArena *p, int64_t seed);
+/**
+ * Starts a kickoff. A seed of 0 or more picks the spawns and reseeds the arena, so later respawns repeat too.
+ */
+int rsf_arena_reset_kickoff(struct RsfArena *p,
+                            int64_t seed);
 
 uint64_t rsf_arena_tick_count(struct RsfArena *p);
 
@@ -395,10 +424,8 @@ int rsf_arena_step_snapshot(struct RsfArena *p,
 
 /**
  * Teleports a car like rsf_arena_set_car_state, but keeps the native state callers usually cannot map:
- * jumpHoldBroken, lastExtraHitTick (with hasLastExtraHitTick),
- * and the hit details of each wheel that `mapped` marks in contact and that already was.
- * wheelsWithContact comes from `mapped`, as does every other field;
- * a wheel newly marked in contact takes its hit details from `mapped`.
+ * jumpHoldBroken and lastExtraHitTick (with hasLastExtraHitTick).
+ * Every other field comes from `mapped`.
  */
 int rsf_arena_set_car_state_preserving(struct RsfArena *p,
                                        uint32_t idx,
@@ -448,7 +475,9 @@ int rsf_ball_predictor_set_tiles(struct RsfBallPredictor *p, const uint8_t *stat
 
 /**
  * Predicts `num_ticks` ball states from `start`; out[i] is the state after i + 1 ticks.
- * Each prediction is independent: it starts from `start` and the predictor's saved tiles.
+ * A prediction starts from `start` and the predictor's saved tiles.
+ * With a nonzero `keep_tiles` it starts from the tiles as the last prediction left them,
+ * for extending that prediction from its final state.
  * The predictor has no game clock, so dsLastDamageTick is an age in both `start` and `out`:
  * ticks since the ball last damaged tiles (the game's rsf_arena_tick_count minus its dsLastDamageTick).
  * Returns the first index whose state scores, -1 if none does, or INT32_MIN on failure.
@@ -456,6 +485,7 @@ int rsf_ball_predictor_set_tiles(struct RsfBallPredictor *p, const uint8_t *stat
 int32_t rsf_ball_predict(struct RsfBallPredictor *p,
                          const struct RsfBallState *start,
                          uint32_t num_ticks,
+                         uint8_t keep_tiles,
                          struct RsfBallState *out);
 
 #ifdef __cplusplus

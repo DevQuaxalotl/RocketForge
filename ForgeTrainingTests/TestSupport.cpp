@@ -1,7 +1,12 @@
 #include "TestSupport.h"
 
+#include <RocketForgeInference/Networks/ModelNames.h>
+
 #include <RLGymCPP/Framework.h>
 #include <RocketSim/Arena.h>
+
+#include <fstream>
+#include <iostream>
 
 #include <mutex>
 #include <system_error>
@@ -44,10 +49,35 @@ namespace {
 	class RemoveProcessTempRoot : public ::testing::Environment {
 	public:
 		void TearDown() override {
-			std::error_code ignored;
-			fs::remove_all(ProcessTempRoot(), ignored);
+			// remove_all stops at its first failure, so a failure here would leave the whole tree behind; say so instead of hiding it.
+			std::error_code error;
+			fs::remove_all(RocketForgeTests::ExtendedLengthPath(ProcessTempRoot()), error);
+			if (error)
+				std::cerr << "Could not remove test folder " << ProcessTempRoot().string() << ": " << error.message() << '\n';
 		}
 	};
+}
+
+void RocketForgeTests::MakeCheckpointFolder(const fs::path& folder) {
+	fs::create_directories(folder);
+	std::ofstream(folder / RocketForge::RUNNING_STATS_FILE_NAME) << "{}";
+}
+
+fs::path RocketForgeTests::ExtendedLengthPath(const fs::path& path) {
+#ifdef _WIN32
+	const std::wstring absolute = fs::absolute(path).lexically_normal().make_preferred().native();
+	const std::wstring prefix = LR"(\\?\)";
+	if (absolute.starts_with(prefix))
+		return absolute;
+
+	// A network share keeps its server and share after the UNC form of the prefix.
+	if (absolute.starts_with(LR"(\\)"))
+		return prefix + L"UNC" + absolute.substr(1);
+
+	return prefix + absolute;
+#else
+	return path;
+#endif
 }
 
 void RocketForgeTests::InstallTestEnvironment() {
@@ -63,7 +93,7 @@ fs::path RocketForgeTests::TestTempDir(const std::string& label) {
 		folderName += "." + label;
 
 	const fs::path dir = ProcessTempRoot() / folderName;
-	fs::remove_all(dir);
+	fs::remove_all(ExtendedLengthPath(dir));
 	fs::create_directories(dir);
 
 	return dir;

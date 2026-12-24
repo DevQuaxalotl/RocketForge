@@ -18,7 +18,7 @@ namespace RLGC {
     struct Player;
 }
 
-/** Optional packet interception result produced by an RLBot client extension. **/
+/** Optional packet interception result produced by an RLBot client extension. */
 struct RLBotClientExtensionStep {
     bool consumedPacket = false;
     bool clearControls = false;
@@ -29,7 +29,7 @@ struct RLBotClientExtensionStep {
     std::optional<rlbot::flat::DesiredGameStateT> desiredGameState;
 };
 
-/** Runtime state exposed after one bot's controls have been updated. **/
+/** Runtime state exposed after one bot's controls have been updated. */
 struct RLBotFrameEvent {
     unsigned index;
     const RLGC::Player& player;
@@ -44,6 +44,9 @@ struct RLBotFrameEvent {
     int activeMacroTicksLeft;
     int tickSkip;
     int actionDelay;
+
+    /** The game's input delay in ticks that this frame's actions were timed for. */
+    int inputDelay;
     int ticksElapsed;
     int policyTick;
     float secondsElapsed;
@@ -55,14 +58,14 @@ struct RLBotFrameEvent {
     bool activatedPendingAction;
     std::uint32_t frameNum;
 
-    /** The engine the model trained on, which a replay of this frame simulates with. **/
+    /** The engine the model trained on, which a replay of this frame simulates with. */
     int trainingEngineVersion;
 };
 
 /**
  * Extension point for local diagnostics and drills. The packaged runtime uses
  * this no-op implementation and does not link any development sources.
- **/
+ */
 class RLBotClientExtension {
 public:
     virtual ~RLBotClientExtension() = default;

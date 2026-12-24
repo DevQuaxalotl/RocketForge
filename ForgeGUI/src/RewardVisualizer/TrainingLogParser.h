@@ -15,13 +15,13 @@
 struct TrainingLogEvent
 {
     enum class Type {
-        ReportStarted,  ///< Beginning of a complete iteration report
+        ReportStarted, ///< Beginning of a complete iteration report
         ReportFinished, ///< End of an iteration report; every stat in it has been delivered
-        Raw,         ///< Unrecognized line — display as-is in the console log
-        TrainingStat, ///< Per-iteration numeric stat (e.g. "Total Timesteps: 1,000") → Training Stats panel
-        RunInfo,      ///< One-time startup field (e.g. checkpoint path, device) → Run Info panel
-        SkillRating,  ///< Skill match result line (e.g. " >  > 1v1 = 50.3") → Skill Ratings panel
-        Error         ///< Line containing "error", "exception", etc. → displayed in red
+        Raw, ///< Unrecognized line — display as-is in the console log
+        TrainingStat, ///< Per-iteration numeric stat (e.g. "Progress/Total Timesteps: 1,000") → Training Stats panel
+        RunInfo, ///< One-time startup field (e.g. checkpoint path, device) → Run Info panel
+        SkillRating, ///< Skill match result line (e.g. " >  > 1v1 = 50.3") → Skill Ratings panel
+        Error ///< Line containing "error", "exception", etc. → displayed in red
     };
 
     Type    type = Type::Raw;

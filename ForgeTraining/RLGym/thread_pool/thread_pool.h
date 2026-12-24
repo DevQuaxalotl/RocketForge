@@ -105,7 +105,9 @@ namespace dp {
                             if (in_flight_tasks_.load(std::memory_order_acquire) == 0) {
                                 // in theory, only one thread will set this
                                 threads_complete_signal_.store(true, std::memory_order_release);
-                                threads_complete_signal_.notify_one();
+
+                                // several threads can be waiting for their own batches
+                                threads_complete_signal_.notify_all();
                             }
 
                         } while (!stop_tok.stop_requested());

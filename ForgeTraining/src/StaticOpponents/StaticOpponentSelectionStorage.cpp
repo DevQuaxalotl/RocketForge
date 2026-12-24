@@ -1,6 +1,8 @@
 #include "StaticOpponentSelectionInternal.h"
+#include "Storage/StagedPath.h"
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 #include <nlohmann/json.hpp>
 
 #include <fstream>
@@ -21,8 +23,7 @@ namespace
 		std::string targetBuild;
 		std::vector<RocketForgeTraining::StaticOpponentSelectionEntry> staticOpponents;
 
-		void Serialize(GGL::JsonArchive& ar)
-		{
+		void Serialize(RocketForge::JsonArchive& ar) {
 			// Saving always writes the current schema version rather than round-tripping the loaded one.
 			if (ar.IsSaving())
 				(*ar.Raw())["schema_version"] = schemaVersion;
@@ -36,10 +37,9 @@ namespace
 	};
 }
 
-void RocketForgeTraining::StaticOpponentSelectionEntry::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForgeTraining::StaticOpponentSelectionEntry::Serialize(RocketForge::JsonArchive& ar) {
 	ar.Field("source_agent", sourceAgentName);
-	ar.Field("source_build", sourceBuildName, std::string(GGL::DEFAULT_BUILD_NAME));
+	ar.Field("source_build", sourceBuildName, std::string(RocketForge::DEFAULT_BUILD_NAME));
 	ar.Field("source_stage", sourceStageName);
 	ar.Field("source_version_id", sourceVersionId);
 	ar.Field("display_name", displayName);
@@ -48,7 +48,6 @@ void RocketForgeTraining::StaticOpponentSelectionEntry::Serialize(GGL::JsonArchi
 	// agent_setup goes through the snapshot's own JSON helpers,
 	// so a snapshot missing its required component names loads as absent rather than as a half-filled setup.
 	if (ar.IsSaving()) {
-		(*ar.Raw())["runtime"] = "source_agent";
 		if (agentSetup.has_value())
 			(*ar.Raw())["agent_setup"] = RocketForge::AgentSetupSnapshotToJson(agentSetup.value());
 	} else {
@@ -60,17 +59,14 @@ void RocketForgeTraining::StaticOpponentSelectionEntry::Serialize(GGL::JsonArchi
 
 std::string RocketForgeTraining::StaticOpponentSelectionInternal::MakeSelectionKey(const StaticOpponentSelectionEntry& entry)
 {
-	return entry.sourceAgentName + "\n"
-		+ (entry.sourceBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : entry.sourceBuildName) + "\n"
-		+ entry.sourceStageName + "\n"
-		+ entry.sourceVersionId;
+	return RocketForge::MakeStaticSelectionKey(entry.sourceAgentName, entry.sourceBuildName, entry.sourceStageName, entry.sourceVersionId);
 }
 
 std::string RocketForgeTraining::StaticOpponentSelectionInternal::MakeDisplayName(const StaticOpponentSelectionEntry& entry)
 {
 	if (!entry.sourceAgentName.empty() && !entry.sourceStageName.empty() && !entry.sourceVersionId.empty()) {
 		const std::string stageName = IsDirectStaticSelectionEntry(entry) ? IMPORTED_MODEL_STAGE_DISPLAY : entry.sourceStageName;
-		const std::string buildName = entry.sourceBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : entry.sourceBuildName;
+		const std::string buildName = entry.sourceBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : entry.sourceBuildName;
 		return entry.sourceAgentName + " / " + buildName + " / " + stageName + " / " + entry.sourceVersionId;
 	}
 
@@ -82,7 +78,7 @@ RocketForgeTraining::StaticOpponentSelectionEntry RocketForgeTraining::StaticOpp
 {
 	StaticOpponentSelectionEntry normalized = entry;
 	if (normalized.sourceBuildName.empty())
-		normalized.sourceBuildName = GGL::DEFAULT_BUILD_NAME;
+		normalized.sourceBuildName = RocketForge::DEFAULT_BUILD_NAME;
 	normalized.displayName = MakeDisplayName(normalized);
 
 	return normalized;
@@ -144,11 +140,9 @@ void RocketForgeTraining::StaticOpponentSelectionInternal::WriteSelectionFile(
 	const nlohmann::json& document,
 	const std::string& fileKind)
 {
-	fs::create_directories(path.parent_path());
-	std::ofstream fOut(path);
-	if (!fOut.good())
-		throw std::runtime_error("Failed to write " + fileKind + " file: " + path.string());
-	fOut << document.dump(4);
+	const int indent = 4;
+	if (const std::error_code error = ReplaceFileContents(path, document.dump(indent)))
+		throw std::runtime_error("Failed to write " + fileKind + " file: " + path.string() + ": " + error.message());
 }
 
 void RocketForgeTraining::StaticOpponentSelectionInternal::RequireResolvedSetups(
@@ -169,7 +163,7 @@ std::vector<RocketForgeTraining::StaticOpponentSelectionEntry> RocketForgeTraini
 		return {};
 
 	StaticOpponentSelectionDocument document = {};
-	GGL::JsonLoad(*j, document);
+	RocketForge::JsonLoad(*j, document);
 
 	return document.staticOpponents;
 }
@@ -182,7 +176,7 @@ std::vector<RocketForgeTraining::StaticOpponentSelectionInternal::StoredSelectio
 		return {};
 
 	StaticOpponentSelectionDocument document = {};
-	GGL::JsonLoad(*j, document);
+	RocketForge::JsonLoad(*j, document);
 
 	// The archive loads the array element by element, so the parsed entries line up with the stored objects.
 	std::vector<StoredSelectionEntry> entries = {};
@@ -213,7 +207,7 @@ void RocketForgeTraining::StaticOpponentSelectionInternal::SaveSelectionToPath(
 	RequireResolvedSetups(document.staticOpponents, "Static opponent");
 
 	nlohmann::json j;
-	GGL::JsonSave(document, j);
+	RocketForge::JsonSave(document, j);
 	for (const nlohmann::json& stored : keptAsStored)
 		j["static_opponents"].push_back(stored);
 

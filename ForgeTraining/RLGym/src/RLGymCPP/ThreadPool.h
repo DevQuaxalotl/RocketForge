@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,10 +28,10 @@ namespace RLGC {
 	// unlimited. Returns whole cores (floor, min 1) or 0 for unlimited/invalid.
 	int ParseCgroupV1QuotaCores(long long quotaUs, long long periodUs);
 
-	// Choose the worker-thread count. A positive envOverride always wins; otherwise
+	// Choose the worker-thread count. A positive threads always wins; otherwise
 	// start from hardwareConcurrency and cap to cgroupQuotaCores when it is > 0.
 	// Always returns at least 1.
-	unsigned int ResolveThreadCount(unsigned int hardwareConcurrency, int envOverride, int cgroupQuotaCores);
+	unsigned int ResolveThreadCount(unsigned int hardwareConcurrency, int threads, int cgroupQuotaCores);
 
 	// Parse Linux cpu-list syntax ("0-2,4") as found in /sys/.../cpulist into a
 	// sorted, de-duplicated list of CPU indices. Tolerant of surrounding whitespace.
@@ -42,9 +43,9 @@ namespace RLGC {
 	std::vector<int> SelectBestNodeCpus(const std::vector<std::vector<int>>& nodeCpuLists, const std::vector<int>& allowedCpus);
 
 	// Like ResolveThreadCount, then capped to cpuLimit (one NUMA node's CPU count, or the process affinity's on Windows).
-	// An explicit (positive) envOverride still wins and is NOT capped. cpuLimit == 0
+	// An explicit (positive) threads still wins and is NOT capped. cpuLimit == 0
 	// means "no CPU info" → no cap. Always returns at least 1.
-	unsigned int ResolvePinnedThreadCount(unsigned int hardwareConcurrency, int envOverride, int cgroupQuotaCores, size_t cpuLimit);
+	unsigned int ResolvePinnedThreadCount(unsigned int hardwareConcurrency, int threads, int cgroupQuotaCores, size_t cpuLimit);
 
 	// The CPUs of the chosen NUMA node (allowed ∩ best node), computed once. Empty on
 	// non-Linux or when topology can't be read.
@@ -63,6 +64,26 @@ namespace RLGC {
 	/** Sorted logical CPUs of the cores with the highest efficiency class. Empty when every core shares one class (not a hybrid CPU). */
 	std::vector<int> SelectPerformanceCoreCpus(const std::vector<ProcessorCoreInfo>& cores);
 
+	struct CpuCounts {
+		/** Worker threads that fill these cores, within the CPU limits. */
+		int automaticThreads = 0;
+		int physicalCores = 0;
+	};
+
+	struct MachineCpuCounts {
+		bool hybrid = false;
+		CpuCounts allCores;
+
+		/** Zero unless hybrid. */
+		CpuCounts performanceCores;
+	};
+
+	/** The pure part of ReadMachineCpuCounts. threadLimit is the automatic count for all cores, and caps every number. */
+	MachineCpuCounts CountCpus(const std::vector<ProcessorCoreInfo>& cores, int threadLimit);
+
+	/** This machine's CPU counts within the process's limits. hybrid is only ever true on a Windows CPU the process can restrict. */
+	MachineCpuCounts ReadMachineCpuCounts();
+
 	/**
 	 * Windows only: restricts the process to SelectPerformanceCoreCpus() and disables EcoQoS power throttling, logging what it did.
 	 * Returns false (a logged no-op) off Windows, on a non-hybrid CPU, or when the machine has more than one processor group.
@@ -70,24 +91,41 @@ namespace RLGC {
 	 */
 	bool RestrictProcessToPerformanceCores();
 
-	// Resolve the effective pool size from the live environment: the RLGC_NUM_THREADS
-	// override, std::thread::hardware_concurrency(), the cgroup CPU quota, and the
-	// chosen NUMA node's CPU count (on Windows, the process affinity mask's CPU count).
-	unsigned int EffectiveThreadCount();
+	/** How a ThreadPool is sized. The defaults are automatic. */
+	struct ThreadPoolConfig {
+		/** Worker threads; 0 sizes the pool from the CPU limits. */
+		int threads = 0;
 
-	// How long an idle worker (and a batch-barrier wait) polls for new work before
-	// futex-sleeping. A still-spinning worker lets the producer skip the kernel
-	// wake — worthwhile on virtualized kernels where each wake costs microseconds —
-	// but spinners occupy CPUs and starve the producer/inference threads when the
-	// pool already fills every logical CPU. Off by default; opt in per machine via
-	// RLGC_SPIN_US after measuring.
-	constexpr int DEFAULT_IDLE_SPIN_MICROS = 0;
+		/**
+		 * How long an idle worker, and a wait for a batch, polls for new work before it sleeps; 0 is off.
+		 * A worker that's still polling saves the kernel wake, which is worth it on virtual machines, where each wake costs microseconds.
+		 * Polling also occupies CPUs, which starves the calling and inference threads when the pool already fills every logical CPU.
+		 */
+		int idleSpinMicros = 0;
 
-	// Choose the idle-spin budget. A non-negative envOverride wins (0 disables spinning); otherwise DEFAULT_IDLE_SPIN_MICROS.
-	int ResolveIdleSpinMicros(int envOverride);
+		bool operator==(const ThreadPoolConfig&) const = default;
+	};
 
-	// Resolve the idle-spin budget from the live environment (RLGC_SPIN_US override).
-	int EffectiveIdleSpinMicros();
+	/**
+	 * Raises the calling thread's scheduling priority until destroyed, on Windows only.
+	 * A thread that waits on a pool filling every logical CPU otherwise wakes only when a core frees up,
+	 * which can take a hundred microseconds or more; at a higher priority it preempts a worker instead.
+	 */
+	class ScopedThreadPriorityBoost {
+	public:
+		/** Raises the priority unless the thread already runs at or above the boosted level. */
+		ScopedThreadPriorityBoost();
+
+		/** Restores the priority the constructor found. */
+		~ScopedThreadPriorityBoost();
+
+		ScopedThreadPriorityBoost(const ScopedThreadPriorityBoost&) = delete;
+		ScopedThreadPriorityBoost& operator=(const ScopedThreadPriorityBoost&) = delete;
+
+	private:
+		int _previous = 0;
+		bool _raised = false;
+	};
 
 	// Modified version of https://stackoverflow.com/questions/26516683/reusing-thread-in-loop-c
 	struct ThreadPool {
@@ -95,7 +133,7 @@ namespace RLGC {
 		dp::thread_pool<>* _tp = nullptr;
 		std::once_flag _initOnce;
 
-		ThreadPool() = default;
+		explicit ThreadPool(ThreadPoolConfig config = {}) : _config(config) {}
 
 		RG_NO_COPY(ThreadPool);
 
@@ -108,8 +146,9 @@ namespace RLGC {
 		// (and print the startup log) for utility invocations that never step an environment.
 		dp::thread_pool<>& Pool() {
 			std::call_once(_initOnce, [this] {
-				unsigned int numThreads = EffectiveThreadCount();
-				const std::chrono::microseconds idleSpin{ EffectiveIdleSpinMicros() };
+				std::lock_guard lock(_configMutex);
+				const unsigned int numThreads = ResolveThreads(_config.threads);
+				const std::chrono::microseconds idleSpin{_config.idleSpinMicros};
 
 				const std::vector<int>& nodeCpus = PreferredNodeCpus();
 				if (!nodeCpus.empty()) {
@@ -162,12 +201,23 @@ namespace RLGC {
 				if (!async)
 					numJobs--;
 
-				for (int i = 0; i < numJobs; i++) {
-					StartJobAsync([batch] {
-						int idx;
-						while ((idx = batch->nextIdx.fetch_add(1)) < batch->num)
-							batch->func(idx);
+				const auto claim = [batch] {
+					int idx;
+					while ((idx = batch->nextIdx.fetch_add(1)) < batch->num)
+						batch->func(idx);
+				};
+
+				// An async caller pays for one enqueue: the first claimant enqueues the rest before claiming.
+				// The pool counts each job when it's enqueued, so WaitUntilDone can't return between the two.
+				if (async && numJobs > 1) {
+					StartJobAsync([this, claim, numJobs] {
+						for (int i = 1; i < numJobs; i++)
+							StartJobAsync(claim);
+						claim();
 					});
+				} else {
+					for (int i = 0; i < numJobs; i++)
+						StartJobAsync(claim);
 				}
 
 				if (!async) {
@@ -195,7 +245,25 @@ namespace RLGC {
 		int GetNumThreads() {
 			return (int)Pool().size();
 		}
+
+		/** Sets how the pool will be sized. Returns false, changing nothing, when it already started with a different configuration. */
+		bool Configure(const ThreadPoolConfig& config);
+
+		/** The size the pool has, or will have when it starts. Doesn't start it. */
+		unsigned int ResolvedThreadCount() const;
+
+	private:
+		ThreadPoolConfig _config;
+
+		/** Keeps Configure and the pool's start apart. */
+		mutable std::mutex _configMutex;
+
+		/** threads, or for 0 the count the hardware, the cgroup CPU quota and the NUMA node or process affinity allow. */
+		static unsigned int ResolveThreads(int threads);
 	};
 
 	extern ThreadPool g_ThreadPool;
+
+	/** Runs job(0) to job(count - 1) on g_ThreadPool, waits for all of them, then rethrows the first exception a job raised. */
+	void RunJobsAndRethrow(const std::function<void(int)>& job, int count);
 }

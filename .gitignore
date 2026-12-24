@@ -72,6 +72,14 @@ libtorch
 # Include RocketSimVis obj's 
 !/ForgeTraining/ForgeDebugger/RocketSimVis/data/*
 
+# Simulation engines a user adds to their own checkout.
+# The adapters RocketForge ships are tracked; the engine each one drives is cloned into its upstream folder.
+Sims/*/
+!Sims/RocketGPU/
+!Sims/CatSim/
+Sims/*/upstream/
+Sims/CatSim/data/
+
 # Ignore bots other than ExampleBot
 Bots/*/
 !Bots/ExampleBot
@@ -80,6 +88,12 @@ Bots/*/
 !Bots/PublicBots/**
 !Bots/PublicBots/**/*.pt
 /Bots/ExampleBot/ExampleAgent/Models
+# Save-converter backups (Models.backup-<time>), written beside the Models folder.
+/Bots/ExampleBot/ExampleAgent/Models.*
+# Copies of a Models folder kept out of the way before an upgrade.
+/Bots/ExampleBot/ExampleAgent/*.unconverted
+# Presets saved from a user's own runs.
+/Bots/ExampleBot/ExampleAgent/presets/
 # DLLs never belong beside an exported RLBot.exe; keep stray build outputs out of the tracked ExampleBot tree.
 # Must follow the ExampleBot negation above to take effect there.
 Bots/*/*/rlbot/*.dll
@@ -103,12 +117,17 @@ CLAUDE.md
 # RocketForge user settings
 **/forge_settings.json
 **/forge_debug_settings.json
+**/.*.json.lock
+**/.*.json.synced
 forge_app_state.json
+forge_machine_settings.json
 forge_model_benchmark_settings.json
+forge_machine_settings.json.bak
 
 *.exe
 /Model Benchmarks
 /Wandb Logs
+/Logs/
 
 # Local parity adapters, manifests, and private source mappings
 /tools/rlbot/parity_probe/local/

@@ -40,6 +40,37 @@ TrainRequest BuildTrainRequest(
 	const std::filesystem::path& settingsPath,
 	const AdHocSegments& segments = {});
 
+/** One execution override for a run and where it came from: the machine file's name or "--exec". */
+struct ResolvedExecutionOverride {
+	RocketForgeTraining::StageParameterOverride override;
+	std::string source;
+};
+
+/**
+ * The run's execution overrides: the machine settings file, then --exec layered over it.
+ * A missing machine file adds nothing.
+ * --exec takes a settings file (a value ending in .json or naming a file) or "<Group>/<Name>=<value>" items separated by ';'.
+ * Throws CliUsageError, naming the file or item, for an invalid file, a missing --exec file,
+ * or an item that isn't an execution setting.
+ */
+std::vector<ResolvedExecutionOverride> ResolveExecutionOverrides(const CliArgs& args, const std::filesystem::path& machineSettingsPath);
+
+/** The id of the highest-versioned segment of stageName in the build, or empty when it has none. */
+std::string NewestSegmentId(const std::string& agentName, const std::string& buildName, const std::string& stageName);
+
+/**
+ * Loads the agent's settings; a missing file yields the example template (or defaults) in memory and writes nothing.
+ * Throws CliRuntimeError when the file doesn't load.
+ */
+RocketForgeTraining::ForgeSettings LoadSettingsOrTemplate(
+	const std::string& agentName,
+	const std::filesystem::path& settingsPath,
+	bool& outFileExists
+);
+
+/** The overrides in an --exec value, which ResolveExecutionOverrides describes. Throws CliUsageError as it does. */
+std::vector<RocketForgeTraining::StageParameterOverride> ParseExecOption(const std::string& text);
+
 /** One line per queue entry, e.g. "1. ball-chase  continue v1.3 (12.0M / 50.0M)". */
 std::string FormatQueuePlan(const std::vector<RocketForgeTraining::QueuePlanEntry>& plan);
 

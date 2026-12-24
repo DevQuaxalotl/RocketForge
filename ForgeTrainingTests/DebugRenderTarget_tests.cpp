@@ -4,8 +4,8 @@
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 
 #include <filesystem>
 #include <string>
@@ -27,7 +27,7 @@ namespace {
 		const fs::path modelsRoot = RocketForgeTests::TestTempDir("debug_render_target") / "Agent" / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(TARGET_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(TARGET_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = TARGET_AGENT;
 			agent->modelPath = modelsRoot;
@@ -44,7 +44,7 @@ namespace {
 		segment.stageName = TARGET_STAGE;
 
 		for (int timesteps : { 100, 200 })
-			fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
+			RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
 
 		storage.SaveSegment(segment);
 	}

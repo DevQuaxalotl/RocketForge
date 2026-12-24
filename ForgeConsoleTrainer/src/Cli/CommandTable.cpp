@@ -4,11 +4,16 @@
 #include "CliResolve.h"
 
 #include "Commands/Commands.h"
+#include "Logging/RunLog.h"
+#include "TrainingSetup/HyperparameterOverrides.h"
 
+#include <RocketForgeInference/Core/SaveFormat.h>
 #include <RocketSim/Engine.h>
 
 #include <algorithm>
 #include <iostream>
+#include <memory>
+#include <set>
 
 using namespace std;
 using namespace RocketForge::Cli;
@@ -73,6 +78,12 @@ namespace {
 		} catch (const CliUsageError& error) {
 			cerr << command.name << ": " << error.what() << "\n";
 			return 2;
+		} catch (const RocketForge::OverrideTargetError& error) {
+			cerr << command.name << ": " << error.what() << "\n";
+			return 2;
+		} catch (const RocketForge::OldSaveFormatError& error) {
+			cerr << command.name << ": " << error.what() << "\n";
+			return 2;
 		} catch (const RocketSim::EngineUnavailableError&) {
 			// main reports a missing simulation engine in its own format.
 			throw;
@@ -100,7 +111,13 @@ const vector<CliCommand>& RocketForge::Cli::AllCommands()
 			table.push_back(command);
 		for (const CliCommand& command : AnalysisCommands())
 			table.push_back(command);
+		for (const CliCommand& command : GraphCheckCommands())
+			table.push_back(command);
 		for (const CliCommand& command : BenchmarkCommands())
+			table.push_back(command);
+		for (const CliCommand& command : MachineTuningCommands())
+			table.push_back(command);
+		for (const CliCommand& command : EvaluationCommands())
 			table.push_back(command);
 		for (const CliCommand& command : PlumbingCommands())
 			table.push_back(command);
@@ -174,5 +191,17 @@ int RocketForge::Cli::RunCli(int argc, char* argv[])
 		return 0;
 	}
 
+	// Held for the whole command, so its last output survives a crash.
+	std::unique_ptr<RocketForge::RunLog> runLog;
+	if (WritesRunLog(*command))
+		runLog = RocketForge::RunLog::Start({.app = "console"});
+
 	return RunCommand(*command, commandArguments);
+}
+
+bool RocketForge::Cli::WritesRunLog(const CliCommand& command) {
+	static const set<string> longRunning =
+		{"train", "debug", "training-benchmark", "model-benchmark", "reward-analysis", "action-trace", "check-graphs", "tune-machine"};
+
+	return longRunning.count(command.name) > 0;
 }

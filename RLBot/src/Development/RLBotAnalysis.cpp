@@ -271,19 +271,32 @@ namespace
             << (player.ballTouchedTick ? 1 : 0);
     }
 
+    /** Writes the ball state that only some game modes use. An unknown kickoff age is written as -1. */
+    void AppendBallModeSnapshot(std::ostream& out, const BallState& ball) {
+        const BallState::DropshotInfo& ds = ball.dsInfo;
+        out << ball.hsInfo.yTargetDir << ':' << ball.hsInfo.curTargetSpeed << ':' << ball.hsInfo.timeSinceHit << ':' << ds.chargeLevel
+            << ':' << ds.accumulatedHitForce << ':' << ds.yTargetDir << ':' << (ds.hasDamaged ? 1 : 0) << ':'
+            << (ds.hasDamaged ? ds.lastDamageTick : 0) << ':'
+            << (ball.ticksSinceKickoff ? static_cast<int64_t>(*ball.ticksSinceKickoff) : -1);
+    }
+
+    // Simulation analysis reads this format; see SNAPSHOT_VERSION in ForgeConsoleTrainer's SnapshotReplay.cpp.
     // Live play has no match arena, so the snapshot names the engine a replay should simulate with.
     std::string SerializeGameStateSnapshot(const GameState& state, int trainingEngineVersion)
     {
         std::ostringstream ss;
         ss << std::setprecision(9);
-        ss << "v=2;gm=" << (int)state.gameMode
-            << ";dt=" << state.deltaTime
-            << ";goal=" << (state.goalScored ? 1 : 0)
-            << ";last_touch=" << state.lastTouchCarID
-            << ";last_tick=" << state.lastTickCount
-            << ";engine=" << trainingEngineVersion
-            << ";ball=";
+        ss << "v=3;gm=" << (int)state.gameMode << ";dt=" << state.deltaTime << ";goal=" << (state.goalScored ? 1 : 0)
+           << ";last_touch=" << state.lastTouchCarID << ";last_tick=" << state.lastTickCount << ";engine=" << trainingEngineVersion
+           << ";ball=";
         AppendPhysSnapshot(ss, state.ball);
+        ss << ";ball_mode=";
+        AppendBallModeSnapshot(ss, state.ball);
+
+        // One digit per tile, in GameState::dropshotTiles order; empty outside Dropshot.
+        ss << ";tiles=";
+        for (uint8_t tile : state.dropshotTiles)
+            ss << static_cast<int>(tile);
 
         ss << ";pads=";
         for (int i = 0; i < (int)state.boostPads.size(); i++)

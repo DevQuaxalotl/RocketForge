@@ -1,5 +1,7 @@
 #include "PersistedAdaptiveWeights.h"
 
+#include <RocketForgeInference/Networks/ModelNames.h>
+
 #include <nlohmann/json.hpp>
 
 #include <fstream>
@@ -13,7 +15,7 @@ namespace RocketForge
 	{
 		std::vector<AdaptivePersistEntry> entries;
 
-		std::ifstream file(checkpointFolder / "RUNNING_STATS.json");
+		std::ifstream file(checkpointFolder / RUNNING_STATS_FILE_NAME);
 		if (!file.is_open())
 			return entries;
 

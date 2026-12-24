@@ -16,6 +16,23 @@ TEST(TestSupport, TestTempDirIsFreshAndEmpty) {
 	ASSERT_TRUE(fs::is_empty(again));
 }
 
+TEST(TestSupport, TestTempDirClearsPathsLongerThanMaxPath) {
+	const fs::path dir = RocketForgeTests::TestTempDir();
+
+	// Nest past the 260-character limit, as an exported package's copied sources do.
+	fs::path deep = dir;
+	while (deep.native().size() < 300)
+		deep /= "a-folder-name-long-enough-to-pass-the-limit-quickly";
+	fs::create_directories(RocketForgeTests::ExtendedLengthPath(deep));
+	std::ofstream(RocketForgeTests::ExtendedLengthPath(deep / "leftover.txt").native()) << "x";
+	ASSERT_TRUE(fs::exists(RocketForgeTests::ExtendedLengthPath(deep / "leftover.txt")));
+
+	const fs::path again = RocketForgeTests::TestTempDir();
+
+	ASSERT_EQ(again, dir);
+	ASSERT_TRUE(fs::is_empty(again));
+}
+
 TEST(TestSupport, TestTempDirIsNamedForTheRunningTestAndLabel) {
 	const fs::path plain = RocketForgeTests::TestTempDir();
 	const fs::path labeled = RocketForgeTests::TestTempDir("second");

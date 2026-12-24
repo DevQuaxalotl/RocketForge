@@ -2,109 +2,109 @@
 
 #include "TrainingStage.h"
 
-#include <algorithm>
+#include <RocketForgeInference/Core/NamedRegistry.h>
+
+#include <functional>
+#include <map>
 #include <memory>
-#include <unordered_map>
+#include <string>
+#include <typeindex>
+#include <typeinfo>
 #include <vector>
 
 /**
-* Registers a stage type to the StageRegistry via static variable.
-* Static variables in anonymous namespaces are initialized before main() is called,
-* allowing them to register with the global registry map before exe's search them.
-*
-* Note: Registration depends on static initialization.
-*   Stage files are built as OBJECT libraries and explicitly included in the executable via CMake,
-*   ensuring the registration runs even if unused. Keep registration in .cpp files; headers are not needed.
-*/
-#define REGISTER_STAGE(NAME, TYPE, COMPAT)                          \
-namespace {                                                          \
-    struct TYPE##StageRegistrator {                                  \
-        TYPE##StageRegistrator() {                                   \
-            RocketForge::StageRegistry::Register(NAME,               \
-                [](std::unique_ptr<Agent> agent) {                   \
-                    return RocketForge::TrainingStage::Create<TYPE>(std::move(agent)); \
-                }, COMPAT);                                          \
-        }                                                            \
-    };                                                               \
-    static TYPE##StageRegistrator TYPE##registrator_instance;        \
-}
+ * Registers the stage TYPE under NAME, with the agents it supports described by COMPAT.
+ * Each TYPE registers once: its constructor sets its name and rewards, so a second name would only train it again under another name.
+ * Register stages in .cpp files: bots build as OBJECT libraries, so the registration runs even when nothing references it.
+ */
+#define REGISTER_STAGE(NAME, TYPE, COMPAT)                                                                                                 \
+	ROCKETFORGE_REGISTER_NAMED(                                                                                                            \
+		RocketForge::StageRegistry,                                                                                                        \
+		NAME,                                                                                                                              \
+		(RocketForge::StageEntry{                                                                                                          \
+			[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<TYPE>(std::move(agent)); },                       \
+			COMPAT                                                                                                                         \
+		}),                                                                                                                                \
+		std::type_index(typeid(TYPE)),                                                                                                     \
+		#TYPE                                                                                                                              \
+	)
 
-namespace RocketForge
-{
-    using StageFactory = std::function<std::unique_ptr<TrainingStage>(std::unique_ptr<Agent>)>;
+namespace RocketForge {
+	using StageFactory = std::function<std::unique_ptr<TrainingStage>(std::unique_ptr<Agent>)>;
 
-    /** 
-    * Information used to determine compatability between stages and agents
-    * More data such as supported game modes can be added in the future
-    */
-    struct StageCompatInfo {
-        int minAgentTeamSize = 1;
-    };
+	/** Which agents a stage supports; the stage pickers offer a stage only to agents that meet it. */
+	struct StageCompatInfo {
+		int minAgentTeamSize = 1;
+	};
 
-    /** 
-    * Wrapper for static map containing registered stages that executables can search for 
-    * Each Stage class must register itself with REGISTER_STAGE to be added
-    */
-    class StageRegistry
-    {
-    public:
-        static void Register(const std::string& name, StageFactory factory, StageCompatInfo compat)
-        {
-            GetMap()[name] = { factory, compat };
-        }
+	/** A registered stage: how to build it, and which agents it supports. */
+	struct StageEntry {
+		StageFactory factory;
+		StageCompatInfo compat;
 
-        static std::unique_ptr<TrainingStage> Create(
-            const std::string& name,
-            std::unique_ptr<Agent> agent)
-        {
-            auto& map = GetMap();
-            auto it = map.find(name);
-            if (it == map.end())
-                throw std::runtime_error("Unknown stage: " + name);
+		std::unique_ptr<TrainingStage> operator()(std::unique_ptr<Agent> agent) const { return factory(std::move(agent)); }
+	};
 
-            return it->second.first(std::move(agent));
-        }
+	/** The registered stages, by the name each passed to REGISTER_STAGE. */
+	class StageRegistry : public NamedRegistry<StageRegistry, StageEntry> {
+	public:
+		static constexpr const char* KIND = "stage";
 
-        static std::vector<std::string> GetAvailableStages()
-        {
-            std::vector<std::string> result;
-            result.reserve(GetMap().size());
+		using NamedRegistry::Register;
+		using NamedRegistry::RegisterOrReplace;
 
-            for (const auto& [name, _] : GetMap())
-            {
-                result.push_back(name);
-            }
+		/** Logs and throws std::runtime_error when name is already registered. */
+		static void Register(const std::string& name, StageFactory factory, StageCompatInfo compat) {
+			Register(name, StageEntry{std::move(factory), compat});
+		}
 
-            std::sort(result.begin(), result.end());
-            return result;
-        }
+		/**
+		 * Registers name as REGISTER_STAGE does, for the stage class stageType (typeName, as written there).
+		 * Logs and throws std::runtime_error when the name, or the class under another name, is already registered.
+		 */
+		static void Register(const std::string& name, StageEntry entry, std::type_index stageType, const char* typeName) {
+			const auto [it, inserted] = StageClassNames().try_emplace(stageType, name);
+			if (!inserted)
+				RG_ERR_CLOSE(
+					"Stage class " << typeName << " is registered as both \"" << it->second << "\" and \"" << name
+								   << "\"; register each stage under its own class"
+				);
 
-        static std::vector<std::string> GetCompatibleStages(const Agent& agent)
-        {
-            std::vector<std::string> result;
-            for (const auto& [name, entry] : GetMap())
-            {
-                if (entry.second.minAgentTeamSize <= agent.maxTeamSize)
-                    result.push_back(name);
-            }
-            std::sort(result.begin(), result.end());
-            return result;
-        }
+			Register(name, std::move(entry));
+		}
 
-        static StageCompatInfo GetCompatInfo(const std::string& name)
-        {
-            auto& map = GetMap();
-            auto it = map.find(name);
-            if (it == map.end())
-                return StageCompatInfo{};
-            return it->second.second;
-        }
+		/** Registers name, replacing any earlier stage; for tests that register one fixture name several times. */
+		static void RegisterOrReplace(const std::string& name, StageFactory factory, StageCompatInfo compat) {
+			RegisterOrReplace(name, StageEntry{std::move(factory), compat});
+		}
 
-    private:
-        static std::unordered_map<std::string, std::pair<StageFactory, StageCompatInfo>>& GetMap()
-        {
-            static std::unordered_map<std::string, std::pair<StageFactory, StageCompatInfo>> map;
-            return map;
-        }
-    };
+		static std::vector<std::string> GetAvailableStages() { return Names(); }
+
+		/** The names of the stages whose compatibility agent meets, sorted. */
+		static std::vector<std::string> GetCompatibleStages(const Agent& agent) {
+			std::vector<std::string> names;
+
+			for (const auto& [name, entry] : RegisteredEntries()) {
+				if (entry.compat.minAgentTeamSize <= agent.maxTeamSize)
+					names.push_back(name);
+			}
+
+			return names;
+		}
+
+		/** The default compatibility when no stage has this name. */
+		static StageCompatInfo GetCompatInfo(const std::string& name) {
+			const auto& entries = RegisteredEntries();
+			auto it = entries.find(name);
+
+			return it == entries.end() ? StageCompatInfo{} : it->second.compat;
+		}
+
+	private:
+		/** The name each stage class registered under through REGISTER_STAGE. */
+		static std::map<std::type_index, std::string>& StageClassNames() {
+			static std::map<std::type_index, std::string> names;
+			return names;
+		}
+	};
 }

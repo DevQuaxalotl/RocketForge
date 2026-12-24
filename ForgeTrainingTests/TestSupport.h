@@ -22,6 +22,17 @@ namespace RocketForgeTests {
 	 */
 	std::filesystem::path TestTempDir(const std::string& label = "");
 
+	/** Creates folder as a checkpoint that storage counts: a numbered folder holding an empty running-stats file. */
+	void MakeCheckpointFolder(const std::filesystem::path& folder);
+
+	/**
+	 * On Windows, the extended-length (`\\?\`) form of `path`, which file APIs accept past the 260-character MAX_PATH limit.
+	 * An exported package can nest deeper than that limit under the temp folder,
+	 * and the test programs' long-path opt-in only applies where the system enables long paths.
+	 * Elsewhere, returns `path` unchanged.
+	 */
+	std::filesystem::path ExtendedLengthPath(const std::filesystem::path& path);
+
 	std::filesystem::path RepoCollisionMeshRoot();
 
 	/** True when <meshRoot>/<modeFolder> holds at least one .cmf collision mesh. */
@@ -53,6 +64,14 @@ namespace RocketForgeTests {
 		const std::filesystem::path _meshRoot = RocketForgeTests::RepoCollisionMeshRoot();                         \
 		if (!RocketForgeTests::CollisionMeshesAvailable(_meshRoot, "dropshot"))                                    \
 			GTEST_SKIP() << "Dropshot collision meshes are not in this checkout (" << _meshRoot / "dropshot" << ")"; \
+	} while (0)
+
+#define ROCKETFORGE_REQUIRE_HOOPS_MESHES()                                                                                                 \
+	do {                                                                                                                                   \
+		const std::filesystem::path _meshRoot = RocketForgeTests::RepoCollisionMeshRoot();                                                 \
+		if (!RocketForgeTests::CollisionMeshesAvailable(_meshRoot, "hoops"))                                                               \
+			GTEST_SKIP() << "Hoops collision meshes are not in this checkout (" << _meshRoot / "hoops"                                     \
+						 << ")";                                                                                                           \
 	} while (0)
 
 #define ROCKETFORGE_REQUIRE_ENGINE(engine)                                            \

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <GigaLearnInfer/Agent.h>
+#include <RocketForgeInference/Agents/Agent.h>
 
 class ExampleTrainingAgent : public Agent
 {

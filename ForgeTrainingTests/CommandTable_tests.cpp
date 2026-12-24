@@ -103,3 +103,15 @@ TEST(TextTable, PadsColumnsToTheWidestCell)
 		"v1.10  a\n"
 		"v2.0   longer\n");
 }
+
+TEST(CommandTable, OnlyLongRunningCommandsWriteARunLog) {
+	for (const CliCommand& command : AllCommands()) {
+		SCOPED_TRACE(command.name);
+
+		const bool longRunning = command.name == "train" || command.name == "debug" || command.name == "training-benchmark" ||
+			command.name == "model-benchmark" || command.name == "reward-analysis" || command.name == "action-trace" ||
+			command.name == "check-graphs" || command.name == "tune-machine";
+
+		EXPECT_EQ(WritesRunLog(command), longRunning);
+	}
+}

@@ -4,7 +4,9 @@
 #include <string>
 #include <vector>
 
-namespace GGL { class JsonArchive; }
+namespace RocketForge {
+    class JsonArchive;
+}
 
 namespace ForgeDebug {
 
@@ -64,7 +66,7 @@ struct DebugSettings
     bool hasCriticHeadSelection = false;
 
     /** Serializes all fields to/from JSON via the shared JsonArchive. */
-    void Serialize(GGL::JsonArchive& ar);
+    void Serialize(RocketForge::JsonArchive& ar);
 };
 
 } // namespace ForgeDebug

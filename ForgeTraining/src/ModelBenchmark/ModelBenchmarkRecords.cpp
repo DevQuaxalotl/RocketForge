@@ -101,28 +101,4 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		}
 		return out.str();
 	}
-
-	std::vector<BenchmarkOutcome> FilterOutcomes(
-		const std::vector<BenchmarkOutcome>& outcomes,
-		ModelBenchmarkGoalTiming goalTiming) {
-		std::vector<BenchmarkOutcome> result;
-		for (BenchmarkOutcome outcome : outcomes) {
-			if (outcome.goalTiming != goalTiming)
-				continue;
-			result.push_back(outcome);
-		}
-		return result;
-	}
-
-	std::vector<BenchmarkOutcome> FilterOutcomesByMode(
-		const std::vector<BenchmarkOutcome>& outcomes,
-		int mode) {
-		std::vector<BenchmarkOutcome> result;
-		for (BenchmarkOutcome outcome : outcomes) {
-			if (outcome.mode != mode)
-				continue;
-			result.push_back(outcome);
-		}
-		return result;
-	}
 }

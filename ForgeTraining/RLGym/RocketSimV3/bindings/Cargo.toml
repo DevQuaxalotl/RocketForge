@@ -13,7 +13,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 rocketsim = { path = "../upstream/rocketsim" }
-glam = "=0.33.5"
+glam = "=0.34.3"
 
 [build-dependencies]
 cbindgen = "0.29"

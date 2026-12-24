@@ -16,13 +16,13 @@ namespace RocketForge::ParityProbe
 	inline constexpr const char* FIXTURE_SCHEMA = "rocketforge.parity.fixture.v1";
 	inline constexpr const char* RESULT_SCHEMA = "rocketforge.parity.result.v1";
 
-	/** Optional runtime evidence captured with a fixture frame. **/
+	/** Optional runtime evidence captured with a fixture frame. */
 	struct RuntimeFixture
 	{
 		std::optional<RLGC::Action> appliedAction;
 	};
 
-	/** One canonical game state and the deterministic inputs used to probe it. **/
+	/** One canonical game state and the deterministic inputs used to probe it. */
 	struct FrameFixture
 	{
 		nlohmann::json frameId;
@@ -34,28 +34,28 @@ namespace RocketForge::ParityProbe
 		RuntimeFixture runtime;
 	};
 
-	/** Ordered frames share observation-builder state and previous-state links. **/
+	/** Ordered frames share observation-builder state and previous-state links. */
 	struct SequenceFixture
 	{
 		nlohmann::json sequenceId;
 		std::vector<FrameFixture> frames;
 	};
 
-	/** Versioned, implementation-neutral input for parity probes. **/
+	/** Versioned, implementation-neutral input for parity probes. */
 	struct FixtureDocument
 	{
 		nlohmann::json fixtureId;
 		std::vector<SequenceFixture> sequences;
 	};
 
-	/** One parser-emitted control segment and its physics-tick duration. **/
+	/** One parser-emitted control segment and its physics-tick duration. */
 	struct ActionPlanEntry
 	{
 		RLGC::Action action = {};
 		int ticks = 0;
 	};
 
-	/** Canonical policy result produced by either a RocketForge or reference adapter. **/
+	/** Canonical policy result produced by either a RocketForge or reference adapter. */
 	struct FrameResult
 	{
 		nlohmann::json fixtureId;
@@ -79,9 +79,9 @@ namespace RocketForge::ParityProbe
 		RLGC::Action appliedAction = {};
 	};
 
-	/** Reads and validates a structured canonical fixture document. **/
+	/** Reads and validates a structured canonical fixture document. */
 	FixtureDocument LoadFixtureDocument(const std::filesystem::path& path);
 
-	/** Serializes a result using the stable JSONL interchange contract. **/
+	/** Serializes a result using the stable JSONL interchange contract. */
 	nlohmann::json FrameResultToJson(const FrameResult& result, const std::string& producer);
 }

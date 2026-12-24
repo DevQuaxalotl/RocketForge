@@ -7,9 +7,9 @@
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <filesystem>
 #include <fstream>
@@ -34,7 +34,7 @@ namespace {
 		const fs::path modelsRoot = RocketForgeTests::TestTempDir("list_commands") / "Agent" / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(LIST_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(LIST_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = LIST_AGENT;
 			agent->modelPath = modelsRoot;
@@ -53,14 +53,14 @@ namespace {
 	{
 		TrainingSegmentMetadata segment;
 		segment.segmentId = segmentId;
-		segment.folderName = storage.MakeSegmentFolderName(segmentId, "example-ball-chase");
+		segment.folderName = storage.MakeSegmentFolderName(segmentId, "example-basic-score");
 		segment.buildName = LIST_BUILD;
-		segment.stageName = "example-ball-chase";
+		segment.stageName = "example-basic-score";
 
 		for (int timesteps : durable)
-			fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
+			RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
 		for (int timesteps : autosaves)
-			fs::create_directories(storage.SegmentTempCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
+			RocketForgeTests::MakeCheckpointFolder(storage.SegmentTempCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
 
 		storage.SaveSegment(segment);
 	}
@@ -103,7 +103,7 @@ namespace {
 	/** A two-entry queue on build V1 whose first entry has recorded its segment. */
 	ForgeSettings MakeQueuePreset()
 	{
-		ForgeSettings settings = MakeDefaultForgeSettings(LIST_AGENT, "example-ball-chase");
+		ForgeSettings settings = MakeDefaultForgeSettings(LIST_AGENT, "example-basic-score");
 		settings.buildName = LIST_BUILD;
 		settings.stages[0].createdSegmentId = "v1.00";
 		settings.stages.push_back(settings.stages[0]);
@@ -116,7 +116,7 @@ namespace {
 	ForgeSettings MakeParamTestPreset()
 	{
 		ParamTestChainStage first;
-		first.stageName = "example-ball-chase";
+		first.stageName = "example-basic-score";
 		first.targetTotalTimesteps = 1000;
 		ParamTestChainStage second = first;
 		second.targetTotalTimesteps = 2000;
@@ -206,7 +206,9 @@ TEST(ListCommands, StageOptionsListSettersAndTeamSizes)
 {
 	ROCKETFORGE_REQUIRE_ROCKETSIM();
 
-	const ListOutput output = ListSubject("stage-options", ParseListArgs({ "stage-options", "--stage", "example-ball-chase" }));
+	// Without --agent, the agent last picked in the GUI builds the stage, and it may be too small for the stage's 3v3.
+	const ListOutput output =
+		ListSubject("stage-options", ParseListArgs({"stage-options", "--agent", "example-agent", "--stage", "example-basic-score"}));
 
 	bool foundSetter = false;
 	bool foundOneVsOne = false;
@@ -222,6 +224,17 @@ TEST(ListCommands, StageOptionsListSettersAndTeamSizes)
 TEST(ListCommands, StageOptionsRequireAStage)
 {
 	EXPECT_THROW(ListSubject("stage-options", ParseListArgs({ "stage-options" })), CliUsageError);
+}
+
+TEST(ListCommands, EnginesListsTheStockEnginesFirst) {
+	const ListOutput output = ListSubject("engines", ParseListArgs({"engines"}));
+
+	ASSERT_GE(output.rows.size(), 2u);
+	EXPECT_EQ(output.rows[0][0], "2");
+	EXPECT_EQ(output.rows[0][1], "RocketSim v2");
+	EXPECT_EQ(output.rows[1][0], "3");
+	EXPECT_EQ(output.rows[1][1], "RocketSim v3");
+	EXPECT_EQ(output.json.size(), output.rows.size());
 }
 
 TEST(ListCommands, JsonModeKeepsStdoutMachineReadable)
@@ -260,7 +273,7 @@ TEST(ListCommands, ListsRegisteredAgentsAndStages)
 
 	bool foundExampleStage = false;
 	for (const std::vector<std::string>& row : stages.rows)
-		foundExampleStage = foundExampleStage || row[0] == "example-ball-chase";
+		foundExampleStage = foundExampleStage || row[0] == "example-basic-score";
 
 	EXPECT_TRUE(foundExampleAgent);
 	EXPECT_TRUE(foundExampleStage);
@@ -270,8 +283,8 @@ TEST(ListCommands, PresetsShowsKindBuildAndProgress)
 {
 	RegisterListFixtureAgent();
 	fs::create_directories(GetPresetsFolder(LIST_AGENT));
-	ASSERT_TRUE(GGL::JsonSaveToFile(MakeQueuePreset(), GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
-	ASSERT_TRUE(GGL::JsonSaveToFile(MakeParamTestPreset(), GetPresetSettingsPath(LIST_AGENT, "lr sweep")));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(MakeQueuePreset(), GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(MakeParamTestPreset(), GetPresetSettingsPath(LIST_AGENT, "lr sweep")));
 
 	const ListOutput output = ListSubject("presets", ParseListArgs({ "presets", "--agent", LIST_AGENT }));
 
@@ -300,7 +313,7 @@ TEST(ListCommands, PresetsShowsTheDefaultBuildWhenTheFileNamesNone)
 	RegisterListFixtureAgent();
 	ForgeSettings unnamedBuild = MakeQueuePreset();
 	unnamedBuild.buildName.clear();
-	ASSERT_TRUE(GGL::JsonSaveToFile(unnamedBuild, GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(unnamedBuild, GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
 
 	const ListOutput output = ListSubject("presets", ParseListArgs({ "presets", "--agent", LIST_AGENT }));
 
@@ -313,7 +326,7 @@ TEST(ListCommands, PresetsShowsTheDefaultBuildWhenTheFileNamesNone)
 TEST(ListCommands, PresetsReportsAnInvalidFileWithoutFailing)
 {
 	RegisterListFixtureAgent();
-	ASSERT_TRUE(GGL::JsonSaveToFile(MakeQueuePreset(), GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(MakeQueuePreset(), GetPresetSettingsPath(LIST_AGENT, MAIN_PRESET_NAME)));
 	fs::create_directories(GetPresetsFolder(LIST_AGENT));
 	std::ofstream(GetPresetSettingsPath(LIST_AGENT, "broken")) << "{ not json";
 

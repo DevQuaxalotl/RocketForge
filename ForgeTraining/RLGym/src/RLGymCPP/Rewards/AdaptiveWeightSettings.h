@@ -36,7 +36,7 @@ namespace RLGC {
 
 		/**
 		 * Desired normalized (unweighted) reward magnitude per timestep per player.
-		 * Equals reward-analysis' meanWeightedPerStep divided by the reward's weight.
+		 * Reward analysis measures the same quantity, as normalGameplayAvgPerStep, or normalGameplayMaxPerStep for Max aggregation.
 		 * Use the AdaptiveTarget* helpers to compute this from seconds/fires.
 		 */
 		float normalizedTargetPerStep = 0.f;
@@ -143,6 +143,9 @@ namespace RLGC {
 	/** Event target: "fires full triggers per overSeconds" (tickSkip converts to a per-step rate). */
 	float AdaptiveTargetEvent(const float fires, const float overSeconds, const int tickSkip);
 
-	/** Convert a reward-impact-analysis weighted per-step value to a normalized target. */
+	/**
+	 * The normalized target for a reward that should earn weightedPerStep, in magnitude, at the given weight.
+	 * Reward analysis' meanWeightedPerStep isn't that magnitude: it is signed, and measured after any zero-sum wrapper.
+	 */
 	float AdaptiveTargetFromWeightedImpact(const float weightedPerStep, const float weight);
 }

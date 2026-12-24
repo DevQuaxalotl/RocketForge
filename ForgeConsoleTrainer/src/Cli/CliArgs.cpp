@@ -32,6 +32,7 @@ namespace {
 	[[noreturn]] void ThrowUnknownOption(const string& option, const CliOptionSpec& spec)
 	{
 		vector<string> known = spec.valueOptions;
+		known.insert(known.end(), spec.multiValueOptions.begin(), spec.multiValueOptions.end());
 		known.insert(known.end(), spec.switches.begin(), spec.switches.end());
 
 		string message = "unknown option '" + option + "'";
@@ -66,7 +67,8 @@ CliArgs CliArgs::Parse(const vector<string>& args, const CliOptionSpec& spec)
 			continue;
 		}
 
-		if (!Contains(spec.valueOptions, token))
+		const bool isMulti = Contains(spec.multiValueOptions, token);
+		if (!isMulti && !Contains(spec.valueOptions, token))
 			ThrowUnknownOption(token, spec);
 
 		if (i + 1 >= args.size() || IsOptionToken(args[i + 1]))
@@ -76,7 +78,9 @@ CliArgs CliArgs::Parse(const vector<string>& args, const CliOptionSpec& spec)
 		if (args[i + 1].empty())
 			throw CliUsageError(token + " requires a non-empty value");
 
-		if (!parsed._values.emplace(token, args[++i]).second)
+		if (isMulti)
+			parsed._multiValues[token].push_back(args[++i]);
+		else if (!parsed._values.emplace(token, args[++i]).second)
 			throw CliUsageError(token + " given twice");
 	}
 
@@ -88,6 +92,14 @@ optional<string> CliArgs::Get(const string& option) const
 	const auto found = _values.find(option);
 	if (found == _values.end())
 		return nullopt;
+
+	return found->second;
+}
+
+vector<string> CliArgs::GetAll(const string& option) const {
+	const auto found = _multiValues.find(option);
+	if (found == _multiValues.end())
+		return {};
 
 	return found->second;
 }

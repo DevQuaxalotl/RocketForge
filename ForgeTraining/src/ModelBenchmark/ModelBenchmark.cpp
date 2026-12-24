@@ -3,11 +3,15 @@
 #include "ModelBenchmarkInternal.h"
 #include "ModelBenchmarkLiveGames.h"
 #include "ModelBenchmarkEngine.h"
+#include "MatchedEntropy.h"
+#include "StartLibrary.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
 #include <Inference/InferenceModelSource.h>
+#include <RLGymCPP/TypeName.h>
 #include <fstream>
 #include <limits>
 
@@ -58,11 +62,38 @@ static void RecordMatchEnvironment(ModelBenchmarkResult& result, const ModelBenc
 		ArenaConfig{}.noBallRot);
 }
 
+bool IsModelBenchmarkGameMode(GameMode mode) {
+	return std::find(MODEL_BENCHMARK_GAME_MODES.begin(), MODEL_BENCHMARK_GAME_MODES.end(), mode) != MODEL_BENCHMARK_GAME_MODES.end();
+}
+
+GameMode ResolveModelGameMode(const std::string& agentName, const std::filesystem::path& trainingSetupPath) {
+	if (!trainingSetupPath.empty() && std::filesystem::exists(trainingSetupPath))
+		if (const std::optional<AgentSetupSnapshot> saved = LoadModelAgentSetup(trainingSetupPath))
+			return saved->gameMode;
+
+	const std::unique_ptr<Agent> agent = AgentRegistry::Create(agentName);
+	if (!agent)
+		throw std::runtime_error("ModelBenchmark: agent " + agentName + " isn't in this build.");
+
+	return agent->gameMode;
+}
+
+static void RequireModelGameMode(const Agent& agent, const ModelBenchmarkModel& model, GameMode gameMode) {
+	if (agent.gameMode == gameMode)
+		return;
+
+	throw std::runtime_error(
+		"ModelBenchmark: " + model.displayName + " is set up for " + FormatGameModeName(agent.gameMode) + ", so it can't play a " +
+		FormatGameModeName(gameMode) + " benchmark."
+	);
+}
+
 ModelBenchmarkConfig PrepareModelBenchmarkPrediction(const ModelBenchmarkConfig& input) {
 	ModelBenchmarkConfig config = input;
 	config.modelPredictionEngines.clear();
 	for (ModelBenchmarkModel& model : config.models) {
 		std::unique_ptr<Agent> agent = ModelBenchmarkInternal::CreateBenchmarkAgent(model);
+		RequireModelGameMode(*agent, model, config.gameMode);
 		config.modelPredictionEngines.push_back(agent->GetBallPredictionEngineVersion());
 		model.agentSetupJson = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(*agent)).dump();
 	}
@@ -215,8 +246,8 @@ namespace {
 		for (int mode : modes)
 			state.statsByMode[mode].resize(numModels);
 		state.stopReason = config.runUntilMaxGames
-			? "Max games per mode reached"
-			: "Terminated early: max games per agent per mode reached before benchmark confidence or Elo uncertainty target was reached.";
+			? "Max games per team size reached"
+			: "Terminated early: max games per agent per team size reached before benchmark confidence or MMR uncertainty target was reached.";
 		state.targetGamesPerPairMode = maxGamesPerMode;
 		state.nextSnapshotId = config.snapshotOffset + 1;
 
@@ -280,23 +311,21 @@ namespace {
 			return {};
 
 		std::ostringstream out;
-		out << "Final mode distribution:";
+		out << "Final team size distribution:";
 		for (int mode : modes)
 			out << "\n  " << ModeName(mode) << " " << state.gamesByMode.at(mode);
 		return out.str();
 	}
 
-	struct ModeEloFit {
-		EloFit fit;
+	struct ModeMmrFit {
+		MmrFit fit;
 		std::vector<bool> available;
 	};
 
-	ModeEloFit FitModeElo(
-		int numModels,
-		const std::vector<BenchmarkOutcome>& outcomes,
-		bool outcomesAreAggregated = false) {
-		ModeEloFit result = {};
-		result.fit.elo.assign(numModels, 0.0);
+	/** Rates the models by one team size's results; each outcome's weight is its number of results. */
+	ModeMmrFit FitModeMmr(int numModels, const std::vector<BenchmarkOutcome>& outcomes) {
+		ModeMmrFit result = {};
+		result.fit.mmr.assign(numModels, 0.0);
 		result.fit.covariance.assign(numModels, std::vector<double>(numModels, 0.0));
 		result.available.assign(numModels, false);
 
@@ -322,32 +351,29 @@ namespace {
 			}
 			outcome.winner = remap[outcome.winner];
 			outcome.loser = remap[outcome.loser];
-			// Overall Elo is pair-balanced. A per-mode fit uses every result at its
-			// natural unit weight because there is no cross-mode imbalance to remove.
-			// Aggregated live outcomes store their natural result count in weight.
-			if (!outcomesAreAggregated)
-				outcome.weight = 1.0;
 			remappedOutcomes.push_back(outcome);
 		}
 		if (!HasConnectedOutcomeGraph((int)activeModels.size(), remappedOutcomes))
 			return result;
 
-		EloFit activeFit = MakeRelative(FitElo((int)activeModels.size(), remappedOutcomes));
+		MmrFit activeFit = MakeRelative(FitMmr((int)activeModels.size(), remappedOutcomes));
 		for (int activeIdx = 0; activeIdx < (int)activeModels.size(); activeIdx++) {
 			const int modelIdx = activeModels[activeIdx];
-			result.fit.elo[modelIdx] = activeFit.elo[activeIdx];
+			result.fit.mmr[modelIdx] = activeFit.mmr[activeIdx];
 			result.available[modelIdx] = true;
 		}
 		return result;
 	}
 
-	ModelBenchmarkResult BuildLiveResultSnapshot(
+	/** Rates the models and fills in every table from the games in state, during a run as at its end; the caller adds how the run went. */
+	ModelBenchmarkResult SummarizeRun(
 		const ModelBenchmarkConfig& config,
 		const BenchmarkRunState& state,
 		const std::vector<int>& modes,
 		const std::vector<std::pair<int, int>>& matchups,
 		const std::vector<PairKey>& eligiblePairModes,
-		const std::vector<std::string>& modelNames) {
+		const std::vector<std::string>& modelNames
+	) {
 		const int numModels = (int)modelNames.size();
 		auto findRecord = [&](int model, int opponent, int mode, BenchmarkRecordType recordType)
 			-> const ModelBenchmarkRecord& {
@@ -376,8 +402,8 @@ namespace {
 				outcomes.push_back({ opponent, model, mode, goalTiming, unitWeight * record.losses });
 		};
 
-		// Collapse identical results into weighted outcomes. Elo fitting then scales
-		// with pair-mode count instead of the total number of completed games.
+		// Collapse identical results into weighted outcomes,
+		// so MMR fitting scales with the pair-mode count instead of the number of completed games.
 		std::vector<BenchmarkOutcome> overallOutcomes;
 		std::vector<BenchmarkOutcome> kickoffOutcomes;
 		std::vector<BenchmarkOutcome> postKickoffOutcomes;
@@ -386,6 +412,7 @@ namespace {
 		std::vector<int> postKickoffGamesByModel(numModels, 0);
 		int kickoffGoalCount = 0;
 		int postKickoffGoalCount = 0;
+		const auto overallOutcomeWeights = BuildOverallOutcomeWeights(eligiblePairModes);
 		for (const PairKey& pairMode : eligiblePairModes) {
 			const ModelBenchmarkRecord& overall = findRecord(
 				pairMode.a,
@@ -402,10 +429,7 @@ namespace {
 				pairMode.b,
 				pairMode.mode,
 				BenchmarkRecordType::PostKickoff);
-			const double overallUnitWeight = OverallOutcomeWeightForPair(
-				eligiblePairModes,
-				pairMode.a,
-				pairMode.b);
+			const double overallUnitWeight = overallOutcomeWeights.at({pairMode.a, pairMode.b});
 			appendRecordOutcomes(
 				overallOutcomes,
 				overall,
@@ -414,6 +438,8 @@ namespace {
 				pairMode.mode,
 				ModelBenchmarkGoalTiming::NoGoal,
 				overallUnitWeight);
+
+			// Overall MMR balances the pairs across team sizes; within one there's nothing to balance, so every result counts once.
 			appendRecordOutcomes(
 				modeOutcomes[pairMode.mode],
 				overall,
@@ -449,21 +475,20 @@ namespace {
 			postKickoffGamesByModel[pairMode.b] += postKickoffGames;
 		}
 
-		const bool overallEloAvailable = HasConnectedOutcomeGraph(numModels, overallOutcomes);
-		EloFit combinedFit = FitElo(numModels, overallOutcomes);
-		EloFit kickoffFit = FitElo(numModels, kickoffOutcomes);
-		EloFit postKickoffFit = FitElo(numModels, postKickoffOutcomes);
+		const bool overallMmrAvailable = HasConnectedOutcomeGraph(numModels, overallOutcomes);
+		MmrFit combinedFit = FitMmr(numModels, overallOutcomes);
+		MmrFit kickoffFit = FitMmr(numModels, kickoffOutcomes);
+		MmrFit postKickoffFit = FitMmr(numModels, postKickoffOutcomes);
 		AnchorFitsToOverallFloor(combinedFit, kickoffFit, postKickoffFit);
-		const bool kickoffEloAvailable = HasConnectedOutcomeGraph(numModels, kickoffOutcomes);
-		const bool postKickoffEloAvailable = HasConnectedOutcomeGraph(numModels, postKickoffOutcomes);
-		std::map<int, ModeEloFit> modeFits;
+		const bool kickoffMmrAvailable = HasConnectedOutcomeGraph(numModels, kickoffOutcomes);
+		const bool postKickoffMmrAvailable = HasConnectedOutcomeGraph(numModels, postKickoffOutcomes);
+		std::map<int, ModeMmrFit> modeFits;
 		for (int mode : modes)
-			modeFits[mode] = FitModeElo(numModels, modeOutcomes[mode], true);
+			modeFits[mode] = FitModeMmr(numModels, modeOutcomes[mode]);
 
-		const std::vector<int> order = overallEloAvailable
-			? BuildRankOrderFromFit(numModels, combinedFit, modelNames)
-			: BuildRankOrder(numModels, overallOutcomes, modelNames);
-		const double z = ModelBenchmarkMath::ConfidenceToZ(config.eloRangeConfidence);
+		const std::vector<int> order = overallMmrAvailable ? BuildRankOrderFromFit(numModels, combinedFit, modelNames)
+														   : BuildRankOrder(numModels, overallOutcomes, modelNames);
+		const double z = ModelBenchmarkMath::ConfidenceToZ(config.mmrRangeConfidence);
 		auto pairModeEligible = [&](const std::pair<int, int>& matchup, int mode) {
 			const PairKey key = {
 				std::min(matchup.first, matchup.second),
@@ -473,20 +498,19 @@ namespace {
 			return std::find(eligiblePairModes.begin(), eligiblePairModes.end(), key) != eligiblePairModes.end();
 		};
 
-		// The progress publisher attaches raw games and statistics to this summary
-		// so the GUI can recompute combined saved and live results.
 		ModelBenchmarkResult result = {};
 		result.scoredGames = state.scoredGames;
 		result.noResultGames = state.noResultGames;
 		result.kickoffGoalWindowSeconds = config.kickoffGoalWindowSeconds;
+		result.gameMode = config.gameMode;
 		result.stochasticKickoff = config.stochasticKickoff;
 		result.kickoffTemperature = config.kickoffTemperature;
-		result.eloRangeConfidence = config.eloRangeConfidence;
+		result.mmrRangeConfidence = config.mmrRangeConfidence;
 		result.kickoffGoalCount = kickoffGoalCount;
 		result.postKickoffGoalCount = postKickoffGoalCount;
-		result.kickoffEloAvailable = kickoffEloAvailable;
-		result.postKickoffEloAvailable = postKickoffEloAvailable;
-		result.overallEloAvailable = overallEloAvailable;
+		result.kickoffMmrAvailable = kickoffMmrAvailable;
+		result.postKickoffMmrAvailable = postKickoffMmrAvailable;
+		result.overallMmrAvailable = overallMmrAvailable;
 		result.has1v1 = std::find(modes.begin(), modes.end(), 1) != modes.end();
 		result.has2v2 = std::find(modes.begin(), modes.end(), 2) != modes.end();
 		result.has3v3 = std::find(modes.begin(), modes.end(), 3) != modes.end();
@@ -523,19 +547,17 @@ namespace {
 			row.rank = rank + 1;
 			row.modelIndex = modelIdx;
 			row.modelName = modelNames[modelIdx];
-			row.relativeElo = combinedFit.elo[modelIdx];
-			row.elo1v1 = modeFits.count(1) ? modeFits[1].fit.elo[modelIdx] : 0.0;
-			row.elo2v2 = modeFits.count(2) ? modeFits[2].fit.elo[modelIdx] : 0.0;
-			row.elo3v3 = modeFits.count(3) ? modeFits[3].fit.elo[modelIdx] : 0.0;
-			row.rangeLow = combinedFit.elo[modelIdx] - z * se;
-			row.rangeHigh = combinedFit.elo[modelIdx] + z * se;
-			row.betterThanSummary = overallEloAvailable
-				? FormatConfidenceList(combinedFit, modelNames, modelIdx)
-				: "N/A";
+			row.relativeMmr = combinedFit.mmr[modelIdx];
+			row.mmr1v1 = modeFits.count(1) ? modeFits[1].fit.mmr[modelIdx] : 0.0;
+			row.mmr2v2 = modeFits.count(2) ? modeFits[2].fit.mmr[modelIdx] : 0.0;
+			row.mmr3v3 = modeFits.count(3) ? modeFits[3].fit.mmr[modelIdx] : 0.0;
+			row.rangeLow = combinedFit.mmr[modelIdx] - z * se;
+			row.rangeHigh = combinedFit.mmr[modelIdx] + z * se;
+			row.betterThanSummary = overallMmrAvailable ? FormatConfidenceList(combinedFit, modelNames, modelIdx) : "N/A";
 			row.totalRecord = total;
-			row.elo1v1Available = modeFits.count(1) && modeFits[1].available[modelIdx];
-			row.elo2v2Available = modeFits.count(2) && modeFits[2].available[modelIdx];
-			row.elo3v3Available = modeFits.count(3) && modeFits[3].available[modelIdx];
+			row.mmr1v1Available = modeFits.count(1) && modeFits[1].available[modelIdx];
+			row.mmr2v2Available = modeFits.count(2) && modeFits[2].available[modelIdx];
+			row.mmr3v3Available = modeFits.count(3) && modeFits[3].available[modelIdx];
 			result.rankings.push_back(std::move(row));
 		}
 
@@ -547,18 +569,18 @@ namespace {
 			ModelBenchmarkBreakdownRow row = {};
 			row.modelIndex = modelIdx;
 			row.modelName = modelNames[modelIdx];
-			row.combinedElo = combinedFit.elo[modelIdx];
-			row.kickoffElo = kickoffFit.elo[modelIdx];
-			row.kickoffRangeLow = row.kickoffElo - z * kickoffSe;
-			row.kickoffRangeHigh = row.kickoffElo + z * kickoffSe;
-			row.postKickoffElo = postKickoffFit.elo[modelIdx];
-			row.postKickoffRangeLow = row.postKickoffElo - z * postKickoffSe;
-			row.postKickoffRangeHigh = row.postKickoffElo + z * postKickoffSe;
-			row.kickoffDelta = row.kickoffElo - row.postKickoffElo;
+			row.combinedMmr = combinedFit.mmr[modelIdx];
+			row.kickoffMmr = kickoffFit.mmr[modelIdx];
+			row.kickoffRangeLow = row.kickoffMmr - z * kickoffSe;
+			row.kickoffRangeHigh = row.kickoffMmr + z * kickoffSe;
+			row.postKickoffMmr = postKickoffFit.mmr[modelIdx];
+			row.postKickoffRangeLow = row.postKickoffMmr - z * postKickoffSe;
+			row.postKickoffRangeHigh = row.postKickoffMmr + z * postKickoffSe;
+			row.kickoffDelta = row.kickoffMmr - row.postKickoffMmr;
 			row.kickoffGames = kickoffGamesByModel[modelIdx];
 			row.postKickoffGames = postKickoffGamesByModel[modelIdx];
-			row.kickoffEloAvailable = kickoffEloAvailable;
-			row.postKickoffEloAvailable = postKickoffEloAvailable;
+			row.kickoffMmrAvailable = kickoffMmrAvailable;
+			row.postKickoffMmrAvailable = postKickoffMmrAvailable;
 			result.breakdown.push_back(std::move(row));
 		}
 
@@ -575,11 +597,10 @@ namespace {
 					row.modelName = modelNames[modelIdx];
 					row.opponentName = modelNames[opponent];
 					row.modeName = ModeName(mode);
-					row.modeElo = modeFits.count(mode)
-						&& modeFits[mode].available[modelIdx]
-						&& modeFits[mode].available[opponent]
-						? modeFits[mode].fit.elo[modelIdx] - modeFits[mode].fit.elo[opponent]
-						: 0.0;
+					row.modeMmrAvailable = modeFits.count(mode) && modeFits[mode].available[modelIdx] && modeFits[mode].available[opponent];
+					if (row.modeMmrAvailable)
+						row.modeMmr = modeFits[mode].fit.mmr[modelIdx] - modeFits[mode].fit.mmr[opponent];
+
 					row.combined = findRecord(
 						modelIdx,
 						opponent,
@@ -637,9 +658,7 @@ std::unique_ptr<Agent> ModelBenchmarkInternal::CreateBenchmarkAgent(const ModelB
 	// Only SavedSegment models apply a saved setup snapshot;
 	// Current uses the complete compiled agent setup, including its predictor profile.
 	if (isSavedSegment) {
-		if (model.trainingSetupPath.empty())
-			throw std::runtime_error("ModelBenchmark: missing saved Agent setup path for " + model.displayName + ".");
-		source.setupSnapshotPath = model.trainingSetupPath;
+		source.setupSnapshotPath = model.trainingSetupPath.empty() ? FindModelSetupFile(model.checkpointPath) : model.trainingSetupPath;
 	}
 
 	ResolvedInferenceAgent resolved = ResolveInferenceAgent(source);
@@ -672,7 +691,7 @@ std::string ModelBenchmarkRocketSimVersionsText(const std::set<int>& versions) {
 	for (int version : ResolveModelBenchmarkSimulatorVersions(versions)) {
 		if (!text.empty())
 			text += ", ";
-		text += "v" + std::to_string(version);
+		text += version < RocketSim::FIRST_CUSTOM_ENGINE_ID ? "v" + std::to_string(version) : RocketSim::EngineDisplayName(version);
 	}
 	return text;
 }
@@ -763,13 +782,7 @@ ModelBenchmarkResult SummarizeModelBenchmarkData(
 
 	std::vector<int> modes(modeSet.begin(), modeSet.end());
 	std::vector<PairKey> eligiblePairModes(pairModes.begin(), pairModes.end());
-	ModelBenchmarkResult result = BuildLiveResultSnapshot(
-		config,
-		state,
-		modes,
-		matchups,
-		eligiblePairModes,
-		modelNames);
+	ModelBenchmarkResult result = SummarizeRun(config, state, modes, matchups, eligiblePairModes, modelNames);
 	result.agentName = "Multiple";
 	result.stageName = "Multiple";
 	result.stopReason = "Aggregated saved benchmark data";
@@ -787,12 +800,13 @@ ModelBenchmarkEligibilityAnalysis AnalyzeModelBenchmarkEligibility(const ModelBe
 	if (config.run2v2) selectedModes.push_back(2);
 	if (config.run3v3) selectedModes.push_back(3);
 	if (selectedModes.empty())
-		throw std::runtime_error("ModelBenchmark: select at least one supported benchmark mode.");
+		throw std::runtime_error("ModelBenchmark: select at least one team size.");
 
 	std::vector<int> modelMaxTeamSizes;
 	modelMaxTeamSizes.reserve(config.models.size());
 	for (const ModelBenchmarkModel& model : config.models) {
 		std::unique_ptr<Agent> agent = CreateBenchmarkAgent(model);
+		RequireModelGameMode(*agent, model, config.gameMode);
 		modelMaxTeamSizes.push_back(ResolveBenchmarkMaxTeamSize(*agent));
 	}
 	return ModelBenchmarkInternal::AnalyzeModelBenchmarkEligibility(
@@ -846,6 +860,33 @@ ModelBenchmarkResult RunModelBenchmark(
 		&& (!std::isfinite(config.kickoffTemperature) || config.kickoffTemperature <= 0.0f))
 		throw std::runtime_error("ModelBenchmark: kickoff temperature must be positive and finite.");
 
+	if (config.sampleActions && config.stochasticKickoff)
+		throw std::runtime_error("ModelBenchmark: sampled actions already sample the kickoff; turn stochastic kickoff off.");
+
+	if (!IsModelBenchmarkGameMode(config.gameMode))
+		throw std::runtime_error("ModelBenchmark: the benchmark doesn't play " + FormatGameModeName(config.gameMode) + ".");
+
+	const bool savedStarts = !config.startLibraryPath.empty() || !config.startingStateDirectory.empty();
+	if (savedStarts && config.gameMode != GameMode::SOCCAR)
+		throw std::runtime_error("ModelBenchmark: start libraries and frozen kickoff starts hold Soccar states only.");
+
+	if (!config.startLibraryPath.empty() && !config.startingStateDirectory.empty())
+		throw std::runtime_error("ModelBenchmark: choose a start library or frozen kickoff starts, not both.");
+
+	if (!std::isfinite(config.matchedEntropy) || config.matchedEntropy < 0.0f || config.matchedEntropy >= 1.0f)
+		throw std::runtime_error("ModelBenchmark: matched entropy must be 0 (off) or a share between 0 and 1.");
+
+	if (config.matchedEntropy > 0.0f && (!config.sampleActions || config.startLibraryPath.empty()))
+		throw std::runtime_error("ModelBenchmark: matched entropy needs sampled actions and a start library to calibrate on.");
+
+	const ModelBenchmarkStartCapture& capture = config.startCapture;
+	if (capture.onCapture &&
+		(!std::isfinite(capture.minSeconds) || !std::isfinite(capture.maxSeconds) || capture.minSeconds < 0.0f ||
+		 capture.maxSeconds < capture.minSeconds))
+		throw std::runtime_error(
+			"ModelBenchmark: the start capture window must be finite, start at 0 or later and not end before it starts."
+		);
+
 	std::set<std::string> names;
 	for (const ModelBenchmarkModel& model : config.models) {
 		if (model.displayName.empty())
@@ -891,7 +932,6 @@ ModelBenchmarkResult RunModelBenchmark(
 			sharedTiming = false;
 		}
 
-		agent->modelPath = model.checkpointPath;
 		reportStartupProgress("Creating model components", model.displayName + ": observation builder and action parser.");
 		auto obsBuilder = std::unique_ptr<ObsBuilder>(agent->MakeObsBuilder());
 		auto actionParser = std::unique_ptr<ActionParser>(agent->MakeActionParser());
@@ -909,8 +949,8 @@ ModelBenchmarkResult RunModelBenchmark(
 		loaded.obsSize = agent->GetObsSize();
 		loaded.numActions = actionParser->GetActionAmount();
 		loaded.usesActionMask = actionParser->UsesActionMask();
-		loaded.obsBuilderType = agent->obsBuilderName + ":" + typeid(*obsBuilder).name();
-		loaded.actionParserType = typeid(*actionParser).name();
+		loaded.obsBuilderType = agent->ObsBuilderName() + ":" + StableTypeName(typeid(*obsBuilder));
+		loaded.actionParserType = StableTypeName(typeid(*actionParser));
 		loaded.agent = std::move(agent);
 		loadedModels.push_back(std::move(loaded));
 		reportStartupProgress("Loaded benchmark model metadata", model.displayName);
@@ -932,19 +972,28 @@ ModelBenchmarkResult RunModelBenchmark(
 		return ModelBenchmarkPairGameTarget(config, pair.a, pair.b, pair.mode) <= 0;
 	});
 	if (eligiblePairModes.empty()) {
-		throw std::runtime_error(
-			"ModelBenchmark: the selected models do not share any selected benchmark mode.");
+		throw std::runtime_error("ModelBenchmark: the selected models do not share any selected team size.");
 	}
 
 	if (!config.usePairBudgets && !HasConnectedPairModeGraph(numModels, eligiblePairModes)) {
 		throw std::runtime_error(
-			"ModelBenchmark: the selected modes do not connect every model through a direct or indirect matchup. "
-			"Enable a bridging mode or remove models that cannot participate.");
+			"ModelBenchmark: the selected team sizes do not connect every model through a direct or indirect matchup. "
+			"Enable another team size or remove models that cannot participate.");
 	}
 	std::vector<int> modes;
 	for (int mode : selectedModes)
 		if (CountEligiblePairsForMode(eligiblePairModes, mode) > 0)
 			modes.push_back(mode);
+
+	std::optional<StartLibrary> startLibrary;
+
+	if (!config.startLibraryPath.empty()) {
+		startLibrary = ReadStartLibrary(config.startLibraryPath);
+
+		for (int mode : modes)
+			RequireStartLibraryFits(*startLibrary, config.engine, mode);
+	}
+
 	const std::string benchmarkingLabel = MakeBenchmarkingLabel(modes);
 	const int tickSkip = std::max(1, sharedTickSkip);
 	const int actionDelay = std::clamp(sharedActionDelay, 0, tickSkip);
@@ -1115,8 +1164,6 @@ ModelBenchmarkResult RunModelBenchmark(
 				lastGpuTelemetryElapsed = simulationElapsed;
 				lastGpuTelemetryOomRecoveries = state.cudaOomRecoveries;
 			}
-			// Graphs execute inside GigaLearn.dll, which has its own statics because
-			// GigaLearnInfer is a static library. The runner forwards those counters.
 			ApplyCudaGraphTelemetry(state, latestGpuTelemetry);
 
 			ModelBenchmarkProgress progress = {};
@@ -1149,13 +1196,8 @@ ModelBenchmarkResult RunModelBenchmark(
 				&& finishedGames != lastLiveResultFinishedGames
 				&& (lastLiveResultElapsed < 0.0 || simulationElapsed - lastLiveResultElapsed >= 0.5)) {
 				const auto snapshotStart = std::chrono::steady_clock::now();
-				auto liveResult = std::make_shared<ModelBenchmarkResult>(BuildLiveResultSnapshot(
-					config,
-					state,
-					modes,
-					matchups,
-					eligiblePairModes,
-					modelNames));
+				auto liveResult =
+					std::make_shared<ModelBenchmarkResult>(SummarizeRun(config, state, modes, matchups, eligiblePairModes, modelNames));
 				liveResult->seed = runSeed;
 				liveResult->maxGames = maxGames;
 				liveResult->elapsedSeconds = elapsed;
@@ -1206,8 +1248,23 @@ ModelBenchmarkResult RunModelBenchmark(
 	const torch::Device device(ResolveInferenceUseGPU() ? torch::kCUDA : torch::kCPU);
 	for (LoadedModel& model : loadedModels) {
 		reportStartupProgress("Loading benchmark model", model.name + ": constructing/loading policy network.");
-		model.modelSet = LoadModelSet(model, device);
+		model.modelSet = LoadNetworks(model, device);
 		throwIfCancelled();
+	}
+
+	std::vector<float> matchedTemperatures;
+	std::vector<float> naturalEntropies;
+
+	if (config.matchedEntropy > 0.0f) {
+		for (LoadedModel& model : loadedModels) {
+			reportStartupProgress("Matching model entropy", model.name + ": finding the temperature that gives the target entropy.");
+			const MatchedTemperature matched =
+				CalibrateMatchedTemperature(model, *startLibrary, config.engine, device, config.matchedEntropy);
+			model.policyTemperature = matched.temperature;
+			matchedTemperatures.push_back(matched.temperature);
+			naturalEntropies.push_back(matched.naturalEntropy);
+			throwIfCancelled();
+		}
 	}
 
 	std::set<std::pair<int, int>> eligibleMatchups;
@@ -1235,17 +1292,16 @@ ModelBenchmarkResult RunModelBenchmark(
 		if (!HasConnectedOutcomeGraph(numModels, state.outcomes))
 			return false;
 
-		EloFit fit = FitElo(numModels, state.outcomes);
-		if (config.stopWhenRankingKnown && ModelBenchmarkMath::IsFullRankingKnown(fit.elo, fit.covariance, config.betterConfidence)) {
+		MmrFit fit = FitMmr(numModels, state.outcomes);
+
+		if (config.stopWhenRankingKnown && ModelBenchmarkMath::IsFullRankingKnown(fit.mmr, fit.covariance, config.betterConfidence)) {
 			state.stopReason = "Model ranking reached target benchmark confidence";
 			return true;
 		}
-		if (!config.stopWhenRankingKnown
-			&& HasMinimumRatedOutcomesForEarlyStop(
-				(int)state.outcomes.size(),
-				(int)eligibleMatchups.size())
-			&& AllRangesSmallEnough(fit, config.eloRangeConfidence, config.maxEloUncertaintyRange)) {
-			state.stopReason = "Benchmark Elo uncertainty target reached";
+
+		if (!config.stopWhenRankingKnown && HasMinimumRatedOutcomesForEarlyStop((int)state.outcomes.size(), (int)eligibleMatchups.size()) &&
+			AllRangesSmallEnough(fit, config.mmrRangeConfidence, config.maxMmrUncertaintyRange)) {
+			state.stopReason = "Benchmark MMR uncertainty target reached";
 			return true;
 		}
 		return false;
@@ -1255,63 +1311,46 @@ ModelBenchmarkResult RunModelBenchmark(
 	ResetBenchmarkGpuTelemetry();
 	latestGpuTelemetry = SampleBenchmarkGpuTelemetry();
 	lastGpuTelemetryElapsed = 0.0;
-	RunSlotBenchmark(SlotBenchmarkParams{
-		config,
-		isCancelled,
-		loadedModels,
-		modes,
-		matchups,
-		modelNames,
-		benchmarkStrategy,
-		benchmarkingLabel,
-		slotPathLabel,
-		numModels,
-		numArenas,
-		tickSkip,
-		actionDelay,
-		noGoalSteps,
-		noGoalTicks,
-		useVariableTiming,
-		runSeed,
-		reportProgress,
-		shouldReportLiveProgress,
-		shouldStopEarly,
-		{},
-		device
-	}, state);
+	RunSlotBenchmark(
+		SlotBenchmarkParams{
+			config,
+			isCancelled,
+			loadedModels,
+			modes,
+			matchups,
+			modelNames,
+			benchmarkStrategy,
+			benchmarkingLabel,
+			slotPathLabel,
+			numModels,
+			numArenas,
+			tickSkip,
+			actionDelay,
+			noGoalSteps,
+			noGoalTicks,
+			useVariableTiming,
+			runSeed,
+			reportProgress,
+			shouldReportLiveProgress,
+			shouldStopEarly,
+			{},
+			device,
+			startLibrary && !config.kickoffStarts ? &*startLibrary : nullptr
+		},
+		state
+	);
 	completedSimulationSeconds = simulationElapsedSeconds();
 
 	auto postProcessingStart = std::chrono::steady_clock::now();
-	std::vector<BenchmarkOutcome> kickoffOutcomes =
-		FilterOutcomes(state.outcomes, ModelBenchmarkGoalTiming::Kickoff);
-	std::vector<BenchmarkOutcome> postKickoffOutcomes =
-		FilterOutcomes(state.outcomes, ModelBenchmarkGoalTiming::PostKickoff);
-	const bool overallEloAvailable = HasConnectedOutcomeGraph(numModels, state.outcomes);
-	EloFit combinedFit = FitElo(numModels, state.outcomes);
-	EloFit kickoffFit = FitElo(numModels, kickoffOutcomes);
-	EloFit postKickoffFit = FitElo(numModels, postKickoffOutcomes);
-	AnchorFitsToOverallFloor(combinedFit, kickoffFit, postKickoffFit);
-	const bool kickoffEloAvailable = HasConnectedOutcomeGraph(numModels, kickoffOutcomes);
-	const bool postKickoffEloAvailable = HasConnectedOutcomeGraph(numModels, postKickoffOutcomes);
-	std::map<int, ModeEloFit> modeFits;
-	for (int mode : modes)
-		modeFits[mode] = FitModeElo(numModels, FilterOutcomesByMode(state.outcomes, mode));
-
-	std::vector<int> order = overallEloAvailable
-		? BuildRankOrderFromFit(numModels, combinedFit, modelNames)
-		: BuildRankOrder(numModels, state.outcomes, modelNames);
-	double z = ModelBenchmarkMath::ConfidenceToZ(config.eloRangeConfidence);
+	ModelBenchmarkResult result = SummarizeRun(config, state, modes, matchups, eligiblePairModes, modelNames);
 	state.timing.postProcessingSeconds += SecondsSince(postProcessingStart);
 	const int finishedGames = state.scoredGames + state.noResultGames;
 	const std::string timingSummary =
 		FormatBenchmarkTiming(state.timing, completedSimulationSeconds, finishedGames);
 
-	ModelBenchmarkResult result = {};
 	RecordMatchEnvironment(result, config);
 	result.agentName = "Multiple";
 	result.stageName = "Multiple";
-	result.scoredGames = state.scoredGames;
-	result.noResultGames = state.noResultGames;
 	result.simulationSeconds = completedSimulationSeconds;
 	result.gamesPerSecond = completedSimulationSeconds > 0.0
 		? finishedGames / completedSimulationSeconds
@@ -1326,150 +1365,20 @@ ModelBenchmarkResult RunModelBenchmark(
 	result.arenaReuses = state.timing.slotArenaReuses;
 	result.cudaOomRecoveries = state.timing.cudaOomRecoveries;
 	result.cudaGraphsDisabledAfterOom = state.timing.cudaGraphsDisabledAfterOom;
-	result.kickoffGoalWindowSeconds = config.kickoffGoalWindowSeconds;
-	result.stochasticKickoff = config.stochasticKickoff;
-	result.kickoffTemperature = config.kickoffTemperature;
-	result.eloRangeConfidence = config.eloRangeConfidence;
-	result.kickoffGoalCount = (int)kickoffOutcomes.size();
-	result.postKickoffGoalCount = (int)postKickoffOutcomes.size();
-	result.kickoffEloAvailable = kickoffEloAvailable;
-	result.postKickoffEloAvailable = postKickoffEloAvailable;
-	result.overallEloAvailable = overallEloAvailable;
-	result.has1v1 = std::find(modes.begin(), modes.end(), 1) != modes.end();
-	result.has2v2 = std::find(modes.begin(), modes.end(), 2) != modes.end();
-	result.has3v3 = std::find(modes.begin(), modes.end(), 3) != modes.end();
-	result.modelNames = modelNames;
-	for (const ModelBenchmarkModel& model : config.models) {
-		result.modelVersionIds.push_back(model.versionId);
-		result.modelCheckpointPaths.push_back(model.checkpointPath);
+	result.sampleActions = config.sampleActions;
+	result.matchedEntropy = config.matchedEntropy;
+	result.modelTemperatures = matchedTemperatures;
+	result.modelNaturalEntropies = naturalEntropies;
+
+	result.kickoffStarts = !startLibrary || config.kickoffStarts;
+
+	if (startLibrary) {
+		result.startLibraryPath = config.startLibraryPath;
+		result.startLibraryHash = StartLibraryHash(*startLibrary);
+		result.startLibraryStates = (int)startLibrary->states.size();
 	}
+
 	result.games = std::move(state.games);
-	auto pairModeEligible = [&](const std::pair<int, int>& matchup, int mode) {
-		const PairKey key = {
-			std::min(matchup.first, matchup.second),
-			std::max(matchup.first, matchup.second),
-			mode
-		};
-		return std::find(eligiblePairModes.begin(), eligiblePairModes.end(), key)
-			!= eligiblePairModes.end();
-	};
-
-	for (int rank = 0; rank < (int)order.size(); rank++) {
-		int modelIdx = order[rank];
-		ModelBenchmarkRecord total = {};
-		for (const auto& matchup : matchups) {
-			if (matchup.first != modelIdx && matchup.second != modelIdx)
-				continue;
-			const int opponent = matchup.first == modelIdx ? matchup.second : matchup.first;
-			for (int mode : modes) {
-				if (!pairModeEligible(matchup, mode))
-					continue;
-				const ModelBenchmarkRecord& overall = GetRecord(
-					state.records,
-					modelIdx,
-					opponent,
-					mode,
-					BenchmarkRecordType::Overall);
-				total.wins += overall.wins;
-				total.losses += overall.losses;
-				total.noResults += overall.noResults;
-			}
-		}
-
-		double se = std::sqrt(std::max(1e-6, combinedFit.covariance[modelIdx][modelIdx]));
-		ModelBenchmarkRankingRow row = {};
-		row.rank = rank + 1;
-		row.modelIndex = modelIdx;
-		row.modelName = modelNames[modelIdx];
-		row.relativeElo = combinedFit.elo[modelIdx];
-		row.elo1v1 = modeFits.count(1) ? modeFits[1].fit.elo[modelIdx] : 0.0;
-		row.elo2v2 = modeFits.count(2) ? modeFits[2].fit.elo[modelIdx] : 0.0;
-		row.elo3v3 = modeFits.count(3) ? modeFits[3].fit.elo[modelIdx] : 0.0;
-		row.rangeLow = combinedFit.elo[modelIdx] - z * se;
-		row.rangeHigh = combinedFit.elo[modelIdx] + z * se;
-		row.betterThanSummary = overallEloAvailable
-			? FormatConfidenceList(combinedFit, modelNames, modelIdx)
-			: "N/A";
-		row.totalRecord = total;
-		row.elo1v1Available = modeFits.count(1) && modeFits[1].available[modelIdx];
-		row.elo2v2Available = modeFits.count(2) && modeFits[2].available[modelIdx];
-		row.elo3v3Available = modeFits.count(3) && modeFits[3].available[modelIdx];
-		result.rankings.push_back(std::move(row));
-	}
-
-	for (int modelIdx = 0; modelIdx < numModels; modelIdx++) {
-		const double kickoffSe =
-			std::sqrt(std::max(1e-6, kickoffFit.covariance[modelIdx][modelIdx]));
-		const double postKickoffSe =
-			std::sqrt(std::max(1e-6, postKickoffFit.covariance[modelIdx][modelIdx]));
-		ModelBenchmarkBreakdownRow row = {};
-		row.modelIndex = modelIdx;
-		row.modelName = modelNames[modelIdx];
-		row.combinedElo = combinedFit.elo[modelIdx];
-		row.kickoffElo = kickoffFit.elo[modelIdx];
-		row.kickoffRangeLow = row.kickoffElo - z * kickoffSe;
-		row.kickoffRangeHigh = row.kickoffElo + z * kickoffSe;
-		row.postKickoffElo = postKickoffFit.elo[modelIdx];
-		row.postKickoffRangeLow = row.postKickoffElo - z * postKickoffSe;
-		row.postKickoffRangeHigh = row.postKickoffElo + z * postKickoffSe;
-		row.kickoffDelta = row.kickoffElo - row.postKickoffElo;
-		row.kickoffGames = CountModelOutcomes(kickoffOutcomes, modelIdx);
-		row.postKickoffGames = CountModelOutcomes(postKickoffOutcomes, modelIdx);
-		row.kickoffEloAvailable = kickoffEloAvailable;
-		row.postKickoffEloAvailable = postKickoffEloAvailable;
-		result.breakdown.push_back(std::move(row));
-	}
-
-	for (const auto& matchup : matchups) {
-		for (int side = 0; side < 2; side++) {
-			const int modelIdx = side == 0 ? matchup.first : matchup.second;
-			const int opponent = side == 0 ? matchup.second : matchup.first;
-			for (int mode : modes) {
-				if (!pairModeEligible(matchup, mode))
-					continue;
-				ModelBenchmarkPairwiseRow row = {};
-				row.modelIndex = modelIdx;
-				row.opponentIndex = opponent;
-				row.modelName = modelNames[modelIdx];
-				row.opponentName = modelNames[opponent];
-				row.modeName = ModeName(mode);
-				row.modeElo = modeFits.count(mode)
-					&& modeFits[mode].available[modelIdx]
-					&& modeFits[mode].available[opponent]
-					? modeFits[mode].fit.elo[modelIdx] - modeFits[mode].fit.elo[opponent]
-					: 0.0;
-				row.combined = GetRecord(
-					state.records,
-					modelIdx,
-					opponent,
-					mode,
-					BenchmarkRecordType::Overall);
-				row.kickoff = GetRecord(
-					state.records,
-					modelIdx,
-					opponent,
-					mode,
-					BenchmarkRecordType::Kickoff);
-				row.postKickoff = GetRecord(
-					state.records,
-					modelIdx,
-					opponent,
-					mode,
-					BenchmarkRecordType::PostKickoff);
-				const int kickoffScored = row.kickoff.wins + row.kickoff.losses;
-				const int postKickoffScored = row.postKickoff.wins + row.postKickoff.losses;
-				row.timingDeltaAvailable = kickoffScored > 0 && postKickoffScored > 0;
-				if (row.timingDeltaAvailable) {
-					row.kickoffVsPostKickoffDeltaPercent =
-						(WinPct(row.kickoff) - WinPct(row.postKickoff)) * 100.0;
-				}
-				result.pairwise.push_back(std::move(row));
-			}
-		}
-	}
-
-	if (config.collectOptionalStats)
-		PopulateOptionalStats(result, state, modes, modelNames);
 	result.statTotalsComplete = config.collectOptionalStats;
 	PopulateStatTotals(result, state);
 
@@ -1478,6 +1387,10 @@ ModelBenchmarkResult RunModelBenchmark(
 	loadedModels.clear();
 	cudaCleanupGuard.Cleanup();
 
+	std::vector<int> order;
+	for (const ModelBenchmarkRankingRow& row : result.rankings)
+		order.push_back(row.modelIndex);
+
 	const std::string finalProgressLabel = state.stopReason == "Cancelled"
 		? "Benchmark cancelled"
 		: (state.stopReason.rfind("Terminated early:", 0) == 0
@@ -1485,14 +1398,10 @@ ModelBenchmarkResult RunModelBenchmark(
 			: "Benchmark complete");
 	reportProgress(
 		finalProgressLabel,
-		ModelBenchmarkStrategyName(benchmarkStrategy)
-		+ "\n"
-		+ FormatRecordSummary(state.records, modelNames, order)
-		+ "\n"
-		+ FormatModeDistributionSummary(state, modes)
-		+ "\n"
-		+ timingSummary,
-		FormatLiveEstimateSummary(numModels, state.outcomes, modelNames, config.eloRangeConfidence));
+		ModelBenchmarkStrategyName(benchmarkStrategy) + "\n" + FormatRecordSummary(state.records, modelNames, order) + "\n" +
+			FormatModeDistributionSummary(state, modes) + "\n" + timingSummary,
+		FormatLiveEstimateSummary(numModels, state.outcomes, modelNames, config.mmrRangeConfidence)
+	);
 	latestGpuTelemetry = SampleBenchmarkGpuTelemetry();
 	ApplyCudaGraphTelemetry(state, latestGpuTelemetry);
 	result.gpu = latestGpuTelemetry;

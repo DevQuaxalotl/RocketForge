@@ -1,5 +1,7 @@
 #include "Inference.h"
 
+#include <RocketForgeInference/Inference/ModelManager.h>
+
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -9,7 +11,7 @@ namespace RocketForge::SimulationAnalysis
 	using namespace RLGC;
 
 	InferenceTrace InferActionTrace(
-		GGL::ModelSet& models,
+		const NetworkSet& models,
 		ObsBuilder& obsBuilder,
 		ActionParser& actionParser,
 		const Player& player,
@@ -17,8 +19,9 @@ namespace RocketForge::SimulationAnalysis
 		int obsSize,
 		int numActions,
 		bool deterministic,
-		float temperature)
-	{
+		float temperature,
+		float minActionProbability
+	) {
 		const bool debugTrace = std::getenv("ROCKETFORGE_ACTION_TRACE_DEBUG") != nullptr;
 		// Rebuild the one-player inference path used by training, including the
 		// current action mask, so traced action ids match policy decisions.
@@ -31,13 +34,9 @@ namespace RocketForge::SimulationAnalysis
 		if ((int)obs.size() != obsSize)
 			throw std::runtime_error("obs builder produced unexpected size");
 
-		std::vector<uint8_t> actionMask;
 		if (debugTrace)
 			std::cerr << "action-trace: infer build mask\n";
-		if (actionParser.UsesActionMask())
-			actionParser.GetActionMaskInto(player, state, actionMask);
-		else
-			actionMask.assign(numActions, true);
+		std::vector<uint8_t> actionMask = actionParser.LegalActions(player, state);
 		if (debugTrace)
 			std::cerr << "action-trace: infer mask built size " << actionMask.size() << "\n";
 
@@ -48,19 +47,20 @@ namespace RocketForge::SimulationAnalysis
 		torch::Tensor tActions;
 		if (debugTrace)
 			std::cerr << "action-trace: infer model\n";
-		GGL::ModelManager::InferActionsFromModels(
+		RocketForge::ModelManager::InferActionsFromModels(
 			models,
 			tObs,
 			tMasks,
 			deterministic,
 			temperature,
-			false,
 			&tActions,
-			nullptr);
+			nullptr,
+			minActionProbability
+		);
 		if (debugTrace)
 			std::cerr << "action-trace: infer model complete\n";
 
-		std::vector<int> actionIds = GGL::TENSOR_TO_VEC<int>(tActions);
+		std::vector<int> actionIds = RocketForge::TENSOR_TO_VEC<int>(tActions);
 		if (actionIds.empty())
 			throw std::runtime_error("inference returned no actions");
 		return { actionIds[0], std::move(obs), std::move(actionMask) };

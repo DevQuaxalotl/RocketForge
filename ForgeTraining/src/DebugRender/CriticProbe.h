@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ForgeDebugger.h>
+#include <ATen/core/Tensor.h>
 #include <RLGymCPP/Rewards/Reward.h>
 
 #include <filesystem>
@@ -8,12 +9,13 @@
 #include <optional>
 #include <vector>
 
-class Agent; // global namespace; see GigaLearnInfer/Agent.h
-
-namespace GGL { class ModelSet; }
+class Agent; // global namespace; see RocketForgeInference/Agents/Agent.h
 
 namespace RocketForge
 {
+	class CriticReadout;
+	class NetworkSet;
+
 	/** Statistics a checkpoint saved next to its critic, needed to read the critic's output in real units. */
 	struct CriticCheckpointStats
 	{
@@ -66,7 +68,11 @@ namespace RocketForge
 	private:
 		CriticProbe() = default;
 
-		std::unique_ptr<GGL::ModelSet> _models;
+		std::unique_ptr<NetworkSet> _models;
+
+		/** Chosen from the checkpoint's HL-Gauss state when the probe loads. */
+		std::unique_ptr<CriticReadout> _readout;
+
 		int _obsSize = 0;
 		bool _useGPU = true;
 		float _sigmaFloor = 0.01f;

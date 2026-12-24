@@ -46,7 +46,7 @@ void TrainingLogParser::ProcessLine(const QString& line)
         R"(^\s*>\s+>\s*(.+?)\s*=\s*([+\-]?[\d,]+(?:\.\d+)?)\s*(?:\(([+\-][\d,]+(?:\.\d+)?)\))?\s*$)"
     );
     // Skill-progress lines stay Raw. They contain tentative mid-test estimates,
-    // while final SkillTest/Rating rows are emitted through Report::Display().
+    // while final Skill/Rating rows are emitted through Report::Display().
 
     // -----------------------------------------------------------------------
     // TrainingStat — "Label: <number>" (may use commas, sign, exponent). MSVC prints

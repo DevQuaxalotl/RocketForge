@@ -2,18 +2,18 @@
 
 namespace RocketForgeTraining {
 
-	static const GGL::EnumNames<ParamTestStart::Mode> PARAM_TEST_START_MODE_NAMES = { {
-		{ ParamTestStart::Mode::New,     "new" },
-		{ ParamTestStart::Mode::Segment, "segment" },
-	} };
+	static const RocketForge::EnumNames<ParamTestStart::Mode> PARAM_TEST_START_MODE_NAMES = {{
+		{ParamTestStart::Mode::New, "new"},
+		{ParamTestStart::Mode::Segment, "segment"},
+	}};
 
-	void ParamTestStart::Serialize(GGL::JsonArchive& ar) {
+	void ParamTestStart::Serialize(RocketForge::JsonArchive& ar) {
 		ar.EnumField("mode", mode, PARAM_TEST_START_MODE_NAMES);
 		ar.Field("sourceStage", sourceStage);
 		ar.Field("sourceSegmentId", sourceSegmentId);
 	}
 
-	void ParamTestChainStage::Serialize(GGL::JsonArchive& ar) {
+	void ParamTestChainStage::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("stageName", stageName);
 		ar.Field("targetTotalTimesteps", targetTotalTimesteps);
 		ar.Field("warmStartPolicy", warmStartPolicy);
@@ -29,11 +29,11 @@ namespace RocketForgeTraining {
 
 			for (const char* key : expansionOwnedKeys)
 				if (ar.Contains(key))
-					ar.AddError(key, "is set by the chain expansion and cannot appear in a param test chain stage");
+					ar.FieldError(key, "is set by the chain expansion and cannot appear in a param test chain stage");
 		}
 	}
 
-	void ParamTestArm::Serialize(GGL::JsonArchive& ar) {
+	void ParamTestArm::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("name", name);
 		ar.Field("notes", notes);
 		ar.Field("parameterOverrides", parameterOverrides);
@@ -45,7 +45,7 @@ namespace RocketForgeTraining {
 			ar.Field("skipped", skipped);
 	}
 
-	void ParamTestSettings::Serialize(GGL::JsonArchive& ar) {
+	void ParamTestSettings::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("start", start);
 		ar.Field("chain", chain);
 		ar.Field("arms", arms);

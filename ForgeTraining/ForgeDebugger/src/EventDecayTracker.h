@@ -29,8 +29,8 @@ namespace ForgeDebug {
 		 */
 		float GetDecayValue() const;
 
-		/** Get the display value (initialValue * decayFraction) for the most recent active firing */
-		float GetDisplayValue() const;
+		/** The raw value of the newest event that hasn't faded yet, or 0 when there is none. */
+		float GetLastValue() const;
 
 		void Reset();
 

@@ -1,10 +1,12 @@
 #include "InferenceModelSource.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/InferUnit.h>
-#include <GigaLearnInfer/Models.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Inference/InferUnit.h>
+#include <RocketForgeInference/Networks/Model.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
 
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 #include "StaticOpponents/StaticOpponentSelection.h"
@@ -63,8 +65,7 @@ namespace
 		std::vector<int64_t> sizes;
 	};
 
-	std::vector<ParameterShape> CaptureParameterShapes(GGL::Model& model)
-	{
+	std::vector<ParameterShape> CaptureParameterShapes(RocketForge::Model& model) {
 		std::vector<ParameterShape> shapes;
 		for (const auto& parameter : model.seq->named_parameters())
 			shapes.push_back({ parameter.key(), parameter.value().sizes().vec() });
@@ -97,8 +98,11 @@ namespace
 	}
 
 	// Loads one network's weights and explains a failure in terms of the file and layer; returns empty on success.
-	std::string DescribeModelLoadProblem(GGL::Model& model, const std::filesystem::path& modelFolder, const std::string& agentName)
-	{
+	std::string DescribeModelLoadProblem(
+		RocketForge::Model& model,
+		const std::filesystem::path& modelFolder,
+		const std::string& agentName
+	) {
 		// torch::load replaces the parameters before the size check fails, so capture the network's own shapes first.
 		const std::vector<ParameterShape> expectedShapes = CaptureParameterShapes(model);
 
@@ -142,10 +146,9 @@ namespace RocketForge
 	{
 		InferenceModelSource source;
 		source.agentName = std::move(agentName);
-		source.checkpointFolder = GGL::TrainingStorage::ResolveModelFolder(importedRoot);
+		source.checkpointFolder = RocketForge::CheckpointFolders::ResolveModelFolder(importedRoot);
 
-		// Imported/scripted policies define their network via INFERENCE_POLICY.json, not a
-		// training_setup snapshot — leave setupSnapshotPath empty.
+		source.setupSnapshotPath = FindModelSetupFile(source.checkpointFolder);
 		return source;
 	}
 
@@ -161,6 +164,8 @@ namespace RocketForge
 
 	ResolvedInferenceAgent ResolveInferenceAgent(const InferenceModelSource& source)
 	{
+		RequireCurrentSaveFormat(source.checkpointFolder);
+
 		// AgentRegistry::Create throws std::runtime_error for an unknown agent name.
 		ResolvedInferenceAgent resolved;
 		resolved.agent = AgentRegistry::Create(source.agentName);
@@ -169,59 +174,62 @@ namespace RocketForge
 		// Saved setup owns physics. Historical segments without metadata used v2;
 		// malformed metadata must not silently switch the model to current agent settings.
 		if (!source.setupSnapshotPath.empty()) {
-			const std::optional<TrainingSetupSnapshot> snapshot = LoadExistingTrainingSetupSnapshot(source.setupSnapshotPath);
-			const AgentSetupSnapshot setup = ResolveSavedAgentSetup(snapshot, CaptureAgentSetupSnapshot(*resolved.agent));
-			ApplyAgentSetupSnapshot(*resolved.agent, setup);
-			if (snapshot && snapshot->agentSetup)
-				resolved.appliedSnapshot = setup;
+			if (source.setupSnapshotPath.filename() == TrainingSetupSnapshot::FILE_NAME) {
+				const auto snapshot = LoadExistingTrainingSetupSnapshot(source.setupSnapshotPath);
+				const auto setup = ResolvePlayingAgentSetup(snapshot, CaptureAgentSetupSnapshot(*resolved.agent));
+				ApplyAgentSetupSnapshot(*resolved.agent, setup);
+				if (snapshot && snapshot->agentSetup)
+					resolved.appliedSnapshot = setup;
+			} else {
+				resolved.appliedSnapshot = LoadModelAgentSetup(source.setupSnapshotPath);
+				if (!resolved.appliedSnapshot)
+					throw std::runtime_error("No agent setup in " + source.setupSnapshotPath.string());
+				ApplyAgentSetupSnapshot(*resolved.agent, *resolved.appliedSnapshot);
+			}
 		}
 
-		resolved.agent->modelPath = source.checkpointFolder;
 		return resolved;
 	}
 
-	std::unique_ptr<GGL::InferUnit> MakeInferUnit(
+	std::unique_ptr<RocketForge::InferUnit> MakeInferUnit(
 		const ResolvedInferenceAgent& resolved,
 		RLGC::ObsBuilder* obsBuilder,
 		RLGC::ActionParser* actionParser,
-		bool useGPU)
-	{
-		// Build through the agent's own MakeInferenceModels ctor so imported/scripted policies load.
-		return std::make_unique<GGL::InferUnit>(
-			obsBuilder, resolved.agent->GetObsSize(), actionParser, *resolved.agent, resolved.checkpointFolder, useGPU);
+		bool useGPU
+	) {
+		// Build through the agent's own network factory so imported/scripted policies load.
+		return std::make_unique<RocketForge::InferUnit>(
+			obsBuilder,
+			resolved.agent->GetObsSize(),
+			actionParser,
+			*resolved.agent,
+			resolved.checkpointFolder,
+			useGPU
+		);
 	}
 
 	ModelFitCheck CheckModelFitsAgent(const std::string& agentName, const std::filesystem::path& modelFolder)
 	{
 		ModelFitCheck check;
-		GGL::ModelSet models;
 
 		try {
 			InferenceModelSource source;
 			source.agentName = agentName;
 			source.checkpointFolder = modelFolder;
+			source.setupSnapshotPath = FindModelSetupFile(modelFolder);
 
 			const ResolvedInferenceAgent resolved = ResolveInferenceAgent(source);
 			const std::unique_ptr<RLGC::ActionParser> actionParser(resolved.agent->MakeActionParser());
 
 			const int obsSize = resolved.agent->GetObsSize();
-			resolved.agent->MakeInferenceModels(obsSize, actionParser->GetActionAmount(), torch::kCPU, models);
+			auto models = resolved.agent->MakeInferenceNetworks(obsSize, actionParser->GetActionAmount(), torch::kCPU);
 
-			if (!models["shared_head"] && std::filesystem::exists(modelFolder / "SHARED_HEAD.lt")) {
+			if (!models->SharedHead() && std::filesystem::exists(modelFolder / "SHARED_HEAD.lt")) {
 				check.problem = "The model has a shared head (SHARED_HEAD.lt), but " + agentName + " has no shared head.";
 			}
 
-			// The shared head feeds the policy, so a mismatch there is the root cause; report it first.
-			std::vector<GGL::Model*> loadOrder;
-			if (GGL::Model* sharedHead = models["shared_head"])
-				loadOrder.push_back(sharedHead);
-
-			for (GGL::Model* model : models) {
-				if (model != models["shared_head"])
-					loadOrder.push_back(model);
-			}
-
-			for (GGL::Model* model : loadOrder) {
+			// Models() lists the shared head first; it feeds the policy, so a mismatch there is the root cause.
+			for (RocketForge::Model* model : models->Models()) {
 				if (!check.problem.empty())
 					break;
 				check.problem = DescribeModelLoadProblem(*model, modelFolder, agentName);
@@ -234,7 +242,6 @@ namespace RocketForge
 			check.problem = "Unknown error while loading the model.";
 		}
 
-		models.Free();
 		return check;
 	}
 

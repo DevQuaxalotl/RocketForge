@@ -1,6 +1,9 @@
 #include "ModelBenchmarkWidget.h"
 #include "ModelBenchmarkSavedResultsWidget.h"
 
+#include <ModelBenchmark/CheckpointFingerprint.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
@@ -24,6 +27,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <set>
 #include <stdexcept>
@@ -39,15 +44,15 @@ namespace {
         settings.stageFilter.clear();
         settings.hideImportedModels = false;
         settings.presetName.clear();
+        settings.otherGameModes.clear();
         if (settings.reuseSelectedEngine) settings.reuseEngineVersions.clear();
 
         // Retired controls do not make a legacy preset appear modified on load.
-        settings.matchSavedConditions = true;
         settings.runUntilMaxGames = true;
         settings.stopWhenRankingKnown = false;
         settings.betterConfidence = 0.95f;
-        settings.eloRangeConfidence = 0.95f;
-        settings.maxEloUncertaintyRange = 50.0f;
+        settings.mmrRangeConfidence = 0.95f;
+        settings.maxMmrUncertaintyRange = ModelBenchmarkConfig::DEFAULT_MAX_MMR_RANGE;
         settings.collectOptionalStats = true;
 
         for (ModelBenchmarkSelectedModelSettings& model : settings.selectedModels) {
@@ -62,6 +67,11 @@ namespace {
     {
         std::error_code error;
         return !path.empty() && std::filesystem::is_directory(path, error) && !error;
+    }
+
+    /** Whether two model identities are of the same checkpoint, whatever agent setups they play with. */
+    bool IsSameCheckpoint(const QString& a, const QString& b) {
+        return CheckpointOfModelFingerprint(a.toStdString()) == CheckpointOfModelFingerprint(b.toStdString());
     }
 }
 
@@ -150,7 +160,8 @@ QString ModelBenchmarkWidget::CompatibilitySummary() const
 void ModelBenchmarkWidget::ShowCompatibilityEnvironments(int engine)
 {
     QString error;
-    const std::map<std::string, ModelBenchmarkLibraryEnvironment> catalog = m_savedResultsWidget->Library().ListEnvironments(&error);
+    const std::map<std::string, ModelBenchmarkLibraryEnvironment> catalog =
+        m_savedResultsWidget->Library().ListEnvironments(m_gameMode, &error);
     if (!error.isEmpty()) {
         QMessageBox::warning(m_testSetupDialog, "Unable to list environments", error);
         return;
@@ -306,6 +317,7 @@ void ModelBenchmarkWidget::ShowCompatibilityEnvironments(int engine)
 ModelBenchmarkLibraryFilter ModelBenchmarkWidget::WorkspaceFilter() const
 {
     ModelBenchmarkLibraryFilter filter;
+    filter.gameMode = m_gameMode;
     filter.restrictEnvironments = true;
     if (m_reuseSelectedEngineCheck->isChecked()) {
         filter.engineVersions.insert(m_engineCombo->currentData().toInt());
@@ -340,13 +352,21 @@ void ModelBenchmarkWidget::UpdateWorkspaceSummary()
     if (m_mode2v2Check->isChecked()) modes << "2v2";
     if (m_mode3v3Check->isChecked()) modes << "3v3";
 
-    m_setupSummaryLabel->setText(QString("%1 · %2 · %3 %4 games per matchup per mode · %5")
-        .arg(m_engineCombo->currentText(), modes.isEmpty() ? "No modes selected" : modes.join(" / "),
-            m_scheduleModeCombo->currentIndex() == 0 ? "Fill to" : "Add",
-            QString::number(m_maxGamesSpin->value()),
-            "Deterministic opening"));
-    m_setupSummaryLabel->setToolTip("<qt>Current test setup: physics engine, enabled team sizes, games per matchup and mode, and kickoff behavior. Change these with Test Setup.<br><br>Active library: "
-        + QString::fromStdString(m_savedResultsWidget->LibraryPath().string()).toHtmlEscaped() + "</qt>");
+    const QString kickoff = m_stochasticKickoffCheck->isChecked() ? QString("Stochastic kickoff (%1)").arg(m_kickoffTemperatureSpin->text())
+                                                                  : QString("Deterministic kickoff");
+
+    m_setupSummaryLabel->setText(QString("%1 · %2 · %3 %4 games per matchup per team size · %5")
+                                     .arg(
+                                         m_engineCombo->currentText(),
+                                         modes.isEmpty() ? "No team sizes selected" : modes.join(" / "),
+                                         m_scheduleModeCombo->currentIndex() == 0 ? "Fill to" : "Add",
+                                         QString::number(m_maxGamesSpin->value()),
+                                         kickoff
+                                     ));
+    m_setupSummaryLabel->setToolTip(
+        "<qt>Current test setup: physics engine, enabled team sizes, games per matchup and team size, and kickoff behavior. Change these with Test Setup.<br><br>Active library: " +
+        QString::fromStdString(m_savedResultsWidget->LibraryPath().string()).toHtmlEscaped() + "</qt>"
+    );
 
     const bool modified = !m_savedPresetJson.isEmpty() && PresetContent(BuildPersistedSetup()) != m_savedPresetJson;
     m_presetStatusLabel->setText(m_presetName.isEmpty() ? "Working configuration" : modified ? "Unsaved changes" : "Preset saved");
@@ -383,8 +403,14 @@ void ModelBenchmarkWidget::ApplyWorkspaceSettings(const ModelBenchmarkSettings& 
     m_workspaceRefreshTimer->stop();
     m_setupSaveTimer->stop();
 
+    ModelBenchmarkSettings remembered = BuildPersistedSetup();
+    remembered.SwitchGameMode(settings.gameMode);
+
+    ModelBenchmarkSettings next = settings;
+    next.otherGameModes = std::move(remembered.otherGameModes);
+
     m_loadingPersistedSetup = true;
-    ApplyPersistedSetup(settings);
+    ApplyPersistedSetup(next);
     m_loadingPersistedSetup = false;
 
     SortSelectedVersions();
@@ -395,6 +421,24 @@ void ModelBenchmarkWidget::ApplyWorkspaceSettings(const ModelBenchmarkSettings& 
     RefreshWorkspace();
     UpdateInputState();
     OnSetupChanged();
+}
+
+void ModelBenchmarkWidget::SwitchGameMode(RocketSim::GameMode gameMode) {
+    if (m_running || gameMode == m_gameMode)
+        return;
+
+    ModelBenchmarkSettings settings = BuildPersistedSetup();
+    settings.SwitchGameMode(gameMode);
+    settings.stageFilter.clear();
+
+    // The restored mode's preset is compared again once the preset list is read.
+    m_savedPresetJson.clear();
+    ApplyWorkspaceSettings(settings);
+    UpdateWorkspaceSummary();
+}
+
+QString ModelBenchmarkWidget::GameModeName() const {
+    return QString::fromStdString(RocketForge::FormatGameModeName(m_gameMode));
 }
 
 void ModelBenchmarkWidget::LoadWorkspacePreset()
@@ -418,17 +462,30 @@ void ModelBenchmarkWidget::LoadWorkspacePreset()
         ModelBenchmarkSettingsLoadResult decoded = DeserializeModelBenchmarkSettings(preset.settingsJson.toStdString());
         if (!decoded.ok) {
             QStringList errors;
-            for (const std::string& error : decoded.errors) errors << QString::fromStdString(error);
+            for (const RocketForge::JsonError& error : decoded.errors)
+                errors << QString::fromStdString(error.ToString());
+
             QMessageBox::warning(this, "Unable to load preset",
                 QString("The saved configuration could not be read.\n\n") + errors.join("\n"));
             return;
         }
 
+        // The preset replaces the setup of its own game mode, so that one's unsaved changes are at stake.
+        // The current mode's stay remembered.
+        const RocketSim::GameMode previousMode = m_gameMode;
+        SwitchGameMode(decoded.value.gameMode);
+
+        if (preset.id == m_presetName)
+            return;
+
         if (!m_savedPresetJson.isEmpty() && PresetContent(BuildPersistedSetup()) != m_savedPresetJson) {
             const QMessageBox::StandardButton choice = QMessageBox::question(this, "Unsaved benchmark preset",
                 QString("Save changes to \"%1\" before switching presets?").arg(m_presetName),
                 QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
-            if (choice == QMessageBox::Cancel) return;
+            if (choice == QMessageBox::Cancel) {
+                SwitchGameMode(previousMode);
+                return;
+            }
 
             const bool saveAs = false;
             if (choice == QMessageBox::Save && !SaveWorkspacePreset(saveAs)) return;
@@ -479,6 +536,7 @@ void ModelBenchmarkWidget::NewWorkspacePreset()
     }
 
     ModelBenchmarkSettings settings;
+    settings.gameMode = m_gameMode;
     settings.libraryPath = m_savedResultsWidget->LibraryPath();
     settings.presetName = name.toStdString();
 
@@ -514,6 +572,26 @@ void ModelBenchmarkWidget::RenameWorkspacePreset()
     OnSetupChanged();
 }
 
+QStringList ModelBenchmarkWidget::RenameBuildInPresets(const RocketForgeTraining::RenamedBuild& renamed) {
+    QStringList problems;
+    QString error;
+    const std::vector<ModelBenchmarkWorkspaceRecord> presets = m_savedResultsWidget->Library().ListPresets(&error);
+    if (!error.isEmpty())
+        problems << error;
+
+    for (const ModelBenchmarkWorkspaceRecord& preset : presets) {
+        const bool allowExceptions = false;
+        nlohmann::json document = nlohmann::json::parse(preset.settingsJson.toStdString(), nullptr, allowExceptions);
+        if (!document.is_object() || !RocketForgeTraining::RenameBuildReferences(document, renamed))
+            continue;
+
+        if (!m_savedResultsWidget->Library().SavePreset(preset.id, QString::fromStdString(document.dump()), &error))
+            problems << "Benchmark preset " + preset.id + ": " + error;
+    }
+
+    return problems;
+}
+
 bool ModelBenchmarkWidget::SaveWorkspacePreset(bool saveAs)
 {
     if (m_running) return false;
@@ -537,6 +615,7 @@ bool ModelBenchmarkWidget::SaveWorkspacePreset(bool saveAs)
 
     ModelBenchmarkSettings settings = BuildPersistedSetup();
     settings.presetName = name.toStdString();
+    settings.otherGameModes.clear();
 
     QString error;
     const QString settingsJson = QString::fromStdString(SerializeModelBenchmarkSettings(settings));
@@ -555,9 +634,9 @@ bool ModelBenchmarkWidget::SaveWorkspacePreset(bool saveAs)
 
 void ModelBenchmarkWidget::LoadPreviousRun()
 {
-    const std::vector<ModelBenchmarkWorkspaceRecord> runs = m_savedResultsWidget->Library().ListRuns();
+    const std::vector<ModelBenchmarkWorkspaceRecord> runs = m_savedResultsWidget->Library().ListRuns(m_gameMode);
     if (runs.empty()) {
-        QMessageBox::information(this, "Use previous run", "This library has no saved benchmark runs.");
+        QMessageBox::information(this, "Use previous run", "This library has no saved " + GameModeName() + " benchmark runs.");
         return;
     }
 
@@ -625,7 +704,9 @@ void ModelBenchmarkWidget::LoadPreviousRun()
     ModelBenchmarkSettingsLoadResult decoded = DeserializeModelBenchmarkSettings(run.settingsJson.toStdString());
     if (!decoded.ok) {
         QStringList errors;
-        for (const std::string& error : decoded.errors) errors << QString::fromStdString(error);
+        for (const RocketForge::JsonError& error : decoded.errors)
+            errors << QString::fromStdString(error.ToString());
+
         QMessageBox::warning(this, "Unable to load run", QString("The run configuration could not be read.\n\n") + errors.join("\n"));
         return;
     }
@@ -638,6 +719,15 @@ void ModelBenchmarkWidget::LoadPreviousRun()
 
 void ModelBenchmarkWidget::LoadLegacyComparison()
 {
+    if (m_gameMode != RocketSim::GameMode::SOCCAR) {
+        QMessageBox::information(
+            this,
+            "Older comparison sets",
+            "Older comparison sets hold Soccar models. Set Game mode to Soccar to load one."
+        );
+        return;
+    }
+
     const std::vector<ModelBenchmarkComparisonSet> comparisons = m_savedResultsWidget->Library().ListComparisonSets();
     QStringList names;
     for (const ModelBenchmarkComparisonSet& comparison : comparisons) names << comparison.name;
@@ -695,7 +785,20 @@ void ModelBenchmarkWidget::AddSavedModel(const ModelBenchmarkLibraryModel& model
     entry.primary = false;
     entry.resultsOnly = resultsOnly || !model.availableLocally;
 
+    const std::string savedFingerprint = entry.fingerprint.toStdString();
+    const bool playedAnotherSetup = CheckpointOfModelFingerprint(savedFingerprint) != savedFingerprint;
+    if (playedAnotherSetup)
+        entry.agentSetupSource = ModelBenchmarkAgentSetupSource::CurrentAgent;
+
     RefreshAgentSetupStatus(entry);
+
+    // The library doesn't store that setup, so the model can only play new games while it's still the agent's current one.
+    if (playedAnotherSetup && !entry.resultsOnly) {
+        const bool allowCached = true;
+        const QString currentFingerprint = BuildLibraryModels({entry}, allowCached).front().fingerprint;
+        entry.resultsOnly = IsSameCheckpoint(currentFingerprint, entry.fingerprint) && currentFingerprint != entry.fingerprint;
+    }
+
     RefreshTrainingMetadata(entry);
     m_selectedVersions.push_back(std::move(entry));
 }
@@ -717,7 +820,7 @@ void ModelBenchmarkWidget::ShowOpponentsPicker()
     const int selectedRow = m_selectedTable->currentRow();
     for (int i = 0; i < (int)m_libraryModels.size(); ++i) {
         const ModelBenchmarkLibraryModel& model = m_libraryModels[i];
-        labels << model.displayName + " · " + model.fingerprint.left(8);
+        labels << model.displayName + " · " + ModelBenchmarkShortFingerprint(model.fingerprint);
         if (selectedRow >= 0 && selectedRow < (int)m_selectedVersions.size()
             && m_selectedVersions[selectedRow].libraryModelId == model.id) initial = i;
     }
@@ -768,7 +871,7 @@ void ModelBenchmarkWidget::RefreshWorkspace()
     WorkspaceData input;
     input.selected = m_selectedVersions;
     input.filter = WorkspaceFilter();
-    input.coverageFilter = {};
+    input.coverageFilter.gameMode = m_gameMode;
     const bool reload = m_coverageDirty || input.coverageFilter != m_coverageFilter || input.filter != m_loadedWorkspaceFilter;
     input.coverage = m_coverage;
     input.discoveryCoverage = m_discoveryCoverage;
@@ -787,9 +890,17 @@ void ModelBenchmarkWidget::RefreshWorkspace()
                 for (BenchmarkVersionEntry& entry : input.selected) {
                     // Public policies may have no .lt files.
                     // Match the same fallback identity used when saving them, including existing history.
-                    if (entry.fingerprint.isEmpty() && HasCheckpoint(entry.checkpointPath)) {
+                    // A model on Current changes identity with its agent, and presets from before setups were told apart
+                    // name only its checkpoint.
+                    const bool playsCurrentSetup =
+                        !entry.resultsOnly && entry.agentSetupSource == ModelBenchmarkAgentSetupSource::CurrentAgent;
+
+                    if ((entry.fingerprint.isEmpty() || playsCurrentSetup) && HasCheckpoint(entry.checkpointPath)) {
                         const bool allowCached = true;
-                        entry.fingerprint = BuildLibraryModels({entry}, allowCached).front().fingerprint;
+                        const QString fingerprint = BuildLibraryModels({entry}, allowCached).front().fingerprint;
+
+                        if (entry.fingerprint.isEmpty() || IsSameCheckpoint(entry.fingerprint, fingerprint))
+                            entry.fingerprint = fingerprint;
                     }
 
                     entry.libraryModelId = -1;
@@ -803,6 +914,10 @@ void ModelBenchmarkWidget::RefreshWorkspace()
                         }
                     }
                 }
+
+                std::erase_if(input.models, [&](const ModelBenchmarkLibraryModel& model) {
+                    return !model.gameModes.contains(input.filter.gameMode);
+                });
 
                 if (reload) {
                     ModelBenchmarkLibrary::EnsureCoverageIndex(path);
@@ -1076,16 +1191,24 @@ ModelBenchmarkConfig ModelBenchmarkWidget::PrepareSchedule(bool showPreview, boo
 
     m_scheduleSummaryLabel->setText(QString("%1 new games · %2 covered games · %3 new matchups to run · %4 covered matchups%5")
         .arg(newGames).arg(coveredGames).arg(scheduled).arg(covered).arg(blocked ? QString(" · %1 matchups blocked (%2 games)").arg(blocked).arg(blockedGames) : QString()));
-    m_scheduleSummaryLabel->setToolTip("<qt>New games is the sum of the Scheduled rows in Review Schedule; blocked games are listed separately. Covered games counts compatible saved games across the displayed modes, including partial coverage and games above the target. A matchup is one pair of models in one team size; covered matchups already meet the game target. Review Schedule combines modes with the same status for each pair and sums their game counts. Blocked means required checkpoint files are missing. Saved games can still contribute to Elo when no new games are needed.</qt>");
-    m_scheduleSummaryLabel->setToolTip(m_scheduleSummaryLabel->toolTip().chopped(5)
-        + "<br><br>" + CompatibilitySummary().toHtmlEscaped()
-        + "<br>Saved games must match the model checkpoints and mode. Historical compatibility markers do not restrict reuse. Results use the same Compatibility selection.</qt>");
+    m_scheduleSummaryLabel->setToolTip(
+        "<qt>New games is the sum of the Scheduled rows in Review Schedule; blocked games are listed separately. Covered games counts "
+        "compatible saved games across the displayed team sizes, including partial coverage and games above the target. A matchup is one pair "
+        "of models in one team size; covered matchups already meet the game target. Review Schedule combines team sizes with the same status "
+        "for each pair and sums their game counts. Blocked means required checkpoint files are missing. Saved games can still contribute "
+        "to MMR when no new games are needed.</qt>"
+    );
+    m_scheduleSummaryLabel->setToolTip(
+        m_scheduleSummaryLabel->toolTip().chopped(5) + "<br><br>" + CompatibilitySummary().toHtmlEscaped() +
+        "<br>Saved games must match the model checkpoints, game mode, and team size. Historical compatibility markers do not restrict reuse. Results use the same Compatibility selection.</qt>"
+    );
     if (incompatibleSavedGames > 0) {
         m_scheduleSummaryLabel->setText(m_scheduleSummaryLabel->text()
             + QString(" | %1 saved games excluded by Compatibility").arg(incompatibleSavedGames));
     }
 
-    if (!filter.modeMask) m_scheduleSummaryLabel->setText("Choose a game mode in Test Setup");
+    if (!filter.modeMask)
+        m_scheduleSummaryLabel->setText("Choose a team size in Test Setup");
     else if (rosterIndices.size() < 2) m_scheduleSummaryLabel->setText("Choose at least two participating models");
     else if (std::none_of(config.models.begin(), config.models.end(), [](const ModelBenchmarkModel& model) { return model.primary; }))
         m_scheduleSummaryLabel->setText("Choose at least one Target, or use Make all Target");

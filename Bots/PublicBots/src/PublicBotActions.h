@@ -5,7 +5,7 @@
 #include <array>
 #include <unordered_map>
 
-/** Replays Necto and Nexto's published per-tick kickoff control sequence. **/
+/** Replays Necto and Nexto's published per-tick kickoff control sequence. */
 class RecordedKickoffController
 {
 public:
@@ -31,7 +31,7 @@ private:
 	PlayerState& UpdateState(const RLGC::Player& player, const RLGC::GameState& state);
 };
 
-/** Necto's factorized discrete action parser with its recorded kickoff. **/
+/** Necto's factorized discrete action parser with its recorded kickoff. */
 class NectoAction final : public RLGC::ActionParser
 {
 public:
@@ -51,7 +51,7 @@ private:
 	RecordedKickoffController kickoff;
 };
 
-/** Nexto's 90-entry lookup-table parser with its recorded kickoff. **/
+/** Nexto's 90-entry lookup-table parser with its recorded kickoff. */
 class NextoAction final : public RLGC::ActionParser
 {
 public:
@@ -74,7 +74,7 @@ private:
 	RecordedKickoffController kickoff;
 };
 
-/** Element's factorized action parser and stateful speed-flip kickoff. **/
+/** Element's factorized action parser and stateful speed-flip kickoff. */
 class ElementAction final : public RLGC::ActionParser
 {
 public:

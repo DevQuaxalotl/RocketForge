@@ -43,6 +43,39 @@ TEST(PlayerDataEventReward, GetName_DistinctPerEvent)
 	ASSERT_TRUE(shot.GetName() != shotPass.GetName());
 }
 
+TEST(BoostReward, RespawningIsNotAPickup) {
+	struct Case {
+		const char* name;
+		float boostBefore, boostNow;
+		bool wasDemoed, pays;
+	};
+
+	const Case cases[] = {
+		{"pickup", 20, 32, false, true},
+		{"respawn", 0, 33.3f, true, false},
+		{"boost used", 40, 30, false, false},
+	};
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testCase.name);
+		RLGC::GameState state;
+		RLGC::Player before, now;
+		before.boost = testCase.boostBefore;
+		before.isDemoed = testCase.wasDemoed;
+		now.boost = testCase.boostNow;
+		now.prev = &before;
+		const bool isFinal = false;
+
+		RLGC::PickupBoostReward pickup;
+		EXPECT_EQ(pickup.GetReward(now, state, isFinal) > 0, testCase.pays);
+
+		RLGC::BoostReward boost;
+		float parts[2] = {};
+		boost.GetPartRewards(now, state, isFinal, parts);
+		EXPECT_EQ(parts[RLGC::BoostReward::EVENT] > 0, testCase.pays);
+	}
+}
+
 TEST(BoostReward, PartNamesAreStable)
 {
 	auto boost = std::make_shared<RLGC::BoostReward>();

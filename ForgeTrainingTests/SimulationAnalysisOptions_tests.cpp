@@ -6,8 +6,8 @@
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 
 #include <filesystem>
 #include <fstream>
@@ -43,7 +43,7 @@ namespace {
 		const fs::path modelsRoot = RocketForgeTests::TestTempDir(label) / "Agent" / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(ANALYSIS_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(ANALYSIS_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = ANALYSIS_AGENT;
 			agent->modelPath = modelsRoot;
@@ -59,8 +59,8 @@ namespace {
 		segment.buildName = ANALYSIS_BUILD;
 		segment.stageName = ANALYSIS_STAGE;
 
-		fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "100");
-		fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "300");
+		RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "100");
+		RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "300");
 		storage.SaveSegment(segment);
 
 		const fs::path segmentRoot = storage.SegmentRoot(segment.folderName);
@@ -118,16 +118,17 @@ TEST(SimulationAnalysisOptions, KeepsExistingValidation)
 	};
 
 	const Case cases[] = {
-		{ "two reset modes", { "--kickoff", "--wall-probe" } },
-		{ "reset mode and stage reset", { "--kickoff", "--stage-reset", "example-ball-chase" } },
-		{ "snapshot csv without a tick", { "--snapshot-csv", "trace.csv" } },
-		{ "replay filter without a snapshot", { "--snapshot-bot-index", "1" } },
-		{ "control replay input delay without a replay", { "--control-replay-input-delay-ticks", "3" } },
-		{ "control replay with a forced action",
-		  { "--snapshot-csv", "t.csv", "--snapshot-tick", "1", "--control-replay-csv", "t.csv", "--force-action", "2" } },
-		{ "zero episodes", { "--episodes", "0" } },
-		{ "team size out of range", { "--team-size", "4" } },
-		{ "non-numeric value", { "--max-ticks", "many" } },
+		{"two reset modes", {"--kickoff", "--wall-probe"}},
+		{"reset mode and stage reset", {"--kickoff", "--stage-reset", "example-ball-chase"}},
+		{"snapshot csv without a tick", {"--snapshot-csv", "trace.csv"}},
+		{"replay filter without a snapshot", {"--snapshot-bot-index", "1"}},
+		{"control replay input delay without a replay", {"--control-replay-input-delay-ticks", "3"}},
+		{"control replay with a forced action",
+		 {"--snapshot-csv", "t.csv", "--snapshot-tick", "1", "--control-replay-csv", "t.csv", "--force-action", "2"}},
+		{"zero episodes", {"--episodes", "0"}},
+		{"team size out of range", {"--stage-reset", "example-basic-score", "--team-size", "4"}},
+		{"team size without a stage reset", {"--team-size", "2"}},
+		{"non-numeric value", {"--max-ticks", "many"}},
 	};
 
 	for (const Case& testCase : cases) {

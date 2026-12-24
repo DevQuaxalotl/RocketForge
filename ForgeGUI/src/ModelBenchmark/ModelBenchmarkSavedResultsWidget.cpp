@@ -1,6 +1,9 @@
 #include "ModelBenchmarkSavedResultsWidget.h"
 #include "ModelBenchmarkResultTables.h"
 
+#include <ModelBenchmark/CheckpointFingerprint.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
+
 #include <QAbstractItemView>
 #include <QColor>
 #include <QComboBox>
@@ -397,9 +400,10 @@ ModelBenchmarkSavedResultsWidget::ModelBenchmarkSavedResultsWidget(QWidget* pare
     auto* coverageLayout = new QVBoxLayout(coveragePage);
     coverageLayout->setContentsMargins(0, 0, 0, 0);
     auto* coverageLegend = new QLabel(
-        "Cells show the row model's combined record. Green = direct games, gray = indirect Elo path, "
-        "red = disconnected, dimmed = excluded by the current Elo matchup filter.",
-        coveragePage);
+        "Cells show the row model's combined record. Green = direct games, gray = indirect MMR path, "
+        "red = disconnected, dimmed = excluded by the current MMR matchup filter.",
+        coveragePage
+    );
     coverageLegend->setWordWrap(true);
     coverageLayout->addWidget(coverageLegend);
     m_coverageTable = new QTableWidget(coveragePage);
@@ -412,10 +416,10 @@ ModelBenchmarkSavedResultsWidget::ModelBenchmarkSavedResultsWidget(QWidget* pare
     auto* statsLayout = new QVBoxLayout(statsPage);
     statsLayout->setContentsMargins(0, 0, 0, 0);
     auto* statsFilterLayout = new QHBoxLayout;
-    statsFilterLayout->addWidget(new QLabel("Mode:", statsPage));
+    statsFilterLayout->addWidget(new QLabel("Team size:", statsPage));
     m_statsModeCombo = new QComboBox(statsPage);
-    m_statsModeCombo->addItem("All Modes", 0);
-    m_statsModeCombo->setToolTip("Show all saved benchmark modes together or one team size at a time.");
+    m_statsModeCombo->addItem("All Team Sizes", 0);
+    m_statsModeCombo->setToolTip("Show all saved team sizes together or one at a time.");
     statsFilterLayout->addWidget(m_statsModeCombo);
     statsFilterLayout->addSpacing(8);
     statsFilterLayout->addWidget(new QLabel(
@@ -431,9 +435,10 @@ ModelBenchmarkSavedResultsWidget::ModelBenchmarkSavedResultsWidget(QWidget* pare
     const int breakdownTabIndex = m_resultTabs->addTab(m_breakdownTable, "Kickoff Breakdown");
     m_resultTabs->setTabToolTip(
         breakdownTabIndex,
-        "Overall Elo uses every scored game. Kickoff and post-kickoff Elo split those same games by goal time. "
-        "All three columns use the worst overall model's overall rating as zero, so timing Elo may be negative. "
-        "Timing estimates show their confidence range and sample count; N/A means the subset does not connect every selected model.");
+        "Overall MMR uses every scored game. Kickoff and post-kickoff MMR split those same games by goal time. "
+        "All three columns use the worst overall model's overall rating as zero, so timing MMR may be negative. "
+        "Timing estimates show their confidence range and sample count; N/A means the subset does not connect every selected model."
+    );
     m_resultTabs->addTab(m_pairwiseTable, "Pairwise Summary");
     m_resultTabs->addTab(statsPage, "Detailed Stats");
     m_resultTabs->addTab(coveragePage, "Match Coverage");
@@ -442,11 +447,29 @@ ModelBenchmarkSavedResultsWidget::ModelBenchmarkSavedResultsWidget(QWidget* pare
     m_resultTabs->setTabToolTip(m_resultTabs->indexOf(m_environmentCoverageTable),
         "Completed games per model and environment, including draws. Each game counts once in the total row and once for each participating model. Zeroes reveal gaps in simulator coverage.");
     m_resultTabs->addTab(m_detailsTable, "Details");
-    m_resultTabs->setTabToolTip(m_resultTabs->indexOf(m_rankingTable), "Compare model strength using the selected saved games. Higher Elo is stronger within this comparison; ranges show uncertainty. Hover over a heading for its definition.");
-    m_resultTabs->setTabToolTip(m_resultTabs->indexOf(m_pairwiseTable), "See each model's wins, losses, and draws against individual opponents, split by team size.");
-    m_resultTabs->setTabToolTip(m_resultTabs->indexOf(coveragePage), "<qt>See which models have played each other. Direct means saved games exist. Indirect means shared opponents link their Elo estimates. No path means a shared rating cannot be estimated. Hover over a cell to see the connection.</qt>");
-    m_resultTabs->setTabToolTip(m_resultTabs->indexOf(statsPage), "Extra gameplay measures from saved runs that recorded them, such as touches and boost use. They do not determine Elo. Hover over a column heading for its definition.");
-    m_resultTabs->setTabToolTip(m_resultTabs->indexOf(m_detailsTable), "See contributing run counts, dates, game totals, physics engines, and warnings about missing or incompatible saved data.");
+    m_resultTabs->setTabToolTip(
+        m_resultTabs->indexOf(m_rankingTable),
+        "Compare model strength using the selected saved games. Higher MMR is stronger within this comparison; ranges show uncertainty. "
+        "Hover over a heading for its definition."
+    );
+    m_resultTabs->setTabToolTip(
+        m_resultTabs->indexOf(m_pairwiseTable),
+        "See each model's wins, losses, and draws against individual opponents, split by team size."
+    );
+    m_resultTabs->setTabToolTip(
+        m_resultTabs->indexOf(coveragePage),
+        "<qt>See which models have played each other. Direct means saved games exist. Indirect means shared opponents link their MMR "
+        "estimates. No path means a shared rating cannot be estimated. Hover over a cell to see the connection.</qt>"
+    );
+    m_resultTabs->setTabToolTip(
+        m_resultTabs->indexOf(statsPage),
+        "Extra gameplay measures from saved runs that recorded them, such as touches and boost use. They do not determine MMR. Hover over "
+        "a column heading for its definition."
+    );
+    m_resultTabs->setTabToolTip(
+        m_resultTabs->indexOf(m_detailsTable),
+        "See contributing run counts, dates, game totals, physics engines, and warnings about missing or incompatible saved data."
+    );
     m_resultTabs->setMinimumHeight(160);
 
     auto* resultsSplitter = new QSplitter(Qt::Vertical, this);
@@ -814,6 +837,38 @@ bool ModelBenchmarkSavedResultsWidget::SaveRun(
         return false;
     }
 
+    std::set<qint64> replacements;
+    if (!ConfirmReplacements(models, notify, replacements))
+        return false;
+
+    QString error;
+
+    if (!m_library.SaveRun(runId, result, models, replacements, &error, settingsJson)) {
+        QMessageBox::critical(this, "Save Benchmark Results", error);
+        return false;
+    }
+
+    ShowSavedModels(models);
+
+    if (notify) {
+        const QString gameMode = QString::fromStdString(RocketForge::FormatGameModeName(result.gameMode));
+        QMessageBox::information(
+            this,
+            "Save Benchmark Results",
+            "The " + gameMode + " benchmark results were saved to the active library."
+        );
+    }
+
+    emit LibraryDataChanged();
+
+    return true;
+}
+
+bool ModelBenchmarkSavedResultsWidget::ConfirmReplacements(
+    const std::vector<ModelBenchmarkLibraryModel>& models,
+    bool ask,
+    std::set<qint64>& replacements
+) {
     QString error;
     const std::vector<ModelBenchmarkLibraryConflict> conflicts = m_library.FindConflicts(models, &error);
     if (!error.isEmpty()) {
@@ -821,9 +876,10 @@ bool ModelBenchmarkSavedResultsWidget::SaveRun(
         return false;
     }
 
-    std::set<qint64> replacements;
+    if (!ask)
+        return true;
+
     for (const ModelBenchmarkLibraryConflict& conflict : conflicts) {
-        if (!notify) continue;
         for (const ModelBenchmarkLibraryModel& existing : conflict.existing) {
             QMessageBox box(QMessageBox::Warning, "Changed Model Checkpoint",
                 QString("%1 has the same logical version as a saved model but different weights.\n\n"
@@ -848,11 +904,10 @@ bool ModelBenchmarkSavedResultsWidget::SaveRun(
         }
     }
 
-    if (!m_library.SaveRun(runId, result, models, replacements, &error, settingsJson)) {
-        QMessageBox::critical(this, "Save Benchmark Results", error);
-        return false;
-    }
+    return true;
+}
 
+void ModelBenchmarkSavedResultsWidget::ShowSavedModels(const std::vector<ModelBenchmarkLibraryModel>& models) {
     EndLiveComparison();
     RefreshModels();
     for (int index = 0; index < (int)models.size(); ++index) {
@@ -873,10 +928,6 @@ bool ModelBenchmarkSavedResultsWidget::SaveRun(
     }
 
     RefreshSelectionTables();
-    if (notify) QMessageBox::information(this, "Save Benchmark Results", "Benchmark results were saved to the active library.");
-    emit LibraryDataChanged();
-
-    return true;
 }
 
 void ModelBenchmarkSavedResultsWidget::ImportExcel()
@@ -900,6 +951,17 @@ void ModelBenchmarkSavedResultsWidget::ImportExcel()
         QMessageBox::critical(this, "Import Excel Benchmark", error);
         return;
     }
+
+    if (imported.hasSourceRuns && imported.runs.empty()) {
+        QMessageBox::information(
+            this,
+            "Import Excel Benchmark",
+            "This workbook was exported while its benchmark was still running, so it has no saved games to import.\n\n"
+            "Export it again once the benchmark has finished."
+        );
+        return;
+    }
+
     if (!imported.warnings.isEmpty()) {
         const auto response = QMessageBox::warning(
             this,
@@ -910,7 +972,35 @@ void ModelBenchmarkSavedResultsWidget::ImportExcel()
         if (response != QMessageBox::Yes)
             return;
     }
-    SaveRun(imported.runId, imported.result, imported.models);
+
+    if (!imported.hasSourceRuns) {
+        SaveRun(imported.runId, imported.result, imported.models);
+        return;
+    }
+
+    const bool ask = true;
+    std::set<qint64> replacements;
+    if (!ConfirmReplacements(imported.models, ask, replacements))
+        return;
+
+    ModelBenchmarkImportCounts counts;
+
+    if (!m_library.ImportRuns(imported, replacements, counts, &error)) {
+        QMessageBox::critical(this, "Import Excel Benchmark", error);
+        return;
+    }
+
+    ShowSavedModels(imported.models);
+
+    const QString known =
+        counts.knownGames > 0 ? QString("\n%1 more were already in it, so they weren't added again.").arg(counts.knownGames) : QString();
+    QMessageBox::information(
+        this,
+        "Import Excel Benchmark",
+        QString("Added %1 games to the active library.").arg(counts.addedGames) + known
+    );
+
+    emit LibraryDataChanged();
 }
 
 void ModelBenchmarkSavedResultsWidget::RefreshModels()
@@ -992,15 +1082,18 @@ void ModelBenchmarkSavedResultsWidget::ApplyKnownModels(
                 && !known.fingerprint.isEmpty()
                 && savedModel.fingerprint == known.fingerprint;
         });
-        if (exactSnapshotSaved) {
-            for (ModelBenchmarkLibraryModel& row : m_rows) {
-                if (row.logicalKey == known.logicalKey && row.fingerprint == known.fingerprint) {
-                    row.availableLocally = true;
-                    if (row.branchName.isEmpty())
-                        row.branchName = known.branchName;
-                }
+
+        for (ModelBenchmarkLibraryModel& row : m_rows) {
+            // The checkpoint is on this PC whichever agent setup it was benchmarked with.
+            if (row.logicalKey == known.logicalKey && !known.fingerprint.isEmpty() &&
+                CheckpointOfModelFingerprint(row.fingerprint.toStdString()) == known.fingerprint.toStdString()) {
+                row.availableLocally = true;
+                if (row.branchName.isEmpty())
+                    row.branchName = known.branchName;
             }
-        } else {
+        }
+
+        if (!exactSnapshotSaved) {
             known.id = -1;
             m_rows.push_back(std::move(known));
         }
@@ -1018,6 +1111,9 @@ void ModelBenchmarkSavedResultsWidget::StartFingerprintVerification(const std::v
             m_fingerprintCancellation->store(true);
         return;
     }
+
+    if (saved.empty() || m_knownModels.empty())
+        return;
 
     auto task = std::make_shared<FingerprintTask>();
     task->requestId = m_fingerprintRequestId;
@@ -1052,7 +1148,7 @@ void ModelBenchmarkSavedResultsWidget::StartFingerprintVerification(const std::v
 
         if (m_fingerprintRefreshPending) {
             m_fingerprintRefreshPending = false;
-            QTimer::singleShot(0, this, [this]() { RefreshModels(); });
+            RefreshModels();
             return;
         }
         if (task->requestId != m_fingerprintRequestId || task->cancelled->load())
@@ -1137,7 +1233,7 @@ void ModelBenchmarkSavedResultsWidget::PopulateModelTable()
         const bool saved = model.id >= 0;
         const QString snapshot = model.latestTimesteps > 0
             ? QString::number(model.latestTimesteps) + " TS"
-            : (model.fingerprintVerified ? model.fingerprint.left(10) : "Unverified");
+            : (model.fingerprintVerified ? ModelBenchmarkShortFingerprint(model.fingerprint) : "Unverified");
         const QStringList values = {
             model.displayName,
             model.agentName,
@@ -1421,13 +1517,15 @@ void ModelBenchmarkSavedResultsWidget::SetEmptyResults(const QString& message)
     m_staleResultTables.clear();
     m_displayedCoverageGames.clear();
     m_displayedEnvironments.clear();
+    m_displayedModels.clear();
+    m_displayedSourceRuns.clear();
     m_environmentSummaryLabel->clear();
     m_displayedPrimaryFlags.clear();
     m_exportButton->setEnabled(false);
     {
         QSignalBlocker blocker(m_statsModeCombo);
         m_statsModeCombo->clear();
-        m_statsModeCombo->addItem("All Modes", 0);
+        m_statsModeCombo->addItem("All Team Sizes", 0);
     }
     for (QTableWidget* table : { m_rankingTable, m_breakdownTable, m_pairwiseTable,
              m_coverageTable, m_statsTable, m_environmentCoverageTable })
@@ -1441,7 +1539,7 @@ void ModelBenchmarkSavedResultsWidget::SetEmptyResults(const QString& message)
 void ModelBenchmarkSavedResultsWidget::PopulateResults(const ModelBenchmarkLibraryAggregate& aggregate)
 {
     if (aggregate.contributingRuns == 0 && aggregate.liveGames == 0) {
-        SetEmptyResults("No games match the shown models, modes, and Compatibility selection in Test Setup.");
+        SetEmptyResults("No games match the selected game mode, shown models, team sizes, and Compatibility selection in Test Setup.");
         return;
     }
 
@@ -1449,6 +1547,8 @@ void ModelBenchmarkSavedResultsWidget::PopulateResults(const ModelBenchmarkLibra
     m_displayedResult = result;
     m_displayedCoverageGames = aggregate.coverageGames;
     m_displayedEnvironments = aggregate.environments;
+    m_displayedModels = aggregate.models;
+    m_displayedSourceRuns = aggregate.sourceRuns;
     PopulateEnvironmentCoverage(aggregate);
     m_hasDisplayedResult = aggregate.contributingRuns > 0 || aggregate.liveGames > 0;
     m_exportButton->setEnabled(m_hasDisplayedResult);
@@ -1461,7 +1561,7 @@ void ModelBenchmarkSavedResultsWidget::PopulateResults(const ModelBenchmarkLibra
     {
         QSignalBlocker blocker(m_statsModeCombo);
         m_statsModeCombo->clear();
-        m_statsModeCombo->addItem("All Modes", 0);
+        m_statsModeCombo->addItem("All Team Sizes", 0);
         if (result.has1v1)
             m_statsModeCombo->addItem("1v1", 1);
         if (result.has2v2)
@@ -1476,7 +1576,7 @@ void ModelBenchmarkSavedResultsWidget::PopulateResults(const ModelBenchmarkLibra
 
     // Only legacy records carry an integration build, so newer ones omit that row.
     const bool showIntegration = !result.integrationRevision.empty();
-    const int fixedRows = showIntegration ? 10 : 9;
+    const int fixedRows = showIntegration ? 11 : 10;
     const int detailRows = fixedRows + aggregate.warnings.size();
     PrepareTable(m_detailsTable, { "Field", "Value" }, detailRows);
     m_detailsTable->setItem(0, 0, ReadOnly("Contributing Runs"));
@@ -1501,9 +1601,11 @@ void ModelBenchmarkSavedResultsWidget::PopulateResults(const ModelBenchmarkLibra
     m_detailsTable->setItem(8, 1, ReadOnly(result.predictionConfigurationJson.empty()
         ? "Unrecorded"
         : QString::fromStdString(result.predictionConfigurationJson)));
+    m_detailsTable->setItem(9, 0, ReadOnly("Game Mode"));
+    m_detailsTable->setItem(9, 1, ReadOnly(QString::fromStdString(RocketForge::FormatGameModeName(result.gameMode))));
     if (showIntegration) {
-        m_detailsTable->setItem(9, 0, ReadOnly("Integration Source Revision"));
-        m_detailsTable->setItem(9, 1, ReadOnly(QString::fromStdString(result.integrationRevision)));
+        m_detailsTable->setItem(10, 0, ReadOnly("Integration Source Revision"));
+        m_detailsTable->setItem(10, 1, ReadOnly(QString::fromStdString(result.integrationRevision)));
     }
     for (int i = 0; i < aggregate.warnings.size(); ++i) {
         m_detailsTable->setItem(i + fixedRows, 0, ReadOnly("Warning"));
@@ -1572,7 +1674,7 @@ void ModelBenchmarkSavedResultsWidget::PopulateCoverageTable()
         }
     }
 
-    // Elo can travel through rated outcomes only. Secondary-versus-secondary games remain visible,
+    // MMR can travel through rated outcomes only. Secondary-versus-secondary games remain visible,
     // but Primary filtering deliberately removes those edges from the displayed rating graph.
     std::vector<std::vector<int>> ratingAdjacency(modelCount);
     for (int a = 0; a < modelCount; ++a) {
@@ -1606,7 +1708,7 @@ void ModelBenchmarkSavedResultsWidget::PopulateCoverageTable()
     auto appendPaths = [&](QString& tooltip, const std::vector<std::vector<int>>& paths) {
         if (paths.empty())
             return;
-        tooltip += paths.size() == 1 ? "\nIndirect Elo path:\n" : "\nShortest indirect Elo paths:\n";
+        tooltip += paths.size() == 1 ? "\nIndirect MMR path:\n" : "\nShortest indirect MMR paths:\n";
         for (const std::vector<int>& path : paths)
             tooltip += "  " + FormatCoveragePath(modelNames, path) + "\n";
         tooltip.chop(1);
@@ -1650,9 +1752,11 @@ void ModelBenchmarkSavedResultsWidget::PopulateCoverageTable()
                     tooltip = QString("No direct saved results for %1 against %2.")
                         .arg(modelNames[row], modelNames[column]);
                 }
-                tooltip += "\nNeither model is Primary, so their direct matchup is excluded from the displayed results and Elo calculation.";
+
+                tooltip +=
+                    "\nNeither model is Primary, so their direct matchup is excluded from the displayed results and MMR calculation.";
                 if (!paths.empty()) {
-                    tooltip += " Their displayed Elo values are still linked through other games allowed by the current filter.";
+                    tooltip += " Their displayed MMR values are still linked through other games allowed by the current filter.";
                     appendPaths(tooltip, paths);
                 }
                 item->setToolTip("<qt>" + tooltip.toHtmlEscaped().replace("\n", "<br>") + "</qt>");
@@ -1666,9 +1770,9 @@ void ModelBenchmarkSavedResultsWidget::PopulateCoverageTable()
                     .arg(modelNames[row], modelNames[column])
                     .arg(record.wins).arg(record.losses).arg(record.noResults).arg(gameCount);
                 if (record.wins + record.losses > 0) {
-                    tooltip += "\nThis matchup contributes directly to the displayed Elo calculation.";
+                    tooltip += "\nThis matchup contributes directly to the displayed MMR calculation.";
                 } else {
-                    tooltip += "\nThese are real direct games, but no-results do not provide an Elo comparison.";
+                    tooltip += "\nThese are real direct games, but no-results do not provide an MMR comparison.";
                     if (!paths.empty()) {
                         tooltip += " The models are instead linked through rated games.";
                         appendPaths(tooltip, paths);
@@ -1680,16 +1784,17 @@ void ModelBenchmarkSavedResultsWidget::PopulateCoverageTable()
                 item->setBackground(indirectColor);
                 item->setText(QString("Indirect\n%1 hop%2")
                     .arg(hops).arg(hops == 1 ? "" : "s"));
-                QString tooltip = QString("No direct saved results for %1 against %2. Their Elo comparison is inferred through other rated matchups.")
-                    .arg(modelNames[row], modelNames[column]);
+                QString tooltip =
+                    QString("No direct saved results for %1 against %2. Their MMR comparison is inferred through other rated matchups.")
+                        .arg(modelNames[row], modelNames[column]);
                 appendPaths(tooltip, paths);
                 item->setToolTip("<qt>" + tooltip.toHtmlEscaped().replace("\n", "<br>") + "</qt>");
             } else {
                 item->setBackground(disconnectedColor);
                 item->setText("No path");
                 item->setToolTip(QString("<qt>No direct saved results or indirect rated path connects %1 and %2. "
-                    "A shared Elo comparison is unavailable for this selection.</qt>")
-                    .arg(modelNames[row].toHtmlEscaped(), modelNames[column].toHtmlEscaped()));
+                                         "A shared MMR comparison is unavailable for this selection.</qt>")
+                                     .arg(modelNames[row].toHtmlEscaped(), modelNames[column].toHtmlEscaped()));
             }
             m_coverageTable->setItem(row, column, item);
         }
@@ -1697,7 +1802,7 @@ void ModelBenchmarkSavedResultsWidget::PopulateCoverageTable()
 
     for (int modelIndex = 0; modelIndex < modelCount; ++modelIndex) {
         const QString primaryDescription = m_workspaceMode
-            ? "Saved games against any included model contribute to combined results and Elo."
+            ? "Saved games against any included model contribute to combined results and MMR."
             : (isPrimary(modelIndex) ? "Primary model" : "Non-primary model");
         m_coverageTable->horizontalHeaderItem(modelIndex)->setToolTip(
             modelNames[modelIndex] + " — " + primaryDescription);
@@ -1769,7 +1874,7 @@ void ModelBenchmarkSavedResultsWidget::SetWorkspaceSelection(
         m_pooledModelIds.insert(model.modelId);
         m_includedByModelId[model.modelId] = true;
 
-        // Workspace membership alone controls Elo; roles only schedule new games.
+        // Workspace membership alone controls MMR; roles only schedule new games.
         m_primaryByModelId[model.modelId] = m_workspaceMode || model.primary;
     }
 
@@ -1784,6 +1889,8 @@ void ModelBenchmarkSavedResultsWidget::ExportDisplayedResults()
     ModelBenchmarkLibraryAggregate aggregate;
     aggregate.result = m_displayedResult;
     aggregate.environments = m_displayedEnvironments;
+    aggregate.models = m_displayedModels;
+    aggregate.sourceRuns = m_displayedSourceRuns;
     emit ExportRequested(std::move(aggregate));
 }
 
@@ -1852,9 +1959,18 @@ void ModelBenchmarkSavedResultsWidget::PopulateEnvironmentCoverage(const ModelBe
         counts << QString("%1: %2 games").arg(simulator).arg(games);
 
     const bool mixed = ModelBenchmarkHasMixedEnvironments(aggregate);
-    m_environmentSummaryLabel->setText((mixed ? "Mixed environments — " : "") + counts.join("; ")
-        + (mixed ? ". Pooled Elo reflects this mix; unequal coverage can affect rankings."
-            : aggregate.result.evaluationIdentity.empty() ? ". Exact build and settings unrecorded." : ""));
+    QStringList sentences;
+
+    if (!counts.isEmpty())
+        sentences << (mixed ? "Mixed environments — " : "") + counts.join("; ");
+
+    if (mixed)
+        sentences << "Pooled MMR reflects this mix; unequal coverage can affect rankings";
+    else if (aggregate.result.evaluationIdentity.empty())
+        sentences << "Exact build and settings unrecorded";
+
+    // The sentences carry no period, so a summary with no game counts doesn't start with a stray ". ".
+    m_environmentSummaryLabel->setText(sentences.isEmpty() ? QString() : sentences.join(". ") + ".");
 
     PrepareTable(m_environmentCoverageTable, headers, (int)aggregate.result.modelNames.size() + 1);
     m_environmentCoverageTable->setItem(0, 0, ReadOnly("Completed games"));

@@ -4,8 +4,11 @@
 
 #include <RocketSim/Includes.h>
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace RocketSim;
@@ -51,7 +54,7 @@ namespace {
 		ExpectVecNear(actual.up, expected.up, tolerance);
 	}
 
-	/** Places a car driving at full throttle into a resting ball 400 uu ahead of it. **/
+	/** Places a car driving at full throttle into a resting ball 400 uu ahead of it. */
 	Car* SetUpTouch(Arena& arena) {
 		Car* car = arena.AddCar(Team::BLUE);
 		car->SetState(MakeGroundedCar(Vec(0, -400, 17), Vec(0, 1, 0), Vec(0, 1500, 0)));
@@ -60,7 +63,7 @@ namespace {
 		return car;
 	}
 
-	/** A charged ball dropping fast onto Orange's half, which it is allowed to damage. **/
+	/** A charged ball dropping fast onto Orange's half, which it is allowed to damage. */
 	BallState MakeChargedDropshotBall() {
 		BallState ball = MakeBall(Vec(0, 2500, 400), Vec(0, 0, -2500));
 		ball.dsInfo.chargeLevel = 2;
@@ -84,7 +87,7 @@ namespace {
 		return tiles;
 	}
 
-	/** Steps one tick at a time until the first bump event or `maxTicks`. **/
+	/** Steps one tick at a time until the first bump event or `maxTicks`. */
 	std::vector<BumpEvent> DriveIntoVictim(Arena& arena, float speed, int maxTicks) {
 		Car* bumper = arena.AddCar(Team::BLUE);
 		Car* victim = arena.AddCar(Team::ORANGE);
@@ -119,6 +122,9 @@ protected:
 		return std::unique_ptr<Arena>(Arena::Create(mode, config));
 	}
 };
+
+/** What only an engine with Dropshot is asked to do. */
+class DropshotConformance : public SimConformance {};
 
 TEST_P(SimConformance, CarIdsAreSequentialInAddOrder) {
 	std::unique_ptr<Arena> arena = Make();
@@ -266,6 +272,54 @@ TEST_P(SimConformance, GoalIsDetected) {
 	EXPECT_TRUE(arena->IsBallScored());
 }
 
+TEST_P(SimConformance, StepRemembersAGoalTheBallCameBackOutOf) {
+	const BallState shot = MakeBall(Vec(0, 4900, 300), Vec(0, 4000, 0));
+	const int stepTicks = 240;
+
+	// The same shot one tick at a time says when the ball was in the goal.
+	std::unique_ptr<Arena> reference = Make();
+	reference->ball->SetState(shot);
+	uint64_t lastTickInGoal = 0;
+
+	for (int tick = 0; tick < stepTicks; tick++) {
+		reference->Step(1);
+		if (reference->IsBallScored())
+			lastTickInGoal = reference->tickCount;
+	}
+
+	ASSERT_GT(lastTickInGoal, 0u);
+	if (reference->IsBallScored())
+		GTEST_SKIP() << "This engine ends play at the goal, so the ball never comes back out";
+
+	std::unique_ptr<Arena> arena = Make();
+	arena->ball->SetState(shot);
+	GameEventTracker tracker;
+	int goals = 0;
+	tracker.SetGoalCallback([&](Arena*, Car*, Car*, void*) { goals++; });
+	Car* shooter = arena->AddCar(Team::BLUE);
+	CarState touched = shooter->GetState();
+	touched.ballHitInfo.isValid = true;
+	touched.ballHitInfo.tickCountWhenHit = arena->tickCount;
+	shooter->SetState(touched);
+	tracker.Update(arena.get());
+
+	arena->Step(stepTicks);
+	EXPECT_FALSE(arena->IsBallScored());
+	EXPECT_TRUE(arena->WasBallScoredSince(0));
+	EXPECT_TRUE(arena->WasBallScoredSince(lastTickInGoal - 1));
+	EXPECT_FALSE(arena->WasBallScoredSince(lastTickInGoal));
+
+	tracker.Update(arena.get());
+	EXPECT_EQ(goals, 1);
+
+	// A clone knows of the goal too, and setting the ball forgets it.
+	std::unique_ptr<Arena> clone(arena->Clone());
+	EXPECT_TRUE(clone->WasBallScoredSince(0));
+
+	arena->ball->SetState(MakeBall(Vec(0, 0, 500), Vec()));
+	EXPECT_FALSE(arena->WasBallScoredSince(0));
+}
+
 TEST_P(SimConformance, SeededKickoffIsDeterministic) {
 	// One car per team: v2 hands same-team cars their kickoff spots in pointer-hash order.
 	std::unique_ptr<Arena> first = Make();
@@ -407,7 +461,7 @@ TEST_P(SimConformance, ReusedArenaSetStateMatchesFreshArena) {
 	ExpectVecNear(reusedState.vel, freshState.vel, 1.f);
 }
 
-TEST_P(SimConformance, DamageTickSurvivesStepsAndTickRewrites) {
+TEST_P(DropshotConformance, DamageTickSurvivesStepsAndTickRewrites) {
 	std::unique_ptr<Arena> arena = Make();
 	arena->Step(10);
 	arena->tickCount = 1000;
@@ -468,7 +522,7 @@ TEST(V3Backend, DamageTickTranslationEdges) {
 	EXPECT_FALSE(arena->ball->GetState().dsInfo.hasDamaged);
 }
 
-TEST_P(SimConformance, DropshotTilesRoundTrip) {
+TEST_P(DropshotConformance, DropshotTilesRoundTrip) {
 	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
 	std::unique_ptr<Arena> arena = Make(GameMode::DROPSHOT);
 
@@ -488,7 +542,7 @@ TEST_P(SimConformance, DropshotTilesRoundTrip) {
 			EXPECT_EQ(read.states[team][tile].damageState, tiles.states[team][tile].damageState) << team << "/" << tile;
 }
 
-TEST_P(SimConformance, ChargedBallDamagesTiles) {
+TEST_P(DropshotConformance, ChargedBallDamagesTiles) {
 	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
 	std::unique_ptr<Arena> arena = Make(GameMode::DROPSHOT);
 	arena->ball->SetState(MakeChargedDropshotBall());
@@ -501,7 +555,7 @@ TEST_P(SimConformance, ChargedBallDamagesTiles) {
 	EXPECT_TRUE(arena->ball->GetState().dsInfo.hasDamaged);
 }
 
-TEST_P(SimConformance, BallScoresThroughBrokenTiles) {
+TEST_P(DropshotConformance, BallScoresThroughBrokenTiles) {
 	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
 	std::unique_ptr<Arena> arena = Make(GameMode::DROPSHOT);
 	arena->SetDropshotTilesState(AllTiles(DropshotTileState::STATE_BROKEN));
@@ -513,7 +567,7 @@ TEST_P(SimConformance, BallScoresThroughBrokenTiles) {
 	EXPECT_TRUE(arena->IsBallScored());
 }
 
-TEST_P(SimConformance, PredictionSeesBrokenTiles) {
+TEST_P(DropshotConformance, PredictionSeesBrokenTiles) {
 	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
 	std::unique_ptr<Arena> arena = Make(GameMode::DROPSHOT);
 	arena->ball->SetState(MakeBall(Vec(0, 2500, 400), Vec(0, 0, -1000)));
@@ -526,5 +580,200 @@ TEST_P(SimConformance, PredictionSeesBrokenTiles) {
 	EXPECT_LT(overBrokenTiles.pos.z, 0);
 }
 
-INSTANTIATE_TEST_SUITE_P(Engines, SimConformance, ::testing::Values(EngineId::V2, EngineId::V3),
-	[](const auto& info) { return info.param == EngineId::V2 ? "V2" : "V3"; });
+TEST_P(DropshotConformance, ExtendedPredictionKeepsTheTilesItsBallBroke) {
+	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
+	BallState ball = MakeChargedDropshotBall();
+	ball.pos.z = 1500;
+	const DropshotTilesState damagedFloor = AllTiles(DropshotTileState::STATE_DAMAGED);
+
+	// The ball breaks the floor below it, bounces, and falls through its own hole.
+	std::unique_ptr<Arena> stepped = Make(GameMode::DROPSHOT);
+	stepped->SetDropshotTilesState(damagedFloor);
+	stepped->ball->SetState(ball);
+	std::vector<BallState> path = {ball};
+	int breakTick = 0, fallTick = 0;
+	const int maxTicks = 1200;
+
+	while (fallTick == 0 && stepped->tickCount < maxTicks) {
+		stepped->Step(1);
+		path.push_back(stepped->ball->GetState());
+
+		if (breakTick == 0 && path.back().dsInfo.hasDamaged)
+			breakTick = static_cast<int>(stepped->tickCount);
+
+		if (path.back().pos.z < 0)
+			fallTick = static_cast<int>(stepped->tickCount);
+	}
+
+	const int margin = 10;
+	ASSERT_GT(breakTick, 2 * margin);
+	ASSERT_GT(fallTick, breakTick);
+
+	// The first prediction ends between the break and the fall, so later ticks extend it across the fall
+	// while the match's own floor is still whole.
+	std::unique_ptr<Arena> arena = Make(GameMode::DROPSHOT);
+	arena->SetDropshotTilesState(damagedFloor);
+	arena->ball->SetState(ball);
+	const int predictedTicks = fallTick - margin;
+	const float seconds = (predictedTicks + 0.5f) * arena->tickTime;
+	const int extensions = 2 * margin;
+
+	for (int tick = 0; tick < extensions; tick++) {
+		arena->GetFutureBallState(seconds);
+		arena->Step(1);
+	}
+
+	// A prediction's first tick is the ball as it is, so its farthest one is one tick short of its length.
+	const int farthestTick = extensions + predictedTicks - 1;
+
+	while (stepped->tickCount < static_cast<uint64_t>(farthestTick)) {
+		stepped->Step(1);
+		path.push_back(stepped->ball->GetState());
+	}
+
+	EXPECT_LT(path.back().pos.z, 0);
+	EXPECT_TRUE(arena->GetFutureBallState(seconds).Matches(path[farthestTick]));
+}
+
+TEST_P(SimConformance, OverlappingCarSpawnStaysFinite) {
+	// Two stationary cars about 29 uu apart, well inside each other's hitboxes.
+	// These exact values come from a training arena where RocketSim v3 0.2 turned both cars' state into NaN.
+	const Vec forward(1.19249e-08f, -1, 0);
+	const Vec firstPos(177.046f, 4212.06f, 17);
+	const Vec secondPos(159.443f, 4189.31f, 17);
+	const int ticks = 8;
+
+	std::unique_ptr<Arena> arena = Make();
+	Car* first = arena->AddCar(Team::BLUE);
+	Car* second = arena->AddCar(Team::BLUE);
+	first->SetState(MakeGroundedCar(firstPos, forward, Vec()));
+	second->SetState(MakeGroundedCar(secondPos, forward, Vec()));
+	arena->Step(ticks);
+
+	for (Car* car : {first, second}) {
+		const CarState state = car->GetState();
+		EXPECT_TRUE(std::isfinite(state.pos.x) && std::isfinite(state.vel.x) && std::isfinite(state.rotMat.forward.x));
+	}
+}
+
+TEST_P(DropshotConformance, DropshotKickoffLaunchesTheBall) {
+	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
+	constexpr int MAX_TICKS = 4 * 120;
+	// A resting Dropshot ball sits near z = 93; the launch lifts it to about 820.
+	constexpr float LAUNCHED_HEIGHT = 500;
+
+	std::unique_ptr<Arena> arena = Make(GameMode::DROPSHOT);
+	arena->AddCar(Team::BLUE);
+	arena->AddCar(Team::ORANGE);
+	arena->ResetToRandomKickoff();
+
+	float maxBallZ = 0;
+	for (int tick = 0; tick < MAX_TICKS && maxBallZ < LAUNCHED_HEIGHT; tick++) {
+		arena->Step(1);
+		maxBallZ = std::max(maxBallZ, arena->ball->GetState().pos.z);
+	}
+
+	EXPECT_GE(maxBallZ, LAUNCHED_HEIGHT);
+}
+
+TEST_P(DropshotConformance, DropshotEventTrackingSkipsShotsItCantPredict) {
+	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
+	std::unique_ptr<Arena> arena = Make(GameMode::DROPSHOT);
+	arena->AddCar(Team::BLUE);
+	arena->AddCar(Team::ORANGE);
+	arena->ResetToRandomKickoff();
+	ASSERT_FALSE(arena->CanPredictGoals());
+
+	// Fast enough toward orange's floor that Soccar would check it as a shot.
+	GameEventTracker tracker;
+	BallState ball = arena->ball->GetState();
+	ball.pos = Vec(0, 0, 500);
+	ball.vel = Vec(0, 2 * tracker.config.shotMinSpeed, 0);
+	arena->ball->SetState(ball);
+	int shots = 0;
+	tracker.SetShotCallback([&](Arena*, Car*, Car*, void*) { shots++; });
+
+	const int ticks = 30;
+
+	for (int tick = 0; tick < ticks; tick++) {
+		arena->Step(1);
+		ASSERT_NO_THROW(tracker.Update(arena.get()));
+	}
+
+	EXPECT_EQ(shots, 0);
+}
+
+TEST_P(SimConformance, HoopsGoalPredictionReportsScoredHoopTeam) {
+	ROCKETFORGE_REQUIRE_HOOPS_MESHES();
+	std::unique_ptr<Arena> arena = Make(GameMode::HOOPS);
+	ASSERT_TRUE(arena->CanPredictGoals());
+
+	struct Case {
+		const char* label;
+		Vec pos;
+		Vec vel;
+		bool expectedGoingIn;
+		Team expectedGoalTeam;
+	};
+
+	const Case cases[] = {
+		{"blue high drop", Vec(0, -2500, 1000), Vec(0, -460, 0), true, Team::BLUE},
+		{"orange high drop", Vec(0, 2500, 1000), Vec(0, 460, 0), true, Team::ORANGE},
+		{"blue rising arc", Vec(0, -1500, 200), Vec(0, -510, 1100), true, Team::BLUE},
+		{"orange rising arc", Vec(0, 1500, 200), Vec(0, 510, 1100), true, Team::ORANGE},
+		{"blue backboard bounce", Vec(0, -2500, 1000), Vec(0, -1000, 0), true, Team::BLUE},
+		{"orange backboard bounce", Vec(0, 2500, 1000), Vec(0, 1000, 0), true, Team::ORANGE},
+		{"blue falling inside hoop", Vec(0, -3078, 350), Vec(0, 0, -200), true, Team::BLUE},
+		{"orange falling inside hoop", Vec(0, 3078, 350), Vec(0, 0, -200), true, Team::ORANGE},
+		{"blue low inside hoop", Vec(0, -3078, 300), Vec(0, 0, 50), true, Team::BLUE},
+		{"orange low inside hoop", Vec(0, 3078, 300), Vec(0, 0, 50), true, Team::ORANGE},
+		{"midfield miss", Vec(0, 0, 800), Vec(0, 0, 0), false, Team::BLUE},
+	};
+
+	const float maxTime = 2.f;
+	const float extraMargin = 0.f;
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testCase.label);
+		arena->ball->SetState(MakeBall(testCase.pos, testCase.vel));
+
+		// Seed with the opposite team so a path that leaves goalTeamOut unwritten is caught.
+		Team goalTeam = testCase.expectedGoalTeam == Team::BLUE ? Team::ORANGE : Team::BLUE;
+		const bool goingIn = arena->IsBallProbablyGoingIn(maxTime, extraMargin, &goalTeam);
+
+		ASSERT_EQ(goingIn, testCase.expectedGoingIn);
+		if (testCase.expectedGoingIn)
+			EXPECT_EQ(goalTeam, testCase.expectedGoalTeam);
+	}
+}
+
+namespace {
+	std::string EngineTestName(const ::testing::TestParamInfo<EngineId>& info) {
+		switch (info.param) {
+		case EngineId::V2:
+			return "V2";
+		case EngineId::V3:
+			return "V3";
+		default:
+			return "Engine" + std::to_string(static_cast<int>(info.param));
+		}
+	}
+}
+
+INSTANTIATE_TEST_SUITE_P(Engines, SimConformance, ::testing::Values(EngineId::V2, EngineId::V3), EngineTestName);
+INSTANTIATE_TEST_SUITE_P(Engines, DropshotConformance, ::testing::Values(EngineId::V2, EngineId::V3), EngineTestName);
+
+// Engines added with rocketforge_add_sim_engine(... CONFORMANCE_ID <id>) run the same tests the stock engines do.
+#ifdef ROCKETFORGE_CONFORMANCE_ENGINE_IDS
+namespace {
+	std::vector<EngineId> AddedEngines() {
+		std::vector<EngineId> engines;
+		for (int id : {ROCKETFORGE_CONFORMANCE_ENGINE_IDS})
+			engines.push_back(static_cast<EngineId>(id));
+
+		return engines;
+	}
+}
+
+INSTANTIATE_TEST_SUITE_P(AddedEngines, SimConformance, ::testing::ValuesIn(AddedEngines()), EngineTestName);
+#endif

@@ -164,28 +164,17 @@ void RewardVisualizerWidget::UpdateSnapshot(const ForgeDebug::RewardDebugSnapsho
             row.decayAlpha      = 1.0f;
             row.absSum          = rd.episodeAbsWeightedSum;
 
+            // An event stays on screen while it fades, even if the snapshot of the frame it fired on was dropped.
             if (rd.category == RLGC::RewardCategory::EVENT) {
-                if (rd.eventDecayValue > 0.f) {
-                    if (rd.eventFiredThisFrame)
-                        _heldEventValues[rd.name] = { rd.normalizedValue, rd.weightedValue };
-                    auto held = _heldEventValues.find(rd.name);
-                    if (held != _heldEventValues.end()) {
-                        row.displayNorm     = held->second.norm;
-                        row.displayWeighted = held->second.weighted;
-                    }
-                    row.decayAlpha = rd.eventDecayValue;
-                } else {
-                    _heldEventValues.erase(rd.name);
-                    row.displayNorm = 0.f; row.displayWeighted = 0.f; row.decayAlpha = 0.f;
-                }
+                row.displayNorm = rd.lastEventNormalizedValue;
+                row.displayWeighted = rd.lastEventWeightedValue;
+                row.decayAlpha = rd.eventDecayValue;
             }
 
             _rewardTrends.Record(rd.name, snapshot.gameTimeSeconds, row.displayWeighted);
             const ForgeGUI::TrendReading trend = _rewardTrends.Get(rd.name);
             row.trendDelta     = trend.delta;
             row.trendDirection = trend.direction;
-        } else if (entry.category == RLGC::RewardCategory::EVENT) {
-            _heldEventValues.erase(entry.name);
         }
 
         if (entry.category == RLGC::RewardCategory::EVENT)

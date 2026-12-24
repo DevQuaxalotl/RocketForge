@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ArenaBackend.h"
+#include <RocketSim/ArenaBackend.h>
 
 #include <rocketsim_ffi.h>
 
@@ -23,14 +23,12 @@ bool V3HasCollisionMeshes(GameMode gameMode);
  */
 class V3Backend : public ArenaBackend {
 public:
-	/** `arenaTickCount` is the owning Arena's tickCount; it must outlive the backend. **/
+	/** `arenaTickCount` is the owning Arena's tickCount; it must outlive the backend. */
 	V3Backend(GameMode mode, const ArenaConfig& config, float tickRate, const uint64_t& arenaTickCount);
 	~V3Backend() override;
 
 	V3Backend(const V3Backend&) = delete;
 	V3Backend& operator=(const V3Backend&) = delete;
-
-	EngineId Engine() const override { return EngineId::V3; }
 
 	uint32_t AddCar(Team team, const CarConfig& config) override;
 	void Step(int ticks, uint64_t startTick, const CarControls* controls, StepResult& out) override;
@@ -55,9 +53,19 @@ public:
 	void SetTiles(const DropshotTilesState& tiles) override;
 
 	int PredictBall(const BallState& start, int numTicks, BallState* out) override;
+	int ContinuePrediction(const BallState& start, int numTicks, BallState* out) override;
+
+	/** Copies the engine's whole arena, its hidden jump and contact state included, which setting state would rebuild. */
+	std::unique_ptr<ArenaBackend> Clone(const uint64_t& arenaTickCount) override;
+
+	/** Shifts cached ball-hit ticks stamped in Arena::tickCount space without touching v3's internal tick clock. */
+	void ShiftArenaTick(uint64_t tickShift) override;
 
 private:
-	/** The CarState fields v3 has no native state for, kept per car between steps and setters. **/
+	/** A copy of source around `arena`, which rsf_arena_clone made from source's; the ball predictor starts over. */
+	V3Backend(const V3Backend& source, RsfArena* arena, const uint64_t& arenaTickCount);
+
+	/** The CarState fields v3 has no native state for, kept per car between steps and setters. */
 	struct CarExtras {
 		BallHitInfo ballHitInfo;
 		bool wasOnGroundDuringStep = true;
@@ -66,10 +74,13 @@ private:
 		uint64_t ticksSinceSet = 0;
 	};
 
-	/** Re-reads every car, the ball, the pads and the tiles without simulating; controls stay as they are. **/
+	/** Re-reads every car, the ball, the pads and the tiles without simulating; controls stay as they are. */
 	void RefreshSnapshot();
 
-	/** Fills `out` to point at the cache, so a snapshot call writes straight into it. **/
+	/** Both predictions; `continued` keeps the tiles as the last one left them. */
+	int Predict(const BallState& start, int numTicks, bool continued, BallState* out);
+
+	/** Fills `out` to point at the cache, so a snapshot call writes straight into it. */
 	void PrepareStepOutput(RsfStepOutput& out, uint32_t bumpsCap);
 
 	RsfArena* _arena = nullptr;
@@ -79,10 +90,10 @@ private:
 	bool _noBallRot;
 	const uint64_t& _arenaTickCount;
 
-	/** rsf_arena_tick_count, tracked here so reading it never calls into Rust. **/
+	/** rsf_arena_tick_count, tracked here so reading it never calls into Rust. */
 	uint64_t _engineTick = 0;
 
-	/** Clock of PredictBall's input and output damage ticks; advances by every predicted tick. **/
+	/** Clock of PredictBall's input and output damage ticks; advances by every predicted tick. */
 	uint64_t _predictTick = 0;
 
 	std::vector<RsfCarControls> _controls;
@@ -99,10 +110,10 @@ private:
 	std::vector<RsfBump> _bumps;
 	bool _isBallScored = false;
 
-	/** A ball set can move the ball into or out of a goal, which only the next step's snapshot would report. **/
+	/** A ball set can move the ball into or out of a goal, which only the next step's snapshot would report. */
 	bool _isBallScoredStale = false;
 
-	/** The tiles the predictor last received, so PredictBall only resends them after a change. **/
+	/** The tiles the predictor last received, so PredictBall only resends them after a change. */
 	std::vector<uint8_t> _predictorTiles;
 	std::vector<RsfBallState> _predictScratch;
 };

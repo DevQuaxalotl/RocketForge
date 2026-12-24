@@ -20,6 +20,19 @@ The code is divided as follows:
 | `ForgeTraining/RLGym/RocketSimV3/bindings` | A standalone Rust C ABI and a generic C++ ownership wrapper, meant for upstream review. It has no RocketForge training types and doesn't depend on v2 headers. See its [README](../../ForgeTraining/RLGym/RocketSimV3/bindings/README.md). |
 | `ForgeTraining/RLGym/Sim/src/Backend/V3Backend.cpp` | Maps the bindings onto the shared RocketSim API. It stays in RocketForge after the generic bindings move upstream. |
 | `ForgeTraining/RLGym/Sim/src/Backend/V2Backend.cpp` | Wraps the vendored v2 engine, which lives in the `RocketSimV2` namespace. Only this backend includes v2 engine headers. |
+| `ForgeTraining/RLGym/Sim/include/RocketSim/ArenaBackend.h` | The interface both backends implement, public so that an added engine can implement it too. |
+| `ForgeTraining/RLGym/Sim/src/Engine.cpp` | The engine registry: v2 and v3, then every engine registered with `REGISTER_SIM_ENGINE` (`RocketSim/EngineRegistry.h`). |
+
+`Arena` reaches an engine only through the registry and `ArenaBackend`.
+v2 and v3 are added to the registry in `Engine.cpp` itself,
+because a registration that nothing refers to would be dropped when the `RocketForgeSim` static library is linked.
+An added engine's objects are linked into each executable directly, through the `SimEngines` target that `Agents` links,
+so its registration runs.
+See [Custom simulators](../Features/CustomSimulators.md).
+
+Engine ids are the saved engine versions.
+2 and 3 have names in `EngineId`; an added engine's id is 100 or more and has none.
+An id in that range that no engine in the program has fails as an unavailable engine, with the fix in its message.
 
 For an exact in-memory copy of v3's physics and RNG state, use the bindings' `rsf_arena_clone` function;
 setting a state is a teleport and doesn't restore solver caches.
@@ -69,9 +82,10 @@ so an unrelated setting can't replay an old focus or speed command.
 
 ## Validation
 
-The validation assets contain Soccar geometry.
-Rust tests also exercise Heatseeker and Snowday state on that geometry;
-Hoops and Dropshot gameplay aren't validated.
+The validation assets contain Soccar and Dropshot geometry.
+Rust tests also exercise Heatseeker and Snowday state on the Soccar geometry, and Dropshot tiles on their own.
+`DropshotConformance` checks Dropshot's tiles, scoring and kickoff launch on both engines; Hoops gameplay isn't validated.
+`GameModeMatches` checks Heatseeker's and Snowday's kickoffs and goals on both engines.
 Tests compare the bindings with native public v3 behavior,
 and check RocketForge's episode and reset behavior separately.
 `ForgeTrainingTests/SimEngineDifferences_tests.cpp` pins the known engine differences.

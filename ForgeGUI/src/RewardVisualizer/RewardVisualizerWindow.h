@@ -21,7 +21,7 @@ class QSpinBox;
  * The window owns its own reward-viz controls (normalization mode, display
  * mode, player index, force-debug-all). MainWindow calls InitFromSettings
  * and ReadIntoSettings to sync with persisted GlobalSettings.
- **/
+ */
 class RewardVisualizerWindow : public QWidget
 {
     Q_OBJECT
@@ -29,10 +29,10 @@ class RewardVisualizerWindow : public QWidget
 public:
     explicit RewardVisualizerWindow(DebugBridge* bridge, QWidget* parent = nullptr);
 
-    /** Initialize controls from persisted settings (call before first snapshot). **/
+    /** Initialize controls from persisted settings (call before first snapshot). */
     void InitFromSettings(const ForgeDebug::DebugSettings& settings);
 
-    /** Write current reward-viz control values back into settings for saving. **/
+    /** Write current reward-viz control values back into settings for saving. */
     void ReadIntoSettings(ForgeDebug::DebugSettings& settings) const;
 
 signals:

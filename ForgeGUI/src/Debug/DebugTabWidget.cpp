@@ -14,7 +14,6 @@
 #include <StaticOpponents/StaticOpponentSelection.h>
 #include <Storage/BuildStorage.h>
 #include <TrainingSetup/VersionManagement.h>
-#include <GigaLearnCPP/SegmentVersioning.h>
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -189,6 +188,19 @@ void DebugTabWidget::RefreshLists()
     UpdateStartEnabled();
 }
 
+void DebugTabWidget::FlushPendingSave() {
+    if (!m_saveTimer->isActive())
+        return;
+
+    m_saveTimer->stop();
+    SaveCurrent();
+}
+
+void DebugTabWidget::ReloadSettings() {
+    m_saveTimer->stop();
+    OnAgentChanged();
+}
+
 void DebugTabWidget::FollowTrainingAgent(const QString& agentName)
 {
     m_agentCombo->FollowAgent(agentName);
@@ -196,6 +208,9 @@ void DebugTabWidget::FollowTrainingAgent(const QString& agentName)
 
 void DebugTabWidget::OnAgentChanged()
 {
+    // The other controls still show the previous agent's settings here.
+    FlushPendingSave();
+
     m_currentAgent = m_agentCombo->CurrentAgentName();
     m_suspendSave = true;
     LoadForAgent(m_currentAgent);
@@ -432,7 +447,7 @@ void DebugTabWidget::SaveCurrent()
         return;
     auto path = GetDefaultForgeDebugSettingsPath(m_currentAgent.toStdString());
     std::string err;
-    GGL::JsonSaveToFile(CurrentToSettings(), path, &err);
+    RocketForge::JsonSaveToFile(CurrentToSettings(), path, &err);
 }
 
 void DebugTabWidget::ScheduleSave()
@@ -558,6 +573,7 @@ void DebugTabWidget::SetRunActive(bool active)
     m_agentCombo->setEnabled(!active);
     m_buildCombo->setEnabled(!active);
     m_segmentCombo->setEnabled(!active);
+    m_stageCombo->setEnabled(!active);
     UpdateStaticOpponentControls();
     m_options->SetTrainingActive(active);
     m_stopBtn->setEnabled(active);

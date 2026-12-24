@@ -16,12 +16,19 @@ namespace RLGC {
 
 		}
 
+		/** Floats AddPlayerToObs writes per car, and the position of its demolished flag among them. */
+		constexpr static int PLAYER_FEATURES = 19, PLAYER_DEMO_INDEX = 18;
+
 		virtual void AddPlayerToObs(FList& obs, const Player& player, bool inv);
 
 		virtual FList BuildObs(const Player& player, const GameState& state);
 
 		/** Reuses caller storage for the stock builder; subclasses keep virtual BuildObs dispatch. */
 		void BuildObsInto(const Player& player, const GameState& state, FList& out) override;
+
+	protected:
+		/** Appends the 34 Soccar boost-pad flags; refuses modes and states with another pad count. */
+		static void AddBoostPads(FList& obs, const GameState& state, bool inv);
 
 	private:
 		void FillObs(const Player& player, const GameState& state, FList& out, bool directGroups);

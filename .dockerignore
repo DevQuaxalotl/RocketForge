@@ -18,8 +18,20 @@ out/
 # NOTE: .dockerignore supports ** so this matches Models/ under any bot.
 Bots/**/Models/
 
+# Copies beside a Models folder, such as the Models.backup-<time> folders that upgrade-saves writes.
+# They hold checkpoints too, and COPY . . would otherwise bake them into the image.
+Bots/**/Models.*/
+
+# Model files kept anywhere else in a bot's folder, such as an exported snapshot or an old experiment.
+Bots/**/*.lt
+Bots/**/*.pt
+
 # Setup-hash goldens recorded from this machine's Models/, which the image doesn't have.
 ForgeTrainingTests/fixtures/local/
+
+# Execution settings for the machine that built the image; a container takes its own through train --exec.
+forge_machine_settings.json
+forge_machine_settings.json.bak
 
 # ── W&B local run metadata ────────────────────────────────────────────────────
 wandb/
@@ -35,3 +47,6 @@ docs/
 *.obj
 *.pdb
 *.ilk
+
+# catSim game data comes from the game and must not be pushed with an image; mount it and set CATSIM_DATA.
+Sims/CatSim/data/

@@ -9,7 +9,7 @@
 #include "TrainingSetup/RewardComparison.h"
 #include "TrainingStage.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
 
 #include <climits>
 #include <filesystem>
@@ -65,7 +65,7 @@ namespace {
 		"  --out <path>             CSV output path (default: action_trace.csv)\n"
 		"  --episodes <n>           Number of rollouts (default: 8)\n"
 		"  --max-ticks <n>          Physics ticks per rollout (default: 720)\n"
-		"  --team-size <n>          Cars per team for generated resets, 1-3 (default: 1)\n"
+		"  --team-size <n>          Cars per team for --stage-reset, 1-3 (default: 1); --kickoff and --wall-probe trace one car alone\n"
 		"  --seed <n>               Deterministic reset variation seed (default: 1234)\n"
 		"  --kickoff                Trace normal kickoff starts (default reset mode)\n"
 		"  --wall-probe             Use the original side-wall probe reset\n"
@@ -80,7 +80,7 @@ namespace {
 		"  --control-replay-use-last-input Use RLBot flatbuffer last_input controls for replay\n"
 		"  --control-replay-focus-policy   Drive the snapshot focus car with the offline policy\n"
 		"  --force-action <n>       Force one policy action id instead of model selection\n"
-		"  --stochastic             Sample actions instead of taking argmax\n"
+		"  --stochastic             Sample actions, with the training setup's minimum action probability, instead of taking argmax\n"
 		"  --temperature <f>        Policy temperature when stochastic (default: 1)\n"
 		"\n"
 		"Without a reset mode, action-trace uses a normal kickoff reset.\n"
@@ -111,7 +111,7 @@ namespace {
 	{
 		const string agentName = ResolveAgent(args);
 		const string buildName = ResolveBuild(args, agentName, ResolveSettingsPath(args, agentName));
-		const GGL::SegmentVersionSummary segment = ResolveSegment(args, agentName, buildName);
+		const RocketForge::SegmentVersionSummary segment = ResolveSegment(args, agentName, buildName);
 
 		string stageName = ResolveStage(args, false);
 		if (stageName.empty())
@@ -124,13 +124,13 @@ namespace {
 			throw CliUsageError("--timesteps is too large (got " + to_string(*requestedTimesteps) + ")");
 
 		const fs::path segmentRoot = segment.rootPath;
-		const fs::path checkpointPath = GGL::TrainingStorage::GetMostRecentCheckpointIn(segmentRoot / "checkpoints");
+		const fs::path checkpointPath = RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(segmentRoot / "checkpoints");
 		if (!fs::exists(checkpointPath))
 			throw CliRuntimeError("segment " + segment.id + " has no durable checkpoint to analyse: " + checkpointPath.string());
 
 		PrintResolved(cout, { { "agent", agentName }, { "build", buildName }, { "segment", segment.id }, { "stage", stageName } });
 
-		const unique_ptr<TrainingStage> stage = RocketForgeTraining::CreateTrainingStage(agentName, stageName, {}, {});
+		const unique_ptr<TrainingStage> stage = RocketForge::CreateRewardAnalysisStage(agentName, stageName, segmentRoot);
 		if (!stage)
 			throw CliRuntimeError("could not create stage '" + stageName + "' for agent '" + agentName + "'");
 

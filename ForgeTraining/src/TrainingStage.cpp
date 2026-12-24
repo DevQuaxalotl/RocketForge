@@ -1,32 +1,39 @@
 #include "TrainingStage.h"
+#include "DropshotMetrics.h"
 
+#include <algorithm>
+#include <map>
+
+#include <RLGymCPP/EnvSet/ArenaShare.h>
 #include <RLGymCPP/Rewards/CommonRewards.h>
 #include <RLGymCPP/Rewards/ZeroSumReward.h>
 #include <RLGymCPP/TerminalConditions/NoTouchCondition.h>
 #include <RLGymCPP/TerminalConditions/GoalScoreCondition.h>
+#include <RLGymCPP/TerminalConditions/TimeoutCondition.h>
 #include <RLGymCPP/StateSetters/CombinedState.h>
 #include <RLGymCPP/StateSetters/FuzzedKickoffState.h>
 #include <RLGymCPP/StateSetters/KickoffState.h>
 #include <RLGymCPP/StateSetters/RandomState.h>
+#include <RLGymCPP/TypeName.h>
 
-#include <GigaLearnCPP/Learner.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeLearner/Learner.h>
+#include <RocketForgeInference/Agents/AgentModelConfig.h>
 
 #include "AgentModelPaths.h"
 #include "StaticOpponents/StaticOpponentSelection.h"
+#include "TrainingSetup/ArenaLimit.h"
 #include "TrainingSetup/HyperparameterOverrides.h"
 
 #include <cctype>
-#ifdef __GNUG__
-#include <cxxabi.h>
-#endif
-
+#include <cmath>
 #include <cstdlib>
 #include <regex>
 #include <sstream>
 #include <typeinfo>
 
 using namespace std;
-using namespace GGL; // GigaLearn
+using namespace RocketForge;
 using namespace RLGC; // RLGymCPP
 
 namespace RocketForge
@@ -43,6 +50,13 @@ namespace RocketForge
 			return name;
 		}
 
+		// The base stage's episode cap.
+		constexpr float BASE_EPISODE_TIMEOUT_SECONDS = 120;
+
+		// The checkpoint folder a stage starts with, in the agent's Models folder;
+		// a Build's training run replaces it with the segment's folders.
+		constexpr const char* DEFAULT_CHECKPOINTS_FOLDER_NAME = "Temp Checkpoints";
+
 		std::filesystem::path MakePreferredCopy(std::filesystem::path path)
 		{
 			path.make_preferred();
@@ -58,15 +72,17 @@ namespace RocketForge
 			return value;
 		}
 
-		std::string MakePlayerMetricPrefix(const GameState& state)
-		{
+		/** The larger and the smaller team's player counts. */
+		std::pair<int, int> CountTeamSizes(const GameState& state) {
 			int playersOnTeams[2] = { 0, 0 };
 			for (const Player& player : state.players)
 				playersOnTeams[(int)player.team]++;
 
-			const int higherCount = RS_MAX(playersOnTeams[0], playersOnTeams[1]);
-			const int lowerCount = RS_MIN(playersOnTeams[0], playersOnTeams[1]);
+			return {RS_MAX(playersOnTeams[0], playersOnTeams[1]), RS_MIN(playersOnTeams[0], playersOnTeams[1])};
+		}
 
+		std::string MakePlayerMetricPrefix(const GameState& state) {
+			const auto [higherCount, lowerCount] = CountTeamSizes(state);
 			return "Player" + std::to_string(higherCount) + "v" + std::to_string(lowerCount) + "/";
 		}
 
@@ -106,12 +122,7 @@ namespace RocketForge
 
 		const PlayerMetricKeys* GetCachedPlayerMetricKeys(const GameState& state)
 		{
-			int playersOnTeams[2] = { 0, 0 };
-			for (const Player& player : state.players)
-				playersOnTeams[(int)player.team]++;
-
-			const int higherCount = RS_MAX(playersOnTeams[0], playersOnTeams[1]);
-			const int lowerCount = RS_MIN(playersOnTeams[0], playersOnTeams[1]);
+			const auto [higherCount, lowerCount] = CountTeamSizes(state);
 
 			static const PlayerMetricKeys oneVOne = MakePlayerMetricKeys("Player1v1/");
 			static const PlayerMetricKeys twoVTwo = MakePlayerMetricKeys("Player2v2/");
@@ -127,28 +138,66 @@ namespace RocketForge
 			return nullptr;
 		}
 
-		void AddPlayerMetrics(Report& report, const PlayerMetricKeys& metric, const Player& player, const GameState& state)
-		{
-			report.AddAvg(metric.inAirRatio, !player.isOnGround);
-			report.AddAvg(metric.ballTouchRatio, player.ballTouchedStep);
-			report.AddAvg(metric.demoedRatio, player.isDemoed);
-			report.AddAvg(metric.shotRatio, player.eventState.shot);
-			report.AddAvg(metric.saveRatio, player.eventState.save);
-			report.AddAvg(metric.passShotRatio, player.eventState.shotPass);
+		// The fields mirror PlayerMetricKeys so each total can be merged under its original report key.
+		struct PlayerMetricTotals {
+			Report::Avg inAirRatio;
+			Report::Avg ballTouchRatio;
+			Report::Avg demoedRatio;
+			Report::Avg shotRatio;
+			Report::Avg saveRatio;
+			Report::Avg passShotRatio;
+			Report::Avg speed;
+			Report::Avg distanceToBall;
+			Report::Avg speedTowardsBall;
+			Report::Avg boost;
+			Report::Avg touchHeight;
+			Report::Avg waveDashRatio;
+		};
 
-			report.AddAvg(metric.speed, player.vel.Length());
+		void AddSample(Report::Avg& avg, double value) {
+			avg.total += value;
+			avg.count++;
+		}
+
+		void AddPlayerMetrics(PlayerMetricTotals& totals, const Player& player, const GameState& state) {
+			AddSample(totals.inAirRatio, !player.isOnGround);
+			AddSample(totals.ballTouchRatio, player.ballTouchedStep);
+			AddSample(totals.demoedRatio, player.isDemoed);
+
+			if (state.gameMode != GameMode::DROPSHOT) {
+				AddSample(totals.shotRatio, player.eventState.shot);
+				AddSample(totals.saveRatio, player.eventState.save);
+				AddSample(totals.passShotRatio, player.eventState.shotPass);
+			}
+
+			AddSample(totals.speed, player.vel.Length());
 
 			const Vec playerToBall = state.ball.pos - player.pos;
-			report.AddAvg(metric.distanceToBall, playerToBall.Length());
+			AddSample(totals.distanceToBall, playerToBall.Length());
 			const Vec dirToBall = playerToBall.Normalized();
-			report.AddAvg(metric.speedTowardsBall, RS_MAX(0, player.vel.Dot(dirToBall)));
+			AddSample(totals.speedTowardsBall, RS_MAX(0, player.vel.Dot(dirToBall)));
 
-			report.AddAvg(metric.boost, player.boost);
+			AddSample(totals.boost, player.boost);
 
 			if (player.ballTouchedStep)
-				report.AddAvg(metric.touchHeight, state.ball.pos.z);
+				AddSample(totals.touchHeight, state.ball.pos.z);
 
-			report.AddAvg(metric.waveDashRatio, player.isOnGround && player.prev && (player.prev->isFlipping && !player.prev->isOnGround));
+			AddSample(totals.waveDashRatio, player.isOnGround && player.prev && (player.prev->isFlipping && !player.prev->isOnGround));
+		}
+
+		void AddPlayerMetricTotals(Report& report, const PlayerMetricKeys& metric, const PlayerMetricTotals& totals) {
+			report.AddAvg(metric.inAirRatio, totals.inAirRatio);
+			report.AddAvg(metric.ballTouchRatio, totals.ballTouchRatio);
+			report.AddAvg(metric.demoedRatio, totals.demoedRatio);
+			report.AddAvg(metric.shotRatio, totals.shotRatio);
+			report.AddAvg(metric.saveRatio, totals.saveRatio);
+			report.AddAvg(metric.passShotRatio, totals.passShotRatio);
+			report.AddAvg(metric.speed, totals.speed);
+			report.AddAvg(metric.distanceToBall, totals.distanceToBall);
+			report.AddAvg(metric.speedTowardsBall, totals.speedTowardsBall);
+			report.AddAvg(metric.boost, totals.boost);
+			report.AddAvg(metric.touchHeight, totals.touchHeight);
+			report.AddAvg(metric.waveDashRatio, totals.waveDashRatio);
 		}
 
 		void DeleteStateSetter(WeightedStateSetter& setter)
@@ -162,28 +211,7 @@ namespace RocketForge
 			if (!setter)
 				return "State Setter";
 
-			std::string name;
-#ifdef __GNUG__
-			int status = 0;
-			char* demangled = abi::__cxa_demangle(typeid(*setter).name(), nullptr, nullptr, &status);
-			name = (status == 0 && demangled) ? demangled : typeid(*setter).name();
-			std::free(demangled);
-#else
-			name = typeid(*setter).name();
-#endif
-
-			const std::string classPrefix = "class ";
-			const std::string structPrefix = "struct ";
-
-			if (name.rfind(classPrefix, 0) == 0)
-				name.erase(0, classPrefix.size());
-			else if (name.rfind(structPrefix, 0) == 0)
-				name.erase(0, structPrefix.size());
-
-			const size_t namespacePos = name.rfind("::");
-			if (namespacePos != std::string::npos)
-				name = name.substr(namespacePos + 2);
-
+			const std::string name = StableTypeName(typeid(*setter));
 			return name.empty() ? "State Setter" : name;
 		}
 
@@ -220,33 +248,55 @@ namespace RocketForge
 		}
 	}
 
-	void StepCallback(Learner* learner, const std::vector<GameState>& states, Report& report)
-	{
+	static void ReportGameplayMetrics(Learner* learner, const std::vector<GameState>& states, Report& report, DropshotMetrics& dropshot) {
 		// Expensive metrics only run on a quarter of steps to limit their cost.
 		const bool doExpensiveMetrics = (rand() % 4) == 0;
 
+		// Metrics are totalled per key set and reported once, since looking a key up per player costs far more than the math.
+		std::vector<std::pair<const PlayerMetricKeys*, PlayerMetricTotals>> totals;
+		const auto totalsFor = [&](const PlayerMetricKeys* metric) -> PlayerMetricTotals& {
+			for (auto& [keys, sums] : totals)
+				if (keys == metric)
+					return sums;
+
+			return totals.emplace_back(metric, PlayerMetricTotals{}).second;
+		};
+
 		for (int arenaIdx = 0; arenaIdx < (int)states.size(); arenaIdx++) {
 			const GameState& state = states[arenaIdx];
-			const bool isNormalGameplay = learner && learner->envSet &&
-				arenaIdx < (int)learner->envSet->stateSetters.size() &&
-				learner->envSet->stateSetters[arenaIdx] &&
-				IsNormalGameplayEpisode(learner->envSet->stateSetters[arenaIdx]->setterType);
+			const bool isNormalGameplay = learner && arenaIdx < (int)learner->Envs().stateSetters.size() &&
+				learner->Envs().stateSetters[arenaIdx] && IsNormalGameplayEpisode(learner->Envs().stateSetters[arenaIdx]->setterType);
+
+			if (isNormalGameplay && state.gameMode == GameMode::DROPSHOT)
+				dropshot.Observe(arenaIdx, state, learner->Envs().state.terminals[arenaIdx] != 0);
 
 			if (doExpensiveMetrics && isNormalGameplay) {
-				PlayerMetricKeys fallbackKeys;
-				const PlayerMetricKeys* metric = GetCachedPlayerMetricKeys(state);
-				if (!metric) {
-					fallbackKeys = MakePlayerMetricKeys(MakePlayerMetricPrefix(state));
-					metric = &fallbackKeys;
-				}
+				const EnvState& envState = learner->Envs().state;
+				const int firstPlayer = envState.arenaPlayerStartIdx[arenaIdx];
 
-				for (const Player& player : state.players)
-					AddPlayerMetrics(report, *metric, player, state);
+				const auto addTrainedPlayers = [&](PlayerMetricTotals& sums) {
+					for (int i = 0; i < (int)state.players.size(); i++)
+						if (envState.IsTrained(firstPlayer + i))
+							AddPlayerMetrics(sums, state.players[i], state);
+				};
+
+				if (const PlayerMetricKeys* metric = GetCachedPlayerMetricKeys(state)) {
+					addTrainedPlayers(totalsFor(metric));
+				} else {
+					PlayerMetricTotals sums;
+					addTrainedPlayers(sums);
+					AddPlayerMetricTotals(report, MakePlayerMetricKeys(MakePlayerMetricPrefix(state)), sums);
+				}
 			}
 
 			if (state.goalScored)
-				report.AddAvg("Game/Goal Speed", state.ball.vel.Length());
+				report.AddAvg("Gameplay/Goal Speed", state.ball.vel.Length());
 		}
+
+		dropshot.Flush(report);
+
+		for (const auto& [metric, sums] : totals)
+			AddPlayerMetricTotals(report, *metric, sums);
 	}
 
 	TrainingStage::TrainingStage(std::unique_ptr<Agent> inAgent)
@@ -261,11 +311,12 @@ namespace RocketForge
 			return CreateEnvironment(index, config);
 		};
 
-		stepCallbackFunc = StepCallback;
-
 		learnerConfig = {};
 
-		learnerConfig.deviceType = LearnerDeviceType::AUTO;
+		if (agent->behaviorVersion < RocketForge::BEHAVIOR_VERSION_2)
+			RocketForge::ApplyVersion1Defaults(learnerConfig);
+
+		learnerConfig.compute.deviceType = RocketForge::LearnerDeviceType::AUTO;
 
 		// The optimal count is machine-specific; more games consume more RAM.
 		learnerConfig.numGames = 256;
@@ -274,21 +325,16 @@ namespace RocketForge
 		learnerConfig.randomSeed = 123;
 
 		// Lower this if too much VRAM is being allocated.
-		learnerConfig.ppo.microBatchSize = 50'000;
+		learnerConfig.rollout.microBatchSize = 50'000;
 
 		// 2 epochs has been the best trade-off between training time and skill.
-		learnerConfig.ppo.epochs = 2;
+		learnerConfig.PPO().epochs = 2;
 
 		// Unlike "ent_coef" in other frameworks, this scales normalized entropy,
 		// so it doesn't need retuning when actions are added.
-		learnerConfig.ppo.entropyScale = 0.035f;
+		learnerConfig.policyUpdate.entropyScale = 0.035f;
 
-		learnerConfig.ppo.gaeGamma = 0.99;
-
-		learnerConfig.ppo.policyLR = 1.5e-4;
-		learnerConfig.ppo.criticLR = 1.5e-4;
-
-		learnerConfig.algorithm = LearnerAlgorithm::PPO;
+		learnerConfig.UsePPO();
 
 		learnerConfig.sendMetrics = true;
 
@@ -298,36 +344,63 @@ namespace RocketForge
 
 		learnerConfig.skillTracker.enabled = true;
 
-		// Update config values from the agent
-		learnerConfig.tickSkip = agent->tickSkip;
-		learnerConfig.actionDelay = agent->actionDelay;
-
-		learnerConfig.ppo.sharedHead = agent->sharedHead;
-		learnerConfig.ppo.policy = agent->policy;
-		learnerConfig.ppo.critic = agent->critic;
-		learnerConfig.ppo.decomposedCritic.enabled = agent->decomposedCritic;
-
-		learnerConfig.ppo.policy.optimType = agent->otimType;
-		learnerConfig.ppo.critic.optimType = agent->otimType;
-		learnerConfig.ppo.sharedHead.optimType = agent->otimType;
-
-		learnerConfig.ppo.policy.activationType = agent->modelActivationType;
-		learnerConfig.ppo.critic.activationType = agent->modelActivationType;
-		learnerConfig.ppo.sharedHead.activationType = agent->modelActivationType;
-
-		learnerConfig.ppo.policy.addLayerNorm = agent->addLayerNorm;
-		learnerConfig.ppo.critic.addLayerNorm = agent->addLayerNorm;
-		learnerConfig.ppo.sharedHead.addLayerNorm = agent->addLayerNorm;
+		SyncAgentToLearnerConfig();
 
 		UpdateConfigs();
+
+		// Marks what the stage's constructor hasn't set, so that ReadOwnConfig finds a value it sets even when that equals the default.
+		_ownConfig.reset();
+		learnerConfig.rollout.batchSize = UNSET_BATCH_SIZE;
+		learnerConfig.training.policy.learningRate = UNSET_LEARNING_RATE;
+		learnerConfig.training.critic.learningRate = UNSET_LEARNING_RATE;
+	}
+
+	void TrainingStage::SyncAgentToLearnerConfig() {
+		if (!agent)
+			return;
+
+		agentTickSkip = agent->tickSkip;
+		learnerConfig.tickSkip = agent->tickSkip;
+		learnerConfig.actionDelay = agent->actionDelay;
+		learnerConfig.gameMode = static_cast<uint8_t>(agent->gameMode);
+		learnerConfig.engine = RocketSim::EngineFromVersion(agent->trainingEngineVersion);
+		learnerConfig.ballPredictionEngine = RocketSim::EngineFromVersion(agent->GetBallPredictionEngineVersion());
+
+		learnerConfig.networks.sharedHead = RocketForge::ResolveModelConfig(*agent, agent->sharedHead);
+		learnerConfig.networks.policy = RocketForge::ResolveModelConfig(*agent, agent->policy);
+		learnerConfig.networks.critic = RocketForge::ResolveModelConfig(*agent, agent->critic);
+		learnerConfig.networks.addLayerNorm = agent->addLayerNorm;
+		learnerConfig.networks.gameMode = agent->gameMode;
+		learnerConfig.critic.decomposed.enabled = agent->criticValueHeads == RocketForge::CriticValueHeads::PerReward;
+		learnerConfig.auxiliaryActivation = agent->modelActivationType;
+	}
+
+	void TrainingStage::ApplyModeProfile(RocketSim::GameMode targetMode, int targetMaxTeamSize) {
+		if (!agent)
+			return;
+
+		agent->gameMode = targetMode;
+		agent->maxTeamSize = std::max(1, targetMaxTeamSize);
+
+		if (!_preserveRestoredAgentSetup) {
+			agent->ConfigureForMode(agent->gameMode, agent->maxTeamSize);
+			SyncAgentToLearnerConfig();
+		} else {
+			learnerConfig.gameMode = static_cast<uint8_t>(agent->gameMode);
+			learnerConfig.networks.gameMode = agent->gameMode;
+		}
+
+		ConfigureForMode(agent->gameMode, agent->maxTeamSize, weightedTeamSizes);
+		_appliedModeProfile = AppliedModeProfile{agent->gameMode, agent->maxTeamSize, weightedTeamSizes};
+
+		CalculateTeamSizeWeights();
+		ForgetFocusArenaPlans();
 	}
 
 	EnvCreateResult TrainingStage::CreateEnvironment(const int index, const EnvCreateConfig& config)
 	{
-		const float stageIndexPercent = config.numArenas > 1 ? index / float(config.numArenas - 1) : -1.f;
-		auto [teamSizeA, teamSizeB] = config.teamSizeOverride > 0
-			? std::make_pair(config.teamSizeOverride, config.teamSizeOverride)
-			: ChooseTeamSize(stageIndexPercent);
+		auto [teamSizeA, teamSizeB] = TeamSizesForArena(index, config);
+		const ScenarioRole scenarioRole = ScenarioRoleFor(index, config, teamSizeA, teamSizeB);
 
 		const bool doSwap = (teamSizeA != teamSizeB) && RocketSim::Math::RandFloat(0, 1) < 0.5f;
 		int blueSize   = doSwap ? teamSizeB : teamSizeA;
@@ -343,15 +416,17 @@ namespace RocketForge
 		arenaCfg.engine = config.engine;
 		Arena* arena = Arena::Create(config.mode, arenaCfg);
 
-		for (int i = 0; i < blueSize;   i++) arena->AddCar(Team::BLUE, agent->carConfig);
-		for (int i = 0; i < orangeSize; i++) arena->AddCar(Team::ORANGE, agent->carConfig);
+		for (int i = 0; i < blueSize; i++)
+			arena->AddCar(Team::BLUE, agent->carConfig);
+		for (int i = 0; i < orangeSize; i++)
+			arena->AddCar(Team::ORANGE, agent->carConfig);
 
 		EnvCreateResult result = {};
 		result.actionParser = agent->MakeActionParser();
 		result.obsBuilder = agent->MakeConfiguredObsBuilder();
 
 		// EnvSet takes raw pointers, so ownership is released here.
-		result.stateSetter = GetStateSetter(blueSize, orangeSize).release();
+		result.stateSetter = GetScenarioStateSetter(blueSize, orangeSize, scenarioRole).release();
 
 		vector<unique_ptr<TerminalCondition>> ownedConditions = GetTerminalConditions();
 		result.terminalConditions.reserve(ownedConditions.size());
@@ -365,6 +440,9 @@ namespace RocketForge
 		result.userInfo = cache.get();
 
 		if (cache) {
+			result.resetUserInfo = [cache = cache.get()] { cache->Reset(); };
+			result.releaseUserInfo = [this, cache = cache.get()] { ReleaseRewardCache(cache); };
+
 			std::lock_guard<std::mutex> lock(_rewardCacheMutex);
 			_rewardCaches.push_back(std::move(cache));
 		}
@@ -372,37 +450,59 @@ namespace RocketForge
 		return result;
 	}
 
+	void TrainingStage::ReadOwnConfig() {
+		if (_ownConfig)
+			return;
+
+		_ownConfig.emplace();
+
+		if (learnerConfig.rollout.batchSize != UNSET_BATCH_SIZE)
+			_ownConfig->batchSize = learnerConfig.rollout.batchSize;
+
+		if (!std::isnan(learnerConfig.training.policy.learningRate.target))
+			_ownConfig->policyLearningRate = learnerConfig.training.policy.learningRate;
+
+		if (!std::isnan(learnerConfig.training.critic.learningRate.target))
+			_ownConfig->criticLearningRate = learnerConfig.training.critic.learningRate;
+
+		CopyOwnConfig();
+	}
+
+	void TrainingStage::CopyOwnConfig() {
+		learnerConfig.rollout.batchSize = _ownConfig->batchSize.value_or(timestepsPerIteration);
+		learnerConfig.training.policy.learningRate = _ownConfig->policyLearningRate.value_or(learningRate);
+		learnerConfig.training.critic.learningRate = _ownConfig->criticLearningRate.value_or(learningRate);
+	}
+
 	void TrainingStage::UpdateConfigs()
 	{
-		GGL::TrainingStorage storage = GetTrainingStorage();
+		learnerConfig.rollout.timestepsPerIteration = timestepsPerIteration;
+		ReadOwnConfig();
+		CopyOwnConfig();
 
-		learnerConfig.ppo.tsPerItr = timestepsPerIteration;
-		learnerConfig.ppo.batchSize = timestepsPerIteration;
-
+		learnerConfig.gameMode = (uint8_t)agent->gameMode;
+		learnerConfig.networks.gameMode = agent->gameMode;
 		learnerConfig.engine = RocketSim::EngineFromVersion(agent->trainingEngineVersion);
 		learnerConfig.ballPredictionEngine = RocketSim::EngineFromVersion(agent->GetBallPredictionEngineVersion());
 		learnerConfig.metricsProjectName = agent->agentName;
 		learnerConfig.metricsGroupName = stageName;
 		learnerConfig.metricsRunName = runName;
 
-		learnerConfig.ppo.policyLR = learningRate;
-		learnerConfig.ppo.criticLR = learningRate;
-
-		GGL::LearnerRuntimeConfig& runtimeConfig = learnerConfig.runtime;
+		RocketForge::LearnerRuntimeConfig& runtimeConfig = learnerConfig.runtime;
 		runtimeConfig.trainingStageName = stageName;
-		runtimeConfig.checkpointFolder = storage.GetAgentCheckpointFolder();
+		const std::filesystem::path agentModelsFolder = RocketForgeTraining::ResolveAgentModelsFolder(agent.get());
+		runtimeConfig.checkpointFolder =
+			agentModelsFolder.empty() ? std::filesystem::path() : MakePreferredCopy(agentModelsFolder / DEFAULT_CHECKPOINTS_FOLDER_NAME);
 		runtimeConfig.checkpointLoadFolder = runtimeConfig.checkpointFolder;
 
 		CalculateTeamSizeWeights();
+		ForgetFocusArenaPlans();
 	}
 
-	GGL::TrainingStorage TrainingStage::GetTrainingStorage() const
+	void TrainingStage::ForgetFocusArenaPlans()
 	{
-		std::filesystem::path agentModelsFolder = RocketForgeTraining::ResolveAgentModelsFolder(agent.get());
-		std::filesystem::path stageRootFolder = MakePreferredCopy(
-			agentModelsFolder / GGL::TrainingStorage::TRAINING_STAGES_FOLDER_NAME / stageName);
-
-		return GGL::TrainingStorage(std::move(stageRootFolder), std::move(agentModelsFolder));
+		std::lock_guard<std::mutex> lock(_focusArenaPlanMutex);
+		_focusArenaPlans.clear();
 	}
 
 	void TrainingStage::ApplySegmentId(const std::string& segmentId, const std::string& notes)
@@ -420,21 +520,212 @@ namespace RocketForge
 		ApplyParameterOverrides();
 	}
 
+	void TrainingStage::SetExecutionOverrides(
+		const std::vector<RocketForgeTraining::StageParameterOverride>& overrides,
+		const bool fitGamesToStage
+	) {
+		for (const RocketForgeTraining::StageParameterOverride& override : overrides) {
+			const std::string error = DescribeExecutionOverrideError(override);
+			if (!error.empty())
+				throw OverrideTargetError(error);
+		}
+
+		_executionOverrides = overrides;
+		_fitGamesToStage = fitGamesToStage;
+		ReadOwnConfig();
+		RestoreStageExecutionValues();
+		ApplyExecutionOverrides();
+	}
+
 	void TrainingStage::ApplyParameterOverrides()
 	{
+		ReadOwnConfig();
+		RestoreStageExecutionValues();
+
+		std::vector<std::pair<const HyperparameterOverrideSpec*, const RocketForgeTraining::StageParameterOverride*>> applying;
 		for (const RocketForgeTraining::StageParameterOverride& override : _parameterOverrides) {
 			if (override.kind != RocketForgeTraining::StageParameterOverrideKind::Hyperparameter)
 				continue;
 
 			const HyperparameterOverrideSpec* spec = FindHyperparameterOverride(override.group, override.name);
 			if (!spec)
-				RG_ERR_CLOSE("Unsupported Param Testing hyperparameter override: " << override.group << " / " << override.name);
+				throw OverrideTargetError("Unsupported hyperparameter override: " + override.group + " / " + override.name);
 
 			const std::string valueError = DescribeOverrideValueError(*spec, override.value);
 			if (!valueError.empty())
-				RG_ERR_CLOSE("Param Testing override \"" << override.name << "\" " << valueError);
+				throw OverrideTargetError("Hyperparameter override \"" + override.name + "\" " + valueError);
 
-			spec->apply(*this, override.value);
+			applying.emplace_back(spec, &override);
+		}
+
+		std::stable_sort(applying.begin(), applying.end(), [](const auto& a, const auto& b) { return a.first->applyOrder < b.first->applyOrder; });
+
+		bool modeOrTeamSizeOverridden = false;
+		bool modeHooksApplied = false;
+
+		auto sameTeamSizes = [](const std::vector<WeightedTeamSize>& a, const std::vector<WeightedTeamSize>& b) {
+			if (a.size() != b.size())
+				return false;
+
+			for (size_t i = 0; i < a.size(); ++i) {
+				if (a[i].teamSizeA != b[i].teamSizeA || a[i].teamSizeB != b[i].teamSizeB || a[i].weight != b[i].weight)
+					return false;
+			}
+
+			return true;
+		};
+
+		auto runModeHooksIfNeeded = [&]() {
+			if (!modeOrTeamSizeOverridden || modeHooksApplied || !agent)
+				return;
+
+			modeHooksApplied = true;
+			const bool alreadyApplied = _appliedModeProfile.has_value() && _appliedModeProfile->gameMode == agent->gameMode &&
+				_appliedModeProfile->maxTeamSize == agent->maxTeamSize && sameTeamSizes(_appliedModeProfile->teamSizes, weightedTeamSizes);
+
+			if (!alreadyApplied) {
+				if (!_preserveRestoredAgentSetup) {
+					agent->ConfigureForMode(agent->gameMode, agent->maxTeamSize);
+					SyncAgentToLearnerConfig();
+				} else {
+					learnerConfig.gameMode = static_cast<uint8_t>(agent->gameMode);
+				}
+
+				ConfigureForMode(agent->gameMode, agent->maxTeamSize, weightedTeamSizes);
+				_appliedModeProfile = AppliedModeProfile{agent->gameMode, agent->maxTeamSize, weightedTeamSizes};
+			} else {
+				learnerConfig.gameMode = static_cast<uint8_t>(agent->gameMode);
+			}
+
+			for (const WeightedTeamSize& entry : weightedTeamSizes) {
+				const int requestedMax = std::max(entry.teamSizeA, entry.teamSizeB);
+
+				if (requestedMax > agent->maxTeamSize) {
+					throw OverrideTargetError(
+						"Environment / Team Sizes includes " + std::to_string(entry.teamSizeA) + "v" + std::to_string(entry.teamSizeB) +
+						", which exceeds Max Team Size (" + std::to_string(agent->maxTeamSize) + ")."
+					);
+				}
+			}
+
+			// Refresh derived team weights without calling UpdateConfigs(), which would overwrite segment checkpoint paths and W&B names.
+			CalculateTeamSizeWeights();
+			ForgetFocusArenaPlans();
+		};
+
+		for (const auto& [spec, override] : applying) {
+			if (spec->applyOrder != OverrideApplyOrder::ModeAndTeamSize)
+				runModeHooksIfNeeded();
+
+			const std::string mismatch = DescribeAlgorithmMismatch(*spec, learnerConfig.Algorithm());
+			if (!mismatch.empty())
+				throw OverrideTargetError(mismatch);
+
+			spec->apply(*this, override->value);
+			if (spec->applyOrder == OverrideApplyOrder::ModeAndTeamSize)
+				modeOrTeamSizeOverridden = true;
+		}
+
+		runModeHooksIfNeeded();
+
+		ApplyExecutionOverrides();
+
+		if (const char* error = learnerConfig.PPOHeadValidationError())
+			throw OverrideTargetError(error);
+
+		ForgetFocusArenaPlans();
+	}
+
+	StepCallbackFn TrainingStage::MakeStepCallback() const {
+		return [dropshot = DropshotMetrics{},
+				stageMetrics = stepCallbackFunc](Learner* learner, const std::vector<GameState>& states, Report& report) mutable {
+			ReportGameplayMetrics(learner, states, report, dropshot);
+			if (stageMetrics)
+				stageMetrics(learner, states, report);
+		};
+	}
+
+	void TrainingStage::RestoreStageExecutionValues() {
+		if (_stageGames && learnerConfig.numGames == _fittedGames)
+			learnerConfig.numGames = *_stageGames;
+
+		_stageGames.reset();
+
+		RolloutConfig& rollout = learnerConfig.rollout;
+		if (rollout.stageMicroBatchSize && rollout.microBatchSize == _machineMicroBatchSize)
+			rollout.microBatchSize = *rollout.stageMicroBatchSize;
+
+		rollout.stageMicroBatchSize.reset();
+	}
+
+	void TrainingStage::ApplyFittedGames(const RocketForgeTraining::StageParameterOverride& override) {
+		if (std::any_of(_parameterOverrides.begin(), _parameterOverrides.end(), IsGamesOverride))
+			return;
+
+		int& games = learnerConfig.numGames;
+		const int stageGames = games;
+		FindHyperparameterOverride(override.group, override.name)->apply(*this, override.value);
+		const int machineGames = games;
+
+		const double playerSteps = learnerConfig.rollout.timestepsPerIteration / AverageCarsPerArena(weightedTeamSizes);
+		const int mostUseful = HighestArenas(machineGames, playerSteps / machineGames, GaeLookaheadSteps(learnerConfig.advantages));
+
+		const bool usesEntropyGroups = learnerConfig.Algorithm() == LearnerAlgorithm::PPO && learnerConfig.PPO().useEntropyController;
+		const int entropyGroups = usesEntropyGroups ? learnerConfig.PPO().useEntropyController->arenaGroups : 1;
+
+		games = std::min(machineGames, std::max({mostUseful, stageGames, entropyGroups}));
+		_stageGames = stageGames;
+		_machineGames = machineGames;
+		_fittedGames = games;
+	}
+
+	std::string TrainingStage::DescribeFittedGames() const {
+		if (!_stageGames || _fittedGames == _machineGames)
+			return {};
+
+		const double playerSteps = learnerConfig.rollout.timestepsPerIteration / AverageCarsPerArena(weightedTeamSizes);
+
+		std::ostringstream text;
+		text << "Training " << _fittedGames << " games instead of this machine's " << _machineGames
+			 << ", which would leave each player only " << std::lround(playerSteps / _machineGames) << " steps per iteration on this stage";
+		return text.str();
+	}
+
+	void TrainingStage::ApplyExecutionOverrides() {
+		RolloutConfig& rollout = learnerConfig.rollout;
+		const int64_t stageMicroBatchSize = rollout.microBatchSize;
+
+		for (const RocketForgeTraining::StageParameterOverride& override : _executionOverrides) {
+			const HyperparameterOverrideSpec* found = FindHyperparameterOverride(override.group, override.name);
+
+			// Process settings reach every stage in the same list, and RunTraining has already applied them.
+			if (!found)
+				continue;
+
+			if (_fitGamesToStage && IsGamesOverride(override)) {
+				ApplyFittedGames(override);
+				continue;
+			}
+
+			const HyperparameterOverrideSpec& spec = *found;
+			std::string skipReason = DescribeAlgorithmMismatch(spec, learnerConfig.Algorithm());
+
+			// Each writer checks that its add-on is on before it writes, so a skipped override leaves nothing behind.
+			if (skipReason.empty()) {
+				try {
+					spec.apply(*this, override.value);
+				} catch (const OverrideTargetError& error) {
+					skipReason = error.what();
+				}
+			}
+
+			if (!skipReason.empty())
+				RG_LOG("Execution override " << override.group << " / " << override.name << " skipped for this stage: " << skipReason);
+		}
+
+		if (rollout.microBatchSize != stageMicroBatchSize) {
+			rollout.stageMicroBatchSize = stageMicroBatchSize;
+			_machineMicroBatchSize = rollout.microBatchSize;
 		}
 	}
 
@@ -454,7 +745,7 @@ namespace RocketForge
 			{ new VelocityPlayerToBallReward(), 4.f },
 			{ new StrongTouchReward(20, 100), 60 },
 
-			// Ball-goal
+			// Ball-goal. The reward is already nearly zero-sum, so wrapped it pays about twice its weight.
 			{ new ZeroSumReward(new VelocityBallToGoalReward(), 1), 2.0f },
 
 			// Boost
@@ -480,9 +771,56 @@ namespace RocketForge
 	vector<WeightedReward> TrainingStage::GetConfiguredRewards() const
 	{
 		vector<WeightedReward> rewards = GetRewards();
-		ApplyRewardWeightOverrides(rewards);
+		const std::vector<std::string> unmatched = ApplyRewardWeightOverrides(rewards);
+
+		// Every run builds this list for its setup before it trains, so a mistyped name stops it here.
+		if (!unmatched.empty()) {
+			const std::vector<std::pair<std::string, float>> known = ListRewardWeights();
+
+			for (const std::string& name : unmatched) {
+				if (std::any_of(known.begin(), known.end(), [&name](const auto& reward) { return reward.first == name; }))
+					continue;
+
+				for (const WeightedReward& weighted : rewards)
+					delete weighted.reward;
+
+				throw std::runtime_error(
+					"The override of reward weight \"" + name + "\" names a reward that stage " + stageName + " doesn't have."
+				);
+			}
+		}
 
 		return rewards;
+	}
+
+	std::set<int> TrainingStage::TrainedMaxTeamSizes() const {
+		std::set<int> sizes;
+		for (const WeightedTeamSize& teamSize : weightedTeamSizes)
+			sizes.insert(std::max(teamSize.teamSizeA, teamSize.teamSizeB));
+
+		return sizes;
+	}
+
+	std::vector<std::pair<std::string, float>> TrainingStage::ListRewardWeights() const {
+		std::vector<std::pair<std::string, float>> weights;
+		std::set<std::string> names;
+
+		// A queue entry can train team sizes that the stage's own list lacks.
+		std::set<int> maxTeamSizes = TrainedMaxTeamSizes();
+		for (int size = 1; size <= agent->maxTeamSize; ++size)
+			maxTeamSizes.insert(size);
+
+		for (const int maxTeamSize : maxTeamSizes) {
+			for (const WeightedReward& weighted : GetConfiguredRewards(maxTeamSize)) {
+				const std::unique_ptr<Reward> reward(weighted.reward);
+				const std::string name = reward->GetName();
+
+				if (names.insert(name).second)
+					weights.emplace_back(name, weighted.weight);
+			}
+		}
+
+		return weights;
 	}
 
 	vector<WeightedReward> TrainingStage::GetConfiguredRewards(int maxTeamSize) const
@@ -493,19 +831,37 @@ namespace RocketForge
 		return rewards;
 	}
 
-	std::vector<RLGC::WeightedReward> TrainingStage::GetFilteredRewards(int maxTeamSize)
-	{
+	std::vector<RLGC::WeightedReward> TrainingStage::GetFilteredRewards(int maxTeamSize) const {
 		vector<WeightedReward> filteredRewards = GetConfiguredRewards(maxTeamSize);
 
-		filteredRewards.erase(
-			remove_if(filteredRewards.begin(), filteredRewards.end(), [](const WeightedReward& reward) { return reward.weight == 0.f; }),
-			filteredRewards.end());
+		std::erase_if(filteredRewards, [](const WeightedReward& weighted) {
+			if (weighted.weight != 0.f)
+				return false;
+
+			delete weighted.reward;
+			return true;
+		});
 
 		return filteredRewards;
 	}
 
-	void TrainingStage::ApplyRewardWeightOverrides(vector<WeightedReward>& rewards) const
-	{
+	bool TrainingStage::HasAnyReward() const {
+		for (const int maxTeamSize : TrainedMaxTeamSizes()) {
+			const std::vector<WeightedReward> rewards = GetFilteredRewards(maxTeamSize);
+
+			for (const WeightedReward& weighted : rewards)
+				delete weighted.reward;
+
+			if (!rewards.empty())
+				return true;
+		}
+
+		return false;
+	}
+
+	std::vector<std::string> TrainingStage::ApplyRewardWeightOverrides(vector<WeightedReward>& rewards) const {
+		std::vector<std::string> unmatched;
+
 		for (const RocketForgeTraining::StageParameterOverride& override : _parameterOverrides) {
 			if (override.kind != RocketForgeTraining::StageParameterOverrideKind::RewardWeight)
 				continue;
@@ -522,19 +878,25 @@ namespace RocketForge
 			}
 
 			if (!matched)
-				RG_ERR_CLOSE("Param Testing reward override references unknown active reward: " << override.name);
+				unmatched.push_back(override.name);
 		}
+
+		return unmatched;
 	}
 
 	vector<WeightedReward> TrainingStage::CombineRewards(
 		const vector<WeightedReward>& baseRewards,
 		const vector<WeightedReward>& newRewards) const
 	{
-		vector<WeightedReward> combinedRewards = baseRewards;
+		vector<WeightedReward> combinedRewards;
+		combinedRewards.reserve(baseRewards.size() + newRewards.size());
 
-		combinedRewards.erase(
-			remove_if(combinedRewards.begin(), combinedRewards.end(), [](const WeightedReward& reward) { return reward.weight == 0.f; }),
-			combinedRewards.end());
+		for (const WeightedReward& weighted : baseRewards) {
+			if (weighted.weight != 0.f)
+				combinedRewards.push_back(weighted);
+			else if (std::ranges::find(newRewards, weighted.reward, &WeightedReward::reward) == newRewards.end())
+				delete weighted.reward;
+		}
 
 		combinedRewards.insert(combinedRewards.end(), newRewards.begin(), newRewards.end());
 
@@ -561,6 +923,13 @@ namespace RocketForge
 				combinedRewards.push_back(rewardSpec);
 		}
 
+		// An empty list would read as a stage without rewards of its own, which trains on the built-in ones.
+		// Keeping the weightless specs leaves the stage without rewards, which settings validation refuses.
+		if (combinedRewards.empty()) {
+			combinedRewards = baseRewards;
+			combinedRewards.insert(combinedRewards.end(), newRewards.begin(), newRewards.end());
+		}
+
 		return combinedRewards;
 	}
 
@@ -579,6 +948,7 @@ namespace RocketForge
 				RG_ERR_CLOSE("TrainingStage: RewardSpec reward was released before resolution");
 
 			resolvedRewards.push_back({ reward, resolvedWeight, rewardSpec.adaptiveSettings.Resolve(maxTeamSize) });
+			resolvedRewards.back().reachGated = rewardSpec.reachGated;
 		}
 
 		return resolvedRewards;
@@ -591,6 +961,11 @@ namespace RocketForge
 		vector<unique_ptr<TerminalCondition>> conditions;
 		conditions.emplace_back(make_unique<NoTouchCondition>(noTouchTimeoutSeconds));
 		conditions.emplace_back(make_unique<GoalScoreCondition>());
+
+		// Caps episodes that keep touching the ball without scoring, which would otherwise never reset.
+		// A first-release bot's episodes never timed out: its learner only cut the trajectory at two minutes and played on.
+		if (agent->behaviorVersion >= RocketForge::BEHAVIOR_VERSION_2)
+			conditions.emplace_back(make_unique<TimeoutCondition>(BASE_EPISODE_TIMEOUT_SECONDS));
 
 		return conditions;
 	}
@@ -628,6 +1003,17 @@ namespace RocketForge
 
 	unique_ptr<StateSetter> TrainingStage::GetStateSetter(int blueSize, int orangeSize, const bool filter) const
 	{
+		return BuildStateSetter(blueSize, orangeSize, filter, ScenarioRole::FULL_MIX);
+	}
+
+	unique_ptr<StateSetter> TrainingStage::GetScenarioStateSetter(int blueSize, int orangeSize, ScenarioRole role) const
+	{
+		const bool filter = true;
+		return BuildStateSetter(blueSize, orangeSize, filter, role);
+	}
+
+	unique_ptr<StateSetter> TrainingStage::BuildStateSetter(int blueSize, int orangeSize, bool filter, ScenarioRole role) const
+	{
 		// NOTE: A forced debug selection intentionally bypasses matchup filtering.
 		// An index with no matching active setter falls back to the stage's weighted mix.
 		if (_debugSettings && _debugSettings->forceSingleStateSetter) {
@@ -643,7 +1029,9 @@ namespace RocketForge
 
 		if (filter) {
 			for (auto it = stateSetters.begin(); it != stateSetters.end();) {
-				if (it->weight == 0.f || !ShouldUseStateSetter(*it, blueSize, orangeSize)) {
+				const bool wrongRole = role != ScenarioRole::FULL_MIX
+					&& it->stateSetter && it->stateSetter->UsesFocusCar() != (role == ScenarioRole::FOCUS);
+				if (it->weight == 0.f || wrongRole || !ShouldUseStateSetter(*it, blueSize, orangeSize)) {
 					DeleteStateSetter(*it);
 					it = stateSetters.erase(it);
 				} else {
@@ -652,8 +1040,10 @@ namespace RocketForge
 			}
 		}
 
-		if (stateSetters.empty())
-			RG_ERR_CLOSE("TrainingStage: No valid state setters remain for " << blueSize << "v" << orangeSize << " after filtering");
+		if (stateSetters.empty()) {
+			const char* roleName = role == ScenarioRole::FOCUS ? " focus-arena" : role == ScenarioRole::NORMAL ? " normal-arena" : "";
+			RG_ERR_CLOSE("TrainingStage: No valid" << roleName << " state setters remain for " << blueSize << "v" << orangeSize << " after filtering");
+		}
 
 		vector<pair<StateSetter*, float>> combinedStateSetters;
 		combinedStateSetters.reserve(stateSetters.size());
@@ -694,6 +1084,144 @@ namespace RocketForge
 			combinedStateSetters.push_back({ setter.stateSetter, setter.weight });
 
 		return make_unique<CombinedState>(combinedStateSetters);
+	}
+
+	std::pair<int, int> TrainingStage::TeamSizesForArena(int index, const EnvCreateConfig& config) const
+	{
+		if (config.teamSizeOverride > 0)
+			return { config.teamSizeOverride, config.teamSizeOverride };
+
+		const float stageIndexPercent = config.numArenas > 1 ? index / float(config.numArenas - 1) : -1.f;
+		return ChooseTeamSize(stageIndexPercent);
+	}
+
+	double TrainingStage::FocusShare(int teamSizeA, int teamSizeB) const
+	{
+		double totalWeight = 0;
+		double focusWeight = 0;
+
+		for (WeightedStateSetter& setter : GetStateSetters()) {
+			if (setter.weight > 0.f && setter.stateSetter && ShouldUseStateSetter(setter, teamSizeA, teamSizeB)) {
+				totalWeight += setter.weight;
+				if (setter.stateSetter->UsesFocusCar())
+					focusWeight += setter.weight;
+			}
+
+			DeleteStateSetter(setter);
+		}
+
+		return totalWeight > 0 ? focusWeight / totalWeight : 0;
+	}
+
+	std::vector<std::string> TrainingStage::AdaptiveRewardsWithoutSamples(int teamSizeA, int teamSizeB) const {
+		if (teamSizeA != teamSizeB)
+			return {};
+
+		std::vector<std::string> names;
+
+		for (const WeightedReward& weighted : GetFilteredRewards(teamSizeA)) {
+			const std::unique_ptr<Reward> reward(weighted.reward);
+			if (weighted.adaptiveSettings.enabled)
+				names.push_back(reward->GetName());
+		}
+
+		// Setters can load data when they are built, so a stage without adaptive weights doesn't build them again.
+		if (names.empty())
+			return names;
+
+		bool hasNormalGameplay = false;
+
+		for (WeightedStateSetter& setter : GetStateSetters()) {
+			if (setter.weight > 0.f && setter.stateSetter && ShouldUseStateSetter(setter, teamSizeA, teamSizeB))
+				hasNormalGameplay = hasNormalGameplay || setter.stateSetter->CanStartNormalGameplay();
+
+			DeleteStateSetter(setter);
+		}
+
+		if (hasNormalGameplay)
+			names.clear();
+
+		return names;
+	}
+
+	FocusArenaPlan TrainingStage::PlanFocusArenas(const EnvCreateConfig& config) const
+	{
+		FocusArenaPlan plan;
+		plan.roles.assign(config.numArenas, ScenarioRole::NORMAL);
+
+		std::map<std::pair<int, int>, std::vector<int>> groupIndices;
+		std::vector<std::pair<int, int>> groupOrder;
+		for (int index = 0; index < config.numArenas; index++) {
+			const std::pair<int, int> teamSizes = TeamSizesForArena(index, config);
+			std::vector<int>& indices = groupIndices[teamSizes];
+			if (indices.empty())
+				groupOrder.push_back(teamSizes);
+			indices.push_back(index);
+		}
+
+		for (const std::pair<int, int>& teamSizes : groupOrder) {
+			const std::vector<int>& indices = groupIndices[teamSizes];
+			FocusArenaGroup group;
+			group.teamSizeA = teamSizes.first;
+			group.teamSizeB = teamSizes.second;
+			group.arenas = (int)indices.size();
+			group.configuredShare = FocusShare(group.teamSizeA, group.teamSizeB);
+			group.focusArenas = RLGC::RoundArenaCount(group.arenas, group.configuredShare * group.arenas);
+			group.realizedShare = group.focusArenas / (double)group.arenas;
+			group.oversized = group.configuredShare > 0 && group.realizedShare >= 2 * group.configuredShare;
+			group.droppedFocus = group.configuredShare > 0 && group.focusArenas == 0;
+
+			// Spread over the group, so focus arenas don't share the thread pool's index batches.
+			for (int focusIndex = 0; focusIndex < group.focusArenas; focusIndex++) {
+				const int position = (int)((focusIndex + 0.5) * group.arenas / group.focusArenas);
+				plan.roles[indices[position]] = ScenarioRole::FOCUS;
+			}
+
+			plan.groups.push_back(group);
+		}
+
+		return plan;
+	}
+
+	ScenarioRole TrainingStage::ScenarioRoleFor(int index, const EnvCreateConfig& config, int teamSizeA, int teamSizeB) const
+	{
+		if (!config.splitFocusArenas)
+			return ScenarioRole::FULL_MIX;
+
+		// A one-arena env draws its team sizes at random, so there is no plan to share between calls.
+		if (config.numArenas <= 1) {
+			const double share = FocusShare(teamSizeA, teamSizeB);
+			if (share > 0 && share < 1)
+				RG_LOG("WARNING: a one-arena env can't split focus scenarios into their own arena, so it trains without them");
+			return share >= 1 ? ScenarioRole::FOCUS : ScenarioRole::NORMAL;
+		}
+
+		std::lock_guard<std::mutex> lock(_focusArenaPlanMutex);
+		const std::pair<int, int> key = { config.numArenas, config.teamSizeOverride };
+		auto found = _focusArenaPlans.find(key);
+		if (found == _focusArenaPlans.end()) {
+			found = _focusArenaPlans.emplace(key, PlanFocusArenas(config)).first;
+
+			for (const FocusArenaGroup& group : found->second.groups) {
+				RG_LOG("Focus arenas for " << group.teamSizeA << "v" << group.teamSizeB << ": " << group.focusArenas << " of " << group.arenas
+					<< " (setter weight share " << group.configuredShare * 100 << "%, arena share " << group.realizedShare * 100 << "%)");
+				if (group.oversized)
+					RG_LOG("WARNING: too few " << group.teamSizeA << "v" << group.teamSizeB
+						<< " arenas to split focus scenarios finely; they get more arena time than their weight");
+				if (group.droppedFocus)
+					RG_LOG("WARNING: the only " << group.teamSizeA << "v" << group.teamSizeB << " arena can't hold focus scenarios, so it trains without them");
+
+				for (const std::string& name : AdaptiveRewardsWithoutSamples(group.teamSizeA, group.teamSizeB))
+					RG_LOG(
+						"WARNING: the adaptive weight of "
+						<< name << " can't adapt in " << group.teamSizeA << "v" << group.teamSizeB
+						<< ", because no state setter there counts as normal gameplay, and a new one stays at its maximum; "
+						<< "set setterType to Kickoff or Random in a setter that creates ordinary play"
+					);
+			}
+		}
+
+		return found->second.roles[index];
 	}
 
 	vector<WeightedStateSetter> TrainingStage::GetStateSetters() const
@@ -749,7 +1277,7 @@ namespace RocketForge
 			? selectionValue * _totalTeamWeight
 			: RocketSim::Math::RandFloat(0, _totalTeamWeight);
 
-		for (int i = 0; i < weightedTeamSizes.size(); i++) {
+		for (size_t i = 0; i < weightedTeamSizes.size(); i++) {
 			if (selectedWeightValue <= _cumulativeTeamWeights[i])
 				return { weightedTeamSizes[i].teamSizeA, weightedTeamSizes[i].teamSizeB };
 		}
@@ -790,10 +1318,10 @@ namespace RocketForge
 
 	filesystem::path TrainingStage::GetMostRecentCheckpoint() const
 	{
-		filesystem::path checkpointRoot = learnerConfig.runtime.checkpointLoadFolder.empty()
-			? learnerConfig.runtime.checkpointFolder
-			: learnerConfig.runtime.checkpointLoadFolder;
+		const RocketForge::LearnerRuntimeConfig& runtime = learnerConfig.runtime;
+		const filesystem::path checkpointRoot =
+			RocketForge::CheckpointFolders::CheckpointLoadRoot(runtime.checkpointLoadFolder, runtime.checkpointFolder);
 
-		return GGL::TrainingStorage::GetMostRecentCheckpointIn(checkpointRoot);
+		return RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(checkpointRoot);
 	}
 }

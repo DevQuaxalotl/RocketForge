@@ -4,8 +4,6 @@
 #include <Storage/ImportedModelStorage.h>
 #include <AgentModelPaths.h>
 
-#include <GigaLearnCPP/TrainingStorage.h>
-
 #include <QSignalBlocker>
 #include <QStandardItemModel>
 

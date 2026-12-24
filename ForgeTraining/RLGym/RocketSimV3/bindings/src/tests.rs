@@ -107,18 +107,19 @@ fn car_state_preserves_every_native_field() {
     let mut native = CarState::DEFAULT;
     native.jump_ticks = 19;
     native.jump_hold_broken = true;
-    native.wheels_with_contact[2] = Some(RaycastHitInfo {
-        hit_point: Vec3A::new(1.0, 2.0, 3.0),
-        hit_normal: Vec3A::Y,
-        hit_fraction: 0.4,
-        user_info: UserInfoType::Ball,
+    native.set_contact_flags(false, [false, false, true, false]);
+    native.set_world_contact_normal(Some(Vec3A::Y));
+    native.set_prev_controls(CarControls {
+        throttle: 0.5,
+        ..CarControls::DEFAULT
     });
     native.bump_cooldown_victim = Some(5);
     native.last_extra_hit_tick = Some(12345);
     let c = RsfCarState::from(&native);
     let back = CarState::from(&c);
     assert_eq!(RsfCarState::from(&back), c);
-    assert_eq!(back.wheels_with_contact, native.wheels_with_contact);
+    assert_eq!(back.wheels_with_contact(), native.wheels_with_contact());
+    assert_eq!(back.world_contact_normal(), native.world_contact_normal());
 }
 #[test]
 fn ball_mode_state_and_pad_cooldowns_round_trip() {
@@ -210,6 +211,7 @@ struct StepBuffers {
     bumps: Vec<RsfBump>,
     bumps_written: u32,
     is_ball_scored: u8,
+    last_scored_tick: u32,
 }
 
 unsafe fn step_snapshot(
@@ -228,6 +230,7 @@ unsafe fn step_snapshot(
         bumps: vec![RsfBump::default(); bumps_cap as usize],
         bumps_written: 0,
         is_ball_scored: 0,
+        last_scored_tick: 0,
     };
     let mut out = RsfStepOutput {
         cars: buffers.cars.as_mut_ptr(),
@@ -242,6 +245,7 @@ unsafe fn step_snapshot(
         bumps_cap,
         bumps_written: u32::MAX,
         is_ball_scored: u8::MAX,
+        last_scored_tick: u32::MAX,
     };
     assert_eq!(
         unsafe { rsf_arena_step_snapshot(p, controls.as_ptr(), ticks, &mut out) },
@@ -249,6 +253,7 @@ unsafe fn step_snapshot(
     );
     buffers.bumps_written = out.bumps_written;
     buffers.is_ball_scored = out.is_ball_scored;
+    buffers.last_scored_tick = out.last_scored_tick;
     buffers
 }
 
@@ -267,7 +272,7 @@ fn reference_step(native: &mut Arena, controls: &[RsfCarControls], ticks: u32) -
     let mut reference = ReferenceStep {
         results: (0..num_cars)
             .map(|i| RsfStepCarResult {
-                was_on_ground: native.get_car_state(i).is_on_ground as u8,
+                was_on_ground: native.get_car_state(i).is_on_ground() as u8,
                 ..Default::default()
             })
             .collect(),
@@ -299,7 +304,7 @@ fn reference_step(native: &mut Arena, controls: &[RsfCarControls], ticks: u32) -
             }
         }
         for (i, result) in reference.results.iter_mut().enumerate() {
-            result.was_on_ground |= native.get_car_state(i).is_on_ground as u8;
+            result.was_on_ground |= native.get_car_state(i).is_on_ground() as u8;
         }
     }
     reference
@@ -382,6 +387,72 @@ fn step_snapshot_records_ball_pos_before_touch_tick() {
     }
 }
 
+/// A shot from in front of Orange's goal, straight at the net.
+fn goal_shot() -> RsfBallState {
+    RsfBallState {
+        phys: RsfPhysState {
+            pos: RsfVec3 { x: 0.0, y: 4900.0, z: 300.0 },
+            rot_mat: Mat3A::IDENTITY.into(),
+            vel: RsfVec3 { x: 0.0, y: 4000.0, z: 0.0 },
+            ang_vel: RsfVec3::default(),
+        },
+        ..RsfBallState::from(&BallState::DEFAULT)
+    }
+}
+
+#[test]
+fn step_snapshot_reports_the_last_tick_in_goal_after_the_ball_came_out() {
+    initialize();
+    let p = make_arena(0);
+    unsafe {
+        assert_eq!(rsf_arena_set_ball_state(p, &goal_shot()), 0);
+        let mut native = (*p).arena.clone();
+
+        let ticks = 240u32;
+        let mut expected = 0;
+        for tick in 1..=ticks {
+            native.step_tick();
+            if native.is_ball_scored() {
+                expected = tick;
+            }
+        }
+        assert!(expected > 0 && expected < ticks, "the ball must score and come back out, got {expected}");
+
+        let buffers = step_snapshot(p, &[], ticks, 0);
+        assert_eq!(buffers.is_ball_scored, 0);
+        assert_eq!(buffers.last_scored_tick, expected);
+
+        // The next step starts over.
+        assert_eq!(step_snapshot(p, &[], 1, 0).last_scored_tick, 0);
+        rsf_arena_free(p);
+    }
+}
+
+#[test]
+fn seeded_kickoff_repeats_later_respawns() {
+    initialize();
+    let respawns = |draws_before_kickoff: usize, seed: i64| unsafe {
+        let p = make_arena(0);
+        assert_eq!(rsf_arena_add_car(p, 0, std::ptr::null()), 0);
+        for _ in 0..draws_before_kickoff {
+            assert_eq!(rsf_arena_respawn_car(p, 0), 0);
+        }
+        assert_eq!(rsf_arena_reset_kickoff(p, seed), 0);
+
+        let positions: Vec<RsfVec3> = (0..12)
+            .map(|_| {
+                assert_eq!(rsf_arena_respawn_car(p, 0), 0);
+                state(p, 0).phys.pos
+            })
+            .collect();
+        rsf_arena_free(p);
+        positions
+    };
+
+    assert_eq!(respawns(0, 7), respawns(5, 7));
+    assert_ne!(respawns(0, 7), respawns(0, 8));
+}
+
 #[test]
 fn step_snapshot_ors_ground_contact_including_start() {
     let p = make_arena(0);
@@ -397,7 +468,7 @@ fn step_snapshot_ors_ground_contact_including_start() {
             let controls = [RsfCarControls::default()];
             let buffers = step_snapshot(p, &controls, 4, 0);
             let reference = reference_step(&mut native, &controls, 4);
-            assert!(!native.get_car_state(0).is_on_ground);
+            assert!(!native.get_car_state(0).is_on_ground());
             assert_eq!(buffers.results[0].was_on_ground, start_on_ground);
             assert_eq!(buffers.results, reference.results);
             assert_snapshot_matches(&buffers, &native);
@@ -478,13 +549,7 @@ fn set_car_state_preserving_keeps_jump_hold_and_extra_hit_tick() {
         expected.jump_hold_broken = native_state.jump_hold_broken;
         expected.last_extra_hit_tick = native_state.last_extra_hit_tick;
         expected.has_last_extra_hit_tick = native_state.has_last_extra_hit_tick;
-        expected.wheel_contacts = [
-            native_state.wheel_contacts[0],
-            native_state.wheel_contacts[1],
-            RsfRaycastHit::default(),
-            RsfRaycastHit::default(),
-        ];
-        native.set_car_state(0, (&expected).into());
+        native.seed_car_state(0, (&expected).into());
 
         assert_eq!(rsf_arena_set_car_state_preserving(p, 0, &mapped), 0);
         assert_eq!(state(p, 0), RsfCarState::from(native.get_car_state(0)));
@@ -614,10 +679,26 @@ fn tiles_round_trip_and_damage_from_charged_ball() {
             ..ball
         };
         let mut predicted = vec![RsfBallState::default(); 240];
-        assert_eq!(rsf_ball_predict(predictor, &drop, 240, predicted.as_mut_ptr()), -1);
+        assert_eq!(rsf_ball_predict(predictor, &drop, 240, 0, predicted.as_mut_ptr()), -1);
         let broken = [RSF_TILE_BROKEN; 140];
         assert_eq!(rsf_ball_predictor_set_tiles(predictor, broken.as_ptr(), 140), 0);
-        assert!(rsf_ball_predict(predictor, &drop, 240, predicted.as_mut_ptr()) >= 0);
+        assert!(rsf_ball_predict(predictor, &drop, 240, 0, predicted.as_mut_ptr()) >= 0);
+
+        // A ball charged once breaks the damaged tile below it, bounces, and falls through the hole.
+        // An extension that starts between the two must keep the hole; one from the saved tiles bounces again.
+        let cracked = [RSF_TILE_DAMAGED; 140];
+        assert_eq!(rsf_ball_predictor_set_tiles(predictor, cracked.as_ptr(), 140), 0);
+        let breaker = RsfBallState { ds_charge: 1, ..ball };
+        let mut whole = vec![RsfBallState::default(); 900];
+        assert!(rsf_ball_predict(predictor, &breaker, 900, 0, whole.as_mut_ptr()) > 60);
+        for (keep_tiles, scores) in [(1, true), (0, false)] {
+            let mut first = vec![RsfBallState::default(); 60];
+            assert_eq!(rsf_ball_predict(predictor, &breaker, 60, 0, first.as_mut_ptr()), -1);
+            assert_eq!(first[59].ds_has_damage_tick, 1);
+            let mut rest = vec![RsfBallState::default(); 840];
+            let scored = rsf_ball_predict(predictor, &first[59], 840, keep_tiles, rest.as_mut_ptr());
+            assert_eq!(scored >= 0, scores);
+        }
         rsf_ball_predictor_free(predictor);
         rsf_arena_free(p);
     }
@@ -664,7 +745,7 @@ fn ball_predict_matches_stepping_and_reports_score_index() {
         }
         let mut predicted = vec![RsfBallState::default(); num_ticks as usize];
         let score =
-            unsafe { rsf_ball_predict(predictor, &start, num_ticks, predicted.as_mut_ptr()) };
+            unsafe { rsf_ball_predict(predictor, &start, num_ticks, 0, predicted.as_mut_ptr()) };
         assert_eq!(score, expected_score);
         assert_eq!(predicted, expected);
         scores.push(score);
@@ -675,14 +756,14 @@ fn ball_predict_matches_stepping_and_reports_score_index() {
     let mut scratch = [RsfBallState::default(); 1];
     unsafe {
         assert_eq!(
-            rsf_ball_predict(predictor, std::ptr::null(), 1, scratch.as_mut_ptr()),
+            rsf_ball_predict(predictor, std::ptr::null(), 1, 0, scratch.as_mut_ptr()),
             i32::MIN
         );
         assert_eq!(
-            rsf_ball_predict(std::ptr::null_mut(), &shot, 1, scratch.as_mut_ptr()),
+            rsf_ball_predict(std::ptr::null_mut(), &shot, 1, 0, scratch.as_mut_ptr()),
             i32::MIN
         );
-        assert_eq!(rsf_ball_predict(predictor, &shot, 1, std::ptr::null_mut()), i32::MIN);
+        assert_eq!(rsf_ball_predict(predictor, &shot, 1, 0, std::ptr::null_mut()), i32::MIN);
         rsf_ball_predictor_free(predictor);
     }
     assert!(rsf_ball_predictor_new(99, 0).is_null());
@@ -706,7 +787,7 @@ fn ball_predict_reports_damage_tick_as_age() {
             ..start
         };
         assert_eq!(
-            unsafe { rsf_ball_predict(predictor, &aged, num_ticks, predicted.as_mut_ptr()) },
+            unsafe { rsf_ball_predict(predictor, &aged, num_ticks, 0, predicted.as_mut_ptr()) },
             -1
         );
         for (i, state) in predicted.iter().enumerate() {

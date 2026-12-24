@@ -506,6 +506,28 @@ TEST(AdaptiveController, ExportImportRoundTrip) {
 	ASSERT_TRUE(re->rawRateEma > 0.f);
 }
 
+TEST(AdaptiveController, AnUnmeasuredRateStartsAtItsFirstSampleAfterAResume) {
+	const float target = 2, minWeight = 0.1f, maxWeight = 100;
+	const RLGC::AdaptiveWeightSettings settings = RLGC::AdaptiveWeightSettings::TargetPunishment(target, minWeight, maxWeight);
+	const std::vector<RLGC::AdaptiveRewardWeightController::ArenaTeamSizes> teamSizes = {{1, 1}};
+
+	NamedReward savedReward("Flip"), resumedReward("Flip");
+	std::vector<std::vector<RLGC::WeightedReward>> savedRewards = {{{&savedReward, -8.f, settings}}};
+	std::vector<std::vector<RLGC::WeightedReward>> resumedRewards = {{{&resumedReward, -8.f, settings}}};
+
+	RLGC::AdaptiveRewardWeightController saved, resumed;
+	saved.Init(savedRewards, teamSizes);
+	resumed.Init(resumedRewards, teamSizes);
+	resumed.ImportState(saved.ExportState(), resumedRewards);
+	EXPECT_FALSE(resumed.ExportState()[0].rateMeasured);
+
+	const float rate = 0.6f;
+	const int steps = 50;
+	RunIteration(resumed, resumedRewards, rate, steps);
+	EXPECT_FLOAT_EQ(resumed.ExportState()[0].rawRateEma, rate);
+	EXPECT_TRUE(resumed.ExportState()[0].rateMeasured);
+}
+
 TEST(AdaptiveController, ImportRestoresClampedWeightAndIgnoresUnknownKeys) {
 	NamedReward reward("Flip");
 	RLGC::AdaptiveWeightSettings s = AsRegulateCurve(RLGC::AdaptiveWeightSettings::TargetReward(/*target*/ 2.f, /*min*/ 0.1f, /*max*/ 100.f));
@@ -729,6 +751,47 @@ namespace {
 		}
 		envSet.adaptiveWeightController.UpdateAndApply(envSet.rewards, (double)frames * envSet.state.numPlayers);
 	}
+}
+
+TEST(AdaptiveController, MeasuresOnlyTheCarsBeingTrained) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+
+	// Pays blue 1 and orange 5.
+	struct TeamReward : NamedReward {
+		using NamedReward::NamedReward;
+
+		float GetReward(const RLGC::Player& player, const RLGC::GameState&, bool) override {
+			return player.team == RocketSim::Team::BLUE ? 1.f : 5.f;
+		}
+	};
+
+	const float target = 0.5f, minWeight = 1, maxWeight = 60;
+	const int numArenas = 1;
+	RLGC::EnvSetConfig config;
+	config.numArenas = numArenas;
+	config.tickSkip = 8;
+	config.actionDelay = 0;
+	config.saveRewards = false;
+	config.envCreateCfg = RLGC::EnvCreateConfig(numArenas, (uint8_t)RocketSim::GameMode::SOCCAR);
+	config.envCreateFn = [&](const int, const RLGC::EnvCreateConfig& createConfig) {
+		RLGC::EnvCreateResult result;
+		result.arena = RocketSim::Arena::Create(createConfig.mode);
+		result.arena->AddCar(RocketSim::Team::BLUE);
+		result.arena->AddCar(RocketSim::Team::ORANGE);
+		result.rewards = {{new TeamReward("Flip"), 20.f, RLGC::AdaptiveWeightSettings::TargetReward(target, minWeight, maxWeight)}};
+		result.obsBuilder = new TinyObs();
+		result.actionParser = new TinyParser();
+		result.stateSetter = new KickoffSetter();
+		return result;
+	};
+
+	RLGC::EnvSet envSet(config);
+	ASSERT_EQ(envSet.state.gameStates[0].players[0].team, RocketSim::Team::BLUE);
+	envSet.state.trainedPlayers = {1, 0};
+
+	const int frames = 5;
+	StepEnvIteration(envSet, frames);
+	EXPECT_FLOAT_EQ(envSet.adaptiveWeightController.ExportState()[0].rawRateEma, 1.f);
 }
 
 TEST(AdaptiveController, EnvSetOverProducedWeightFalls) {

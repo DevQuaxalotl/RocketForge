@@ -1,6 +1,7 @@
 #pragma once
 #include "../Gamestates/GameState.h"
 #include "AdaptiveWeightSettings.h"
+#include "../SettingsText.h"
 
 #include <string>
 
@@ -49,10 +50,16 @@ namespace RLGC {
 		 * Writes one reward per player in state order, replacing every value in out.
 		 * The caller may reuse out between rewards and steps; do not retain references to it.
 		 * The default dispatches to GetAllRewards, so subclasses that override only that keep working.
-		 **/
+		 */
 		virtual void GetAllRewardsInto(const GameState& state, bool isFinal, std::vector<float>& out);
 
 		virtual std::string GetName();
+
+		/**
+		 * The settings that change what this reward pays, as text for people (see SettingsText); empty when there are none.
+		 * Training records it with each segment, so changing a setting, or the wording here, counts as a changed setup.
+		 */
+		virtual std::string DescribeSettings() const { return {}; }
 
 		/** Returns whether this reward is a continuous signal or a sparse event spike */
 		virtual RewardCategory GetCategory() const { return RewardCategory::CONTINUOUS; }
@@ -81,6 +88,9 @@ namespace RLGC {
 
 		/** enabled == false means no adaptive control. */
 		AdaptiveWeightSettings adaptiveSettings = {};
+
+		/** Allows the learner to attenuate positive weighted contributions from this component. */
+		bool reachGated = false;
 
 		WeightedReward(Reward* reward, float scale)
 			: reward(reward), weight(scale) {}

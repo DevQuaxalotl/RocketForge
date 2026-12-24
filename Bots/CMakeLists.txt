@@ -6,6 +6,9 @@ project(Bots)
 add_library(Agents INTERFACE)
 add_library(TrainingPlans INTERFACE)
 
+# Every executable that holds the bots also holds the simulation engines added to this checkout.
+target_link_libraries(Agents INTERFACE SimEngines)
+
 # Auto-discovers all bot subdirectories that contain a CMakeLists.txt.
 # To add a bot, drop its folder here and re-run cmake configure.
 file(GLOB BOT_DIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/*")

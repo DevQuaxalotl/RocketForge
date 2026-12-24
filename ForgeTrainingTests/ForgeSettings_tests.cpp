@@ -2,13 +2,15 @@
 
 #include "TestSupport.h"
 
+#include "ForgeTraining.h"
 #include "ParamTesting/ParamTestExpansion.h"
+#include "SaveConverter/SettingsMigrations.h"
 #include "Settings/ForgeSettings.h"
 #include "StageRegistry.h"
 #include "TrainingStage.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <RLGymCPP/Rewards/CommonRewards.h>
 #include <nlohmann/json.hpp>
@@ -34,8 +36,8 @@ namespace {
 		s.agentName     = "example-agent";
 		s.buildName     = "V2";
 		s.globals.metricsEnabled         = false;
-		s.globals.pruneSourceCheckpoints = true;
 		s.globals.persistSegmentSnapshotsDuringTraining = true;
+		s.globals.metricsProject = "shared-project";
 
 		StageSettings a;
 		a.stageName            = "ball-chase";
@@ -64,17 +66,17 @@ TEST(ForgeSettings, RoundTripPreservesAllFields) {
 	ForgeSettings original = MakeSampleSettings();
 	fs::path path = TempPath("roundtrip.json");
 
-	ASSERT_TRUE(GGL::JsonSaveToFile(original, path));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(original, path));
 	ForgeSettingsLoadResult loaded = LoadForgeSettings(path);
 	ASSERT_TRUE(loaded.ok);
 
 	ASSERT_EQ(loaded.value.agentName, original.agentName);
 	ASSERT_EQ(loaded.value.buildName, original.buildName);
 	ASSERT_EQ(loaded.value.globals.metricsEnabled, original.globals.metricsEnabled);
-	ASSERT_EQ(loaded.value.globals.pruneSourceCheckpoints, original.globals.pruneSourceCheckpoints);
 	ASSERT_EQ(
 		loaded.value.globals.persistSegmentSnapshotsDuringTraining,
 		original.globals.persistSegmentSnapshotsDuringTraining);
+	ASSERT_EQ(loaded.value.globals.metricsProject, original.globals.metricsProject);
 	ASSERT_EQ(loaded.value.stages.size(), original.stages.size());
 	ASSERT_EQ(loaded.value.stages[0].stageName, std::string("ball-chase"));
 	ASSERT_EQ(loaded.value.stages[0].targetTotalTimesteps, uint64_t(100'000'000));
@@ -126,7 +128,7 @@ TEST(ForgeSettings, RoundTripPreservesBootstrapModes)
 		original.stages.push_back(stage);
 
 		fs::path path = TempPath(testCase.fileName);
-		ASSERT_TRUE(GGL::JsonSaveToFile(original, path));
+		ASSERT_TRUE(RocketForge::JsonSaveToFile(original, path));
 		ForgeSettingsLoadResult loaded = LoadForgeSettings(path);
 		ASSERT_TRUE(loaded.ok);
 		ASSERT_TRUE(loaded.value.stages[0].bootstrap.mode == testCase.mode);
@@ -185,10 +187,93 @@ TEST(ForgeSettings, OldEngineVersionKeyStillLoads)
 	ASSERT_EQ(loaded.value.stages.size(), 1u);
 
 	nlohmann::json saved;
-	GGL::JsonSave(loaded.value, saved);
+	RocketForge::JsonSave(loaded.value, saved);
 	EXPECT_FALSE(saved.at("globals").contains("engineVersion"));
 
 	fs::remove(path);
+}
+
+TEST(ForgeSettings, RemovedPruneSourceKeyStillLoads) {
+	fs::path path = TempPath("removed_prune_source.json");
+	std::ofstream out(path);
+	out << R"({
+		"schemaVersion": 3,
+		"agentName": "example-agent",
+		"buildName": "V2",
+		"globals": { "metricsEnabled": false, "pruneSourceCheckpoints": true },
+		"stages": [ { "stageName": "ball-chase", "targetTotalTimesteps": 1000 } ]
+	})";
+	out.close();
+
+	ForgeSettingsLoadResult loaded = LoadForgeSettings(path);
+	EXPECT_TRUE(loaded.errors.empty());
+	ASSERT_TRUE(loaded.ok);
+	EXPECT_FALSE(loaded.value.globals.metricsEnabled);
+	ASSERT_EQ(loaded.value.stages.size(), 1u);
+
+	nlohmann::json saved;
+	RocketForge::JsonSave(loaded.value, saved);
+	EXPECT_FALSE(saved.at("globals").contains("pruneSourceCheckpoints"));
+
+	fs::remove(path);
+}
+
+TEST(ModelBenchmarkSettings, LegacyRatingConvertsOnceAndLegacyStoppingWidthKeepsItsValue) {
+	const auto old = DeserializeModelBenchmarkSettings(
+		R"({"maxEloUncertaintyRange":25,"eloRangeConfidence":0.9,"selectedModels":[{"skillRating":-80,"hasSkillRating":true}]})"
+	);
+
+	ASSERT_TRUE(old.ok);
+	ASSERT_EQ(old.value.maxMmrUncertaintyRange, 25.0f);
+	ASSERT_EQ(old.value.mmrRangeConfidence, 0.9f);
+	ASSERT_NEAR(old.value.selectedModels.at(0).skillRating, -80 * RocketForge::LEGACY_MMR_MULTIPLIER, 1e-6);
+
+	const auto saved = DeserializeModelBenchmarkSettings(SerializeModelBenchmarkSettings(old.value));
+	ASSERT_TRUE(saved.ok);
+
+	ASSERT_EQ(saved.value.maxMmrUncertaintyRange, old.value.maxMmrUncertaintyRange);
+	ASSERT_EQ(saved.value.selectedModels.at(0).skillRating, old.value.selectedModels.at(0).skillRating);
+}
+
+TEST(ModelBenchmarkSettings, PlaysOnV3UnlessTheFileNamesAnotherEngine) {
+	const auto unnamed = DeserializeModelBenchmarkSettings("{}");
+	ASSERT_TRUE(unnamed.ok);
+	EXPECT_EQ(unnamed.value.engineVersion, 3);
+
+	const auto v2 = DeserializeModelBenchmarkSettings(R"({"engineVersion":2})");
+	ASSERT_TRUE(v2.ok);
+	EXPECT_EQ(v2.value.engineVersion, 2);
+}
+
+TEST(ModelBenchmarkSettings, RetiredFieldsMigrateAndAreNotSavedAgain) {
+	const auto old = DeserializeModelBenchmarkSettings(R"({"engineVersion":3,"includeOtherSimulatorResults":true,"allMatchups":true,)"
+													   R"("matchSavedConditions":false,"ratingTargetsOnly":true})");
+
+	ASSERT_TRUE(old.ok);
+	EXPECT_FALSE(old.value.reuseSelectedEngine);
+	EXPECT_EQ(old.value.reuseEngineVersions, (std::vector<int>{2, 3}));
+
+	const nlohmann::json saved = nlohmann::json::parse(SerializeModelBenchmarkSettings(old.value));
+	EXPECT_FALSE(saved.contains("includeOtherSimulatorResults"));
+	EXPECT_FALSE(saved.contains("allMatchups"));
+	EXPECT_FALSE(saved.contains("matchSavedConditions"));
+	EXPECT_FALSE(saved.contains("ratingTargetsOnly"));
+}
+
+TEST(ModelBenchmarkSettings, RetiredEngineZeroMergesIntoV2) {
+	nlohmann::json merged = {
+		{"reuseEngineVersions", {0, 2, 3}},
+		{"reuseEnvironmentKeys", {{"0", {"legacy-major:0,", "b"}}, {"2", {"a"}}, {"3", {"c"}}}},
+	};
+	RocketForge::MigrateModelBenchmarkSettings(merged);
+	EXPECT_EQ(merged["reuseEngineVersions"], nlohmann::json({2, 3}));
+	EXPECT_EQ(merged["reuseEnvironmentKeys"], nlohmann::json({{"2", {"a", "b", "legacy-major:2,"}}, {"3", {"c"}}}));
+
+	// A missing entry selects every environment, so v2 keeps selecting all of them.
+	nlohmann::json all = {{"reuseEngineVersions", {0}}, {"reuseEnvironmentKeys", {{"2", {"a"}}}}};
+	RocketForge::MigrateModelBenchmarkSettings(all);
+	EXPECT_EQ(all["reuseEngineVersions"], nlohmann::json({2}));
+	EXPECT_EQ(all["reuseEnvironmentKeys"], nlohmann::json::object());
 }
 
 TEST(ModelBenchmarkSettings, RoundTripPreservesAllFields) {
@@ -202,8 +287,8 @@ TEST(ModelBenchmarkSettings, RoundTripPreservesAllFields) {
 	original.run2v2 = false;
 	original.betterConfidence = 0.90f;
 	original.stopWhenRankingKnown = true;
-	original.eloRangeConfidence = 0.99f;
-	original.maxEloUncertaintyRange = 25.0f;
+	original.mmrRangeConfidence = 0.99f;
+	original.maxMmrUncertaintyRange = 25.0f;
 	original.runUntilMaxGames = true;
 	original.collectOptionalStats = false;
 	original.seed = uint64_t{ 17375808098319191535ULL };
@@ -225,7 +310,7 @@ TEST(ModelBenchmarkSettings, RoundTripPreservesAllFields) {
 	original.selectedModels.push_back(selected);
 
 	fs::path path = TempPath("model_benchmark_settings.json");
-	ASSERT_TRUE(GGL::JsonSaveToFile(original, path));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(original, path));
 	ModelBenchmarkSettingsLoadResult loaded = LoadModelBenchmarkSettings(path);
 	ASSERT_TRUE(loaded.ok);
 
@@ -238,8 +323,8 @@ TEST(ModelBenchmarkSettings, RoundTripPreservesAllFields) {
 	ASSERT_FALSE(loaded.value.run2v2);
 	ASSERT_EQ(loaded.value.betterConfidence, 0.90f);
 	ASSERT_TRUE(loaded.value.stopWhenRankingKnown);
-	ASSERT_EQ(loaded.value.eloRangeConfidence, 0.99f);
-	ASSERT_EQ(loaded.value.maxEloUncertaintyRange, 25.0f);
+	ASSERT_EQ(loaded.value.mmrRangeConfidence, 0.99f);
+	ASSERT_EQ(loaded.value.maxMmrUncertaintyRange, 25.0f);
 	ASSERT_TRUE(loaded.value.runUntilMaxGames);
 	ASSERT_FALSE(loaded.value.collectOptionalStats);
 	ASSERT_EQ(loaded.value.seed, uint64_t{ 17375808098319191535ULL });
@@ -264,6 +349,82 @@ TEST(ModelBenchmarkSettings, RoundTripPreservesAllFields) {
 	ASSERT_TRUE(loaded.value.selectedModels[0].hasSkillRating);
 
 	fs::remove(path);
+}
+
+TEST(ModelBenchmarkSettings, EachGameModeRemembersItsOwnSetupAcrossAReload) {
+	using RocketSim::GameMode;
+
+	ModelBenchmarkSettings settings;
+	EXPECT_EQ(nlohmann::json::parse(SerializeModelBenchmarkSettings(settings)).count("otherGameModes"), size_t(0));
+
+	settings.presetName = "soccar preset";
+	settings.reuseEnvironmentKeys[3] = {"soccar environment"};
+	settings.selectedModels.emplace_back().versionId = "soccar model";
+	settings.numArenas = 77;
+	settings.reuseSelectedEngine = false;
+	settings.reuseEngineVersions = {2, 3};
+
+	// A mode used for the first time starts without models, but with the current test settings.
+	settings.SwitchGameMode(GameMode::DROPSHOT);
+	EXPECT_EQ(settings.gameMode, GameMode::DROPSHOT);
+	EXPECT_TRUE(settings.presetName.empty());
+	EXPECT_TRUE(settings.reuseEnvironmentKeys.empty());
+	EXPECT_TRUE(settings.selectedModels.empty());
+	EXPECT_EQ(settings.numArenas, 77);
+	EXPECT_TRUE(settings.reuseSelectedEngine);
+	EXPECT_TRUE(settings.reuseEngineVersions.empty());
+
+	settings.selectedModels.emplace_back().versionId = "dropshot model";
+	settings.numArenas = 20;
+	settings.libraryPath = "shared.sqlite";
+
+	ModelBenchmarkSettingsLoadResult loaded = DeserializeModelBenchmarkSettings(SerializeModelBenchmarkSettings(settings));
+	ASSERT_TRUE(loaded.ok);
+	EXPECT_EQ(loaded.value.gameMode, GameMode::DROPSHOT);
+
+	loaded.value.SwitchGameMode(GameMode::SOCCAR);
+	EXPECT_EQ(loaded.value.presetName, "soccar preset");
+	EXPECT_EQ(loaded.value.numArenas, 77);
+	EXPECT_FALSE(loaded.value.reuseSelectedEngine);
+	EXPECT_EQ(loaded.value.reuseEngineVersions, (std::vector<int>{2, 3}));
+	EXPECT_EQ(loaded.value.libraryPath, fs::path("shared.sqlite"));
+	EXPECT_EQ(loaded.value.reuseEnvironmentKeys, (std::map<int, std::vector<std::string>>{{3, {"soccar environment"}}}));
+	ASSERT_EQ(loaded.value.selectedModels.size(), size_t(1));
+	EXPECT_EQ(loaded.value.selectedModels[0].versionId, "soccar model");
+
+	loaded.value.SwitchGameMode(GameMode::HOOPS);
+	loaded.value.SwitchGameMode(GameMode::DROPSHOT);
+	ASSERT_EQ(loaded.value.selectedModels.size(), size_t(1));
+	EXPECT_EQ(loaded.value.selectedModels[0].versionId, "dropshot model");
+	EXPECT_EQ(loaded.value.otherGameModes.size(), size_t(2));
+}
+
+TEST(ModelBenchmarkSettings, IgnoresRememberedSetupsThatCannotBeSelected) {
+	const nlohmann::json saved = {
+		{"gameMode", "Soccar"},
+		{"otherGameModes",
+		 {{"Soccar", {{"presetName", "second Soccar"}}},
+		  {"The Void", {{"presetName", "unsupported"}}},
+		  {"Rugby", {{"presetName", "unknown"}}},
+		  {"Hoops", {{"presetName", "hoops preset"}, {"gameMode", "Dropshot"}}}}}
+	};
+
+	const ModelBenchmarkSettings loaded = DeserializeModelBenchmarkSettings(saved.dump()).value;
+	ASSERT_EQ(loaded.otherGameModes.size(), size_t(1));
+	EXPECT_EQ(loaded.otherGameModes[0].gameMode, RocketSim::GameMode::HOOPS);
+	EXPECT_EQ(loaded.otherGameModes[0].presetName, "hoops preset");
+}
+
+TEST(ModelBenchmarkSettings, AGameModeTheBenchmarkCannotPlayIsAnError) {
+	EXPECT_EQ(DeserializeModelBenchmarkSettings("{}").value.gameMode, RocketSim::GameMode::SOCCAR);
+
+	for (const char* mode : {"The Void", "Rugby"}) {
+		SCOPED_TRACE(mode);
+		const auto loaded = DeserializeModelBenchmarkSettings(nlohmann::json{{"gameMode", mode}}.dump());
+		EXPECT_FALSE(loaded.ok);
+		ASSERT_FALSE(loaded.errors.empty());
+		EXPECT_EQ(loaded.errors[0].path, "gameMode");
+	}
 }
 
 TEST(ModelBenchmarkSettings, LoadMissingPrimaryDefaultsTrue) {
@@ -321,21 +482,38 @@ TEST(ForgeSettings, ValidationRejectsNonIncreasingTargets) {
 	ForgeSettings s;
 	s.schemaVersion = kForgeSettingsSchemaVersion;
 	s.agentName     = "example-agent";
-	StageSettings a; a.stageName = "example-ball-chase"; a.targetTotalTimesteps = 100;
+	StageSettings a; a.stageName = "example-basic-score"; a.targetTotalTimesteps = 100;
 	StageSettings b; b.stageName = "tactics";            b.targetTotalTimesteps = 50;
 	s.stages = { a, b };
 	auto errors = ValidateForgeSettings(s);
 	ASSERT_FALSE(errors.empty());
 }
 
+TEST(ForgeSettings, ValidationRejectsMetricsInABuildWithoutPython) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+
+	ForgeSettings settings = MakeDefaultForgeSettings("example-agent", "example-basic-score");
+	const bool buildHasMetrics = true;
+	const bool buildLacksMetrics = false;
+
+	settings.globals.metricsEnabled = true;
+	EXPECT_TRUE(ValidateForgeSettings(settings, buildHasMetrics).empty());
+
+	const std::vector<std::string> errors = ValidateForgeSettings(settings, buildLacksMetrics);
+	ASSERT_EQ(errors.size(), 1u);
+	EXPECT_NE(errors[0].find("ROCKETFORGE_WITH_PYTHON=OFF"), std::string::npos);
+
+	settings.globals.metricsEnabled = false;
+	EXPECT_TRUE(ValidateForgeSettings(settings, buildLacksMetrics).empty());
+}
+
 TEST(ForgeSettings, ValidationAllowsDuplicateStageNames) {
-	RocketForge::StageRegistry::Register(
+	RocketForge::StageRegistry::RegisterOrReplace(
 		"test-duplicate-stage",
-		nullptr,
-		RocketForge::StageCompatInfo{});
-	AgentRegistry::Register(
-		"test-settings-agent",
-		[]() { return std::make_unique<Agent>(); });
+		[](std::unique_ptr<Agent> agent) { return std::make_unique<RocketForge::TrainingStage>(std::move(agent)); },
+		RocketForge::StageCompatInfo{}
+	);
+	AgentRegistry::RegisterOrReplace("test-settings-agent", []() { return std::make_unique<Agent>(); });
 
 	ForgeSettings s;
 	s.schemaVersion = kForgeSettingsSchemaVersion;
@@ -345,6 +523,16 @@ TEST(ForgeSettings, ValidationAllowsDuplicateStageNames) {
 	s.stages = { a, b };
 	auto errors = ValidateForgeSettings(s);
 	ASSERT_TRUE(errors.empty());
+
+	StageSettings transfer = a;
+	transfer.targetTotalTimesteps = 0;
+	transfer.transfer.emplace();
+	transfer.transfer->teacherAgent = s.agentName;
+	transfer.transfer->teacherCheckpoint = "teacher/100";
+	s.stages = { a, transfer, b };
+	EXPECT_TRUE(ValidateForgeSettings(s).empty());
+	s.stages.back().targetTotalTimesteps = a.targetTotalTimesteps;
+	EXPECT_FALSE(ValidateForgeSettings(s).empty());
 }
 
 namespace {
@@ -355,7 +543,7 @@ namespace {
 
 		for (uint64_t target : targets) {
 			StageSettings stage;
-			stage.stageName = "example-ball-chase";
+			stage.stageName = "example-basic-score";
 			stage.targetTotalTimesteps = target;
 			settings.stages.push_back(stage);
 		}
@@ -365,6 +553,32 @@ namespace {
 	bool AnyErrorContains(const std::vector<std::string>& errors, const std::string& text) {
 		return std::any_of(errors.begin(), errors.end(), [&](const std::string& error) { return error.find(text) != std::string::npos; });
 	}
+}
+
+TEST(ForgeSettingsValidation, ArmCannotOverrideWhatTheMachineSets) {
+	using namespace RocketForgeTraining;
+	const auto games = [](const char* value) { return StageParameterOverride{.group = "Environment", .name = "Games", .value = value}; };
+
+	ForgeSettings settings;
+	settings.schemaVersion = kForgeSettingsSchemaVersion;
+	settings.agentName = "example-agent";
+	settings.paramTest.emplace();
+	settings.paramTest->chain = {{"example-basic-score", 1000}};
+	settings.paramTest->arms.resize(1);
+	settings.paramTest->arms[0].name = "wide";
+	settings.paramTest->arms[0].parameterOverrides = {games("256")};
+
+	const auto hasClash = [&settings] {
+		for (const std::string& error : ValidateForgeSettings(settings))
+			if (error.find("Arm 'wide': Environment / Games would have no effect") != std::string::npos)
+				return true;
+
+		return false;
+	};
+
+	EXPECT_FALSE(hasClash());
+	settings.globals.executionOverrides = {games("128")};
+	EXPECT_TRUE(hasClash());
 }
 
 TEST(ForgeSettingsValidation, ChainStartRestartsTheAscendingTargetRule) {
@@ -406,11 +620,11 @@ TEST(ForgeSettings, SerializeRoundTripPreservesAllFields) {
 	settings.globals.debug.gameSpeed = 2.f;
 
 	StageSettings stage;
-	stage.stageName = "example-ball-chase";
+	stage.stageName = "example-basic-score";
 	stage.targetTotalTimesteps = 1000000;
 	stage.branchName = "experiment";
 	stage.versionIncrement = VersionIncrement::Major;
-	stage.versionOverride = GGL::SegmentVersionNumber{ 3, 1 };
+	stage.versionOverride = RocketForge::SegmentVersionNumber{3, 1};
 	stage.bootstrap.mode = BootstrapConfig::Mode::LoadFromOtherStage;
 	stage.bootstrap.sourceStage = "other-stage";
 	stage.parameterOverrides.push_back({ StageParameterOverrideKind::RewardWeight, "Rewards", "TouchBall", "2.5" });
@@ -418,10 +632,10 @@ TEST(ForgeSettings, SerializeRoundTripPreservesAllFields) {
 	settings.stages.push_back(stage);
 
 	nlohmann::json j;
-	GGL::JsonSave(settings, j);
+	RocketForge::JsonSave(settings, j);
 
 	// Spot-check exact on-disk key names (backward compatibility).
-	ASSERT_EQ(j["stages"][0]["stageName"].get<std::string>(), "example-ball-chase");
+	ASSERT_EQ(j["stages"][0]["stageName"].get<std::string>(), "example-basic-score");
 	ASSERT_EQ(j["stages"][0]["versionIncrement"].get<std::string>(), "major");
 	ASSERT_EQ(j["stages"][0]["bootstrap"]["mode"].get<std::string>(), "loadFromOtherStage");
 	ASSERT_EQ(j["stages"][0]["versionOverride"]["major"].get<int>(), 3);
@@ -429,7 +643,7 @@ TEST(ForgeSettings, SerializeRoundTripPreservesAllFields) {
 	ASSERT_TRUE(j["stages"][0]["bootstrap"]["sourceVersionId"].is_null());   // empty string -> null
 
 	ForgeSettings loaded;
-	std::vector<std::string> errors = GGL::JsonLoad(j, loaded);
+	std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(j, loaded);
 	ASSERT_TRUE(errors.empty());
 	ASSERT_EQ(loaded.stages[0].branchName, "experiment");
 	ASSERT_TRUE(loaded.stages[0].versionOverride.has_value());
@@ -437,41 +651,71 @@ TEST(ForgeSettings, SerializeRoundTripPreservesAllFields) {
 	ASSERT_EQ(loaded.stages[0].parameterOverrides.size(), size_t(1));
 }
 
-TEST(ForgeSettings, LegacyCreatedVersionIdWinsWhenPrimaryIsEmptyString) {
+TEST(ForgeSettings, MigrationDropsOverridesOfRetiredHyperparameters) {
 	using namespace RocketForgeTraining;
-
-	// The old loader fell back to the legacy key whenever the resulting VALUE was empty,
-	// not only when the primary key was absent — an explicit empty "createdSegmentId" must
-	// still defer to "createdVersionId".
-	nlohmann::json stageJson = { { "stageName", "s" }, { "createdSegmentId", "" }, { "createdVersionId", "v1.2" } };
 
 	StageSettings stage;
-	std::vector<std::string> errors = GGL::JsonLoad(stageJson, stage);
-	ASSERT_TRUE(errors.empty());
-	ASSERT_EQ(stage.createdSegmentId, "v1.2");
+	stage.stageName = "example-basic-score";
+	stage.parameterOverrides.push_back({ StageParameterOverrideKind::Hyperparameter, "Training", "Use Half Precision", "true" });
+	stage.parameterOverrides.push_back({ StageParameterOverrideKind::Hyperparameter, "Training", "Epochs", "3" });
+	ForgeSettings settings;
+	settings.stages.push_back(stage);
+
+	nlohmann::json j;
+	RocketForge::JsonSave(settings, j);
+	RocketForge::MigrateForgeSettings(j);
+
+	ForgeSettings loaded;
+	ASSERT_TRUE(RocketForge::JsonLoad(j, loaded).empty());
+	ASSERT_EQ(loaded.stages[0].parameterOverrides.size(), size_t(1));
+	ASSERT_EQ(loaded.stages[0].parameterOverrides[0].name, std::string("Epochs"));
 }
 
-TEST(ForgeSettings, PerformanceCoresOnlyRoundTripsAndDefaultsOff) {
+TEST(ForgeSettings, ParamTestMigrationDropsOverridesOfRetiredHyperparameters) {
 	using namespace RocketForgeTraining;
 
-	GlobalSettings defaults;
-	ASSERT_FALSE(defaults.performanceCoresOnly);
+	const StageParameterOverride retired = { StageParameterOverrideKind::Hyperparameter, "Training", "Use Half Precision", "true" };
+	const StageParameterOverride kept = { StageParameterOverrideKind::Hyperparameter, "Training", "Epochs", "3" };
 
-	GlobalSettings enabled;
-	enabled.performanceCoresOnly = true;
+	ParamTestArm arm;
+	arm.name = "arm";
+	arm.parameterOverrides = { retired, kept };
+	ParamTestChainStage chainStage;
+	chainStage.stageName = "example-basic-score";
+	chainStage.parameterOverrides = { retired, kept };
 
-	nlohmann::json saved;
-	GGL::JsonSave(enabled, saved);
-	ASSERT_TRUE(saved["performanceCoresOnly"].get<bool>());
+	nlohmann::json armJson, chainJson;
+	RocketForge::JsonSave(arm, armJson);
+	RocketForge::JsonSave(chainStage, chainJson);
 
-	GlobalSettings reloaded;
-	ASSERT_TRUE(GGL::JsonLoad(saved, reloaded).empty());
-	ASSERT_TRUE(reloaded.performanceCoresOnly);
+	nlohmann::json settings = {{"paramTest", {{"arms", nlohmann::json::array({armJson})}, {"chain", nlohmann::json::array({chainJson})}}}};
+	RocketForge::MigrateForgeSettings(settings);
+	armJson = settings["paramTest"]["arms"][0];
+	chainJson = settings["paramTest"]["chain"][0];
 
-	nlohmann::json withoutKey = { { "metricsEnabled", false } };
-	GlobalSettings loadedWithoutKey;
-	GGL::JsonLoad(withoutKey, loadedWithoutKey);
-	ASSERT_FALSE(loadedWithoutKey.performanceCoresOnly);
+	ParamTestArm loadedArm;
+	ParamTestChainStage loadedChainStage;
+	ASSERT_TRUE(RocketForge::JsonLoad(armJson, loadedArm).empty());
+	ASSERT_TRUE(RocketForge::JsonLoad(chainJson, loadedChainStage).empty());
+
+	ASSERT_EQ(loadedArm.parameterOverrides.size(), size_t(1));
+	ASSERT_EQ(loadedArm.parameterOverrides[0].name, std::string("Epochs"));
+	ASSERT_EQ(loadedChainStage.parameterOverrides.size(), size_t(1));
+	ASSERT_EQ(loadedChainStage.parameterOverrides[0].name, std::string("Epochs"));
+}
+
+TEST(ForgeSettings, MigratedCreatedVersionIdFillsAnEmptyCreatedSegmentId) {
+	using namespace RocketForgeTraining;
+
+	nlohmann::json stageJson = { { "stageName", "s" }, { "createdSegmentId", "" }, { "createdVersionId", "v1.2" } };
+	nlohmann::json settings = {{"stages", nlohmann::json::array({stageJson})}};
+	RocketForge::MigrateForgeSettings(settings);
+	ASSERT_FALSE(settings["stages"][0].contains("createdVersionId"));
+
+	StageSettings stage;
+	std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(settings["stages"][0], stage);
+	ASSERT_TRUE(errors.empty());
+	ASSERT_EQ(stage.createdSegmentId, "v1.2");
 }
 
 TEST(ModelBenchmarkSettings, KickoffSamplingRoundTripsAndDefaultsForLegacyFiles)
@@ -495,7 +739,7 @@ namespace {
 	ParamTestSettings MakeSampleParamTest() {
 		ParamTestSettings paramTest;
 		paramTest.start.mode = ParamTestStart::Mode::Segment;
-		paramTest.start.sourceStage = "example-ball-chase";
+		paramTest.start.sourceStage = "example-basic-score";
 		paramTest.start.sourceSegmentId = "v1.02";
 
 		StageParameterOverride rewardOverride;
@@ -505,7 +749,7 @@ namespace {
 		rewardOverride.value = "0.5";
 
 		ParamTestChainStage first;
-		first.stageName = "example-ball-chase";
+		first.stageName = "example-basic-score";
 		first.targetTotalTimesteps = 50'000'000;
 		first.warmStartPolicy = false;
 		first.warmStartIterations = 7;
@@ -542,7 +786,7 @@ namespace {
 
 	nlohmann::json SaveToJson(const ForgeSettings& settings) {
 		nlohmann::json saved;
-		GGL::JsonSave(settings, saved);
+		RocketForge::JsonSave(settings, saved);
 
 		return saved;
 	}
@@ -565,7 +809,7 @@ TEST(ForgeSettings, ParamTestRoundTripsThroughJson) {
 	const ForgeSettings original = MakeParamTestFile();
 
 	ForgeSettings loaded;
-	const std::vector<std::string> errors = GGL::JsonLoad(SaveToJson(original), loaded);
+	const std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(SaveToJson(original), loaded);
 	ASSERT_TRUE(errors.empty());
 	ASSERT_TRUE(loaded.paramTest.has_value());
 
@@ -648,7 +892,7 @@ TEST(ForgeSettings, StartsNewChainIsWrittenOnlyWhenTrueAndSurvivesARoundTrip) {
 	ASSERT_TRUE(saved["stages"][1]["startsNewChain"].get<bool>());
 
 	ForgeSettings loaded;
-	ASSERT_TRUE(GGL::JsonLoad(saved, loaded).empty());
+	ASSERT_TRUE(RocketForge::JsonLoad(saved, loaded).empty());
 	ASSERT_FALSE(loaded.stages[0].startsNewChain);
 	ASSERT_TRUE(loaded.stages[1].startsNewChain);
 }
@@ -658,26 +902,40 @@ TEST(ForgeSettings, ParamTestOriginIsNotSerialized) {
 	settings.stages[0].paramTestOrigin = ParamTestOrigin{ 1, 2 };
 
 	ForgeSettings loaded;
-	ASSERT_TRUE(GGL::JsonLoad(SaveToJson(settings), loaded).empty());
+	ASSERT_TRUE(RocketForge::JsonLoad(SaveToJson(settings), loaded).empty());
 	ASSERT_FALSE(loaded.stages[0].paramTestOrigin.has_value());
 }
 
-TEST(ForgeSettings, SchemaVersionFollowsTheFeaturesInUse) {
+TEST(ForgeSettings, SavesTheCurrentSchemaVersionAndATransferRoundTrips) {
 	ForgeSettings queue = MakeSampleSettings();
-	ASSERT_EQ(RequiredSchemaVersion(queue), 1);
-	ASSERT_EQ(SaveToJson(queue)["schemaVersion"].get<int>(), 1);
+	ASSERT_EQ(SaveToJson(queue)["schemaVersion"].get<int>(), kForgeSettingsSchemaVersion);
 
 	queue.stages[1].startsNewChain = true;
-	ASSERT_EQ(RequiredSchemaVersion(queue), 2);
-	ASSERT_EQ(SaveToJson(queue)["schemaVersion"].get<int>(), 2);
+	queue.stages[0].transfer.emplace();
+	queue.stages[0].transfer->teacherAgent = "example-agent";
+	queue.stages[0].transfer->teacherCheckpoint = "saved/1000";
+	queue.stages[0].transfer->actionMap = { 1, 0 };
+	queue.stages[0].transfer->evaluationIntervalSteps = 80'000'000;
+	queue.stages[0].transfer->evaluationGamesPerMode = 21;
+	queue.stages[0].transfer->evaluationSeconds = 90;
+	const nlohmann::json saved = SaveToJson(queue);
+	ASSERT_EQ(saved["schemaVersion"].get<int>(), kForgeSettingsSchemaVersion);
+	ForgeSettings restored;
+	ASSERT_TRUE(RocketForge::JsonLoad(saved, restored).empty());
+	ASSERT_EQ(restored.stages[0].transfer->actionMap, queue.stages[0].transfer->actionMap);
+	EXPECT_EQ(restored.stages[0].transfer->evaluationIntervalSteps, 80'000'000);
+	EXPECT_EQ(restored.stages[0].transfer->evaluationGamesPerMode, 21);
+	EXPECT_EQ(restored.stages[0].transfer->evaluationSeconds, 90);
+	ASSERT_EQ(restored.stages[0].EffectiveTarget(), queue.stages[0].targetTotalTimesteps);
+	restored.stages[0].targetTotalTimesteps = 0;
+	EXPECT_EQ(restored.stages[0].EffectiveTarget(), UINT64_MAX);
 
 	const ForgeSettings paramTestFile = MakeParamTestFile();
-	ASSERT_EQ(RequiredSchemaVersion(paramTestFile), 2);
-	ASSERT_EQ(SaveToJson(paramTestFile)["schemaVersion"].get<int>(), 2);
+	ASSERT_EQ(SaveToJson(paramTestFile)["schemaVersion"].get<int>(), kForgeSettingsSchemaVersion);
 }
 
-TEST(ForgeSettings, LoadsSchemaOneAndTwoFiles) {
-	for (int version : { 1, 2 }) {
+TEST(ForgeSettings, LoadsSupportedSchemas) {
+	for (int version : { 1, 2, 3 }) {
 		SCOPED_TRACE(version);
 		const std::string text = R"({ "schemaVersion": )" + std::to_string(version) + R"(, "agentName": "x", "globals": {}, "stages": [] })";
 		ForgeSettingsLoadResult result = LoadFromText("schema_range_" + std::to_string(version), text);
@@ -687,7 +945,7 @@ TEST(ForgeSettings, LoadsSchemaOneAndTwoFiles) {
 }
 
 TEST(ForgeSettings, RejectsANewerSchema) {
-	ForgeSettingsLoadResult result = LoadFromText("schema_three", R"({ "schemaVersion": 3, "agentName": "x", "globals": {}, "stages": [] })");
+	ForgeSettingsLoadResult result = LoadFromText("schema_four", R"({ "schemaVersion": 4, "agentName": "x", "globals": {}, "stages": [] })");
 	ASSERT_FALSE(result.ok);
 }
 
@@ -722,11 +980,11 @@ TEST(ForgeSettings, ChainStageRejectsFieldsTheExpansionOwns) {
 		saved["paramTest"]["chain"][1][key] = nlohmann::json::object();
 
 		ForgeSettings loaded;
-		const std::vector<std::string> errors = GGL::JsonLoad(saved, loaded);
+		const std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(saved, loaded);
 
 		bool namedKey = false;
-		for (const std::string& error : errors)
-			namedKey = namedKey || error.find(key) != std::string::npos;
+		for (const RocketForge::JsonError& error : errors)
+			namedKey = namedKey || error.ToString().find(key) != std::string::npos;
 
 		ASSERT_TRUE(namedKey);
 	}
@@ -749,16 +1007,24 @@ namespace {
 		std::vector<RLGC::WeightedReward> GetRewards() const override { return { { new OverrideValidationReward(), 1.f } }; }
 	};
 
+	class MissingOptimizerStage : public OverrideValidationStage {
+	public:
+		explicit MissingOptimizerStage(std::unique_ptr<Agent> agent) : OverrideValidationStage(std::move(agent)) {
+			learnerConfig.training.policy.customOptimizer = RocketForge::CustomOptimizerConfig{"NoSuchOptimizer"};
+		}
+	};
+
 	void RegisterOverrideValidationFixtures() {
-		AgentRegistry::Register(OVERRIDE_TEST_AGENT_NAME, [] {
+		AgentRegistry::RegisterOrReplace(OVERRIDE_TEST_AGENT_NAME, [] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = OVERRIDE_TEST_AGENT_NAME;
 			return agent;
 		});
-		RocketForge::StageRegistry::Register(
+		RocketForge::StageRegistry::RegisterOrReplace(
 			OVERRIDE_TEST_STAGE_NAME,
 			[](std::unique_ptr<Agent> agent) { return std::make_unique<OverrideValidationStage>(std::move(agent)); },
-			RocketForge::StageCompatInfo{});
+			RocketForge::StageCompatInfo{}
+		);
 	}
 
 	StageParameterOverride MakeOverride(
@@ -825,6 +1091,75 @@ namespace {
 	}
 }
 
+TEST(ForgeSettingsValidation, RejectsUnsupportedPpgSettingsBeforeStartingTheQueue) {
+	auto settings = MakeValidationParamTest();
+	auto& overrides = settings.paramTest->arms.front().parameterOverrides;
+
+	const auto algorithm = HyperparameterOverride("Training", "Algorithm", "ppg");
+	overrides = {algorithm, HyperparameterOverride("PPG", "Policy Epochs", "0")};
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), "policyEpochs"));
+
+	overrides = {algorithm, HyperparameterOverride("PPG", "Policy Epochs", "4294967297")};
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), "must be at most"));
+
+	overrides = {algorithm, HyperparameterOverride("PPG", "Aux Critic LR", "-0.01")};
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), "auxiliary learning rates"));
+
+	overrides = {algorithm, HyperparameterOverride("Training", "Training Precision", "fp16")};
+	EXPECT_FALSE(AnyErrorContains(ExpandAndValidate(settings), "FP16"));
+}
+
+TEST(ForgeSettingsValidation, RejectsAnUnregisteredOptimizerBeforeStartingTheQueue) {
+	ForgeSettings settings = MakeValidationParamTest();
+	RocketForge::StageRegistry::RegisterOrReplace(
+		OVERRIDE_TEST_STAGE_NAME,
+		[](std::unique_ptr<Agent> agent) { return std::make_unique<MissingOptimizerStage>(std::move(agent)); },
+		RocketForge::StageCompatInfo{}
+	);
+
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), "No optimizer is registered as \"NoSuchOptimizer\""));
+}
+
+TEST(ForgeSettingsValidation, RejectsPpoWithoutEpochsBeforeStartingTheQueue) {
+	auto settings = MakeValidationParamTest();
+	auto& overrides = settings.paramTest->arms.front().parameterOverrides;
+	overrides = {HyperparameterOverride("Training", "Epochs", "1")};
+	EXPECT_TRUE(ExpandAndValidate(settings).empty());
+	overrides = {HyperparameterOverride("Training", "Epochs", "0")};
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), "PPO epochs must be at least 1"));
+}
+
+TEST(ForgeSettingsValidation, ValidatesControllerBoundsAfterCombiningOverrides) {
+	auto settings = MakeValidationParamTest();
+	auto& overrides = settings.paramTest->arms.front().parameterOverrides;
+	overrides = {
+		HyperparameterOverride("Training", "Fisher Min Grad Share", "0.2"),
+		HyperparameterOverride("Training", "Fisher Max Grad Share", "0.3")
+	};
+	EXPECT_TRUE(ExpandAndValidate(settings).empty());
+	overrides.pop_back();
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), "minimum gradient share"));
+	overrides = {
+		HyperparameterOverride("Training", "Entropy Controller", "adaptive"),
+		HyperparameterOverride("Training", "Entropy Window Timesteps", "0")
+	};
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), "Entropy Window Timesteps must be positive"));
+}
+
+TEST(ForgeSettingsValidation, RejectsAnEntropyWindowTooShortToHoldFourIterations) {
+	auto settings = MakeValidationParamTest();
+	auto& overrides = settings.paramTest->arms.front().parameterOverrides;
+	const auto controller = HyperparameterOverride("Training", "Entropy Controller", "adaptive");
+	const auto iteration = HyperparameterOverride("Training", "Timesteps / Iteration", "50000");
+	const std::string error = "Entropy Window Timesteps must be at least four times Timesteps / Iteration";
+
+	overrides = {controller, iteration, HyperparameterOverride("Training", "Entropy Window Timesteps", "200000")};
+	EXPECT_FALSE(AnyErrorContains(ExpandAndValidate(settings), error));
+
+	overrides = {controller, iteration, HyperparameterOverride("Training", "Entropy Window Timesteps", "199999")};
+	EXPECT_TRUE(AnyErrorContains(ExpandAndValidate(settings), error));
+}
+
 TEST(ForgeSettingsValidation, BadOverrideInAnArmIsNamedBeforeAnythingRuns) {
 	ForgeSettings settings = MakeValidationParamTest();
 	ASSERT_TRUE(ExpandAndValidate(settings).empty());
@@ -880,6 +1215,114 @@ TEST(ForgeSettingsValidation, BadChainOverrideIsReportedOnceForItsChainStage) {
 	ASSERT_NE(errors[0].find("Epochz"), std::string::npos);
 	ASSERT_EQ(errors[1].rfind(prefix, 0), 0u);
 	ASSERT_NE(errors[1].find("NoSuchReward"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, RejectsInactiveHeadSettingsBeforeTheQueueStarts) {
+	RegisterOverrideValidationFixtures();
+	ForgeSettings settings;
+	settings.agentName = OVERRIDE_TEST_AGENT_NAME;
+	StageSettings stage;
+	stage.stageName = OVERRIDE_TEST_STAGE_NAME;
+	stage.targetTotalTimesteps = 100;
+	stage.parameterOverrides = {
+		HyperparameterOverride("Training", "HL-Gauss Bins", "32"),
+		HyperparameterOverride("Training", "HL-Gauss", "false"),
+	};
+	settings.stages = {stage};
+	const auto errors = ValidateForgeSettings(settings);
+	ASSERT_EQ(errors.size(), 1u);
+	EXPECT_NE(errors.front().find("HL-Gauss"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, RejectsInvalidGoalCriticSettingsInTheAffectedArm) {
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.paramTest->chain.resize(1);
+	for (const auto& invalid :
+		 {HyperparameterOverride("Training", "Goal Critic Beta", "-1"),
+		  HyperparameterOverride("Training", "Goal Critic LR", "-0.1"),
+		  HyperparameterOverride("Training", "Goal Gamma At Eight Ticks", "1.1")}) {
+		SCOPED_TRACE(invalid.name);
+		settings.paramTest->arms[1].parameterOverrides = {HyperparameterOverride("Training", "Goal Critic", "true"), invalid};
+		const auto errors = ExpandAndValidate(settings);
+		ASSERT_EQ(errors.size(), 1u);
+		EXPECT_EQ(errors.front(), ExpandedPrefix("b", 1) + "Invalid goal critic beta, learning rate or discount");
+	}
+}
+
+TEST(ForgeSettingsValidation, RewardLookupAllowsAnArmToSupplyRequiredHeadSettings) {
+	class QueueRewardStage : public OverrideValidationStage {
+	public:
+		using OverrideValidationStage::OverrideValidationStage;
+
+		std::vector<RLGC::WeightedReward> GetRewards() const override {
+			if (learnerConfig.sendMetrics)
+				return {};
+			return OverrideValidationStage::GetRewards();
+		}
+	};
+
+	ForgeSettings settings = MakeValidationParamTest();
+	settings.globals.metricsEnabled = false;
+	const std::string stageName = "reward-validation-with-invalid-reach";
+	RocketForge::StageRegistry::RegisterOrReplace(
+		stageName,
+		[](std::unique_ptr<Agent> agent) {
+			auto stage = std::make_unique<QueueRewardStage>(std::move(agent));
+			stage->learnerConfig.PPO().useReachability.emplace().lossWeight = 0;
+			return stage;
+		},
+		RocketForge::StageCompatInfo{}
+	);
+
+	settings.paramTest->chain.resize(1);
+	settings.paramTest->arms.resize(1);
+
+	auto& chainStage = settings.paramTest->chain.front();
+	chainStage.stageName = stageName;
+	chainStage.parameterOverrides = {RewardWeightOverride(OVERRIDE_TEST_REWARD_NAME, "2")};
+
+	const auto errors = ExpandAndValidate(settings);
+	ASSERT_EQ(errors.size(), 1u);
+	EXPECT_NE(errors.front().find("Reach LR and loss weight"), std::string::npos);
+
+	settings.paramTest->arms.front().parameterOverrides = {HyperparameterOverride("Training", "Reach Loss Weight", "0.5")};
+	EXPECT_TRUE(ExpandAndValidate(settings).empty());
+}
+
+TEST(ForgeSettingsValidation, RefusesAStageWhoseRewardsAllWeighNothing) {
+	RegisterOverrideValidationFixtures();
+	ForgeSettings settings;
+	settings.agentName = OVERRIDE_TEST_AGENT_NAME;
+	settings.globals.metricsEnabled = false;
+	StageSettings& entry = settings.stages.emplace_back();
+	entry.stageName = OVERRIDE_TEST_STAGE_NAME;
+	entry.targetTotalTimesteps = 100;
+	EXPECT_TRUE(ValidateForgeSettings(settings).empty());
+
+	entry.parameterOverrides = {RewardWeightOverride(OVERRIDE_TEST_REWARD_NAME, "0")};
+	const std::vector<std::string> errors = ValidateForgeSettings(settings);
+	ASSERT_EQ(errors.size(), 1u);
+	EXPECT_NE(errors.front().find("every reward has a weight of 0"), std::string::npos);
+}
+
+TEST(ForgeSettingsValidation, ReportsInvalidSavedSimulatorWithAndWithoutHyperparameters) {
+	RegisterOverrideValidationFixtures();
+	ForgeSettings settings;
+	settings.agentName = OVERRIDE_TEST_AGENT_NAME;
+	StageSettings& entry = settings.stages.emplace_back();
+	entry.stageName = OVERRIDE_TEST_STAGE_NAME;
+	entry.targetTotalTimesteps = 100;
+	entry.agentSetupOverride.emplace().trainingEngineVersion = 99;
+
+	for (bool withOverrides : {false, true}) {
+		SCOPED_TRACE(withOverrides);
+		if (withOverrides)
+			entry.parameterOverrides.push_back(HyperparameterOverride("Training", "Epochs", "1"));
+		const auto errors = ValidateForgeSettings(settings);
+		ASSERT_EQ(errors.size(), 1u);
+		EXPECT_EQ(errors.front().find("Stage 1 (" + entry.stageName + "): "), 0u);
+		EXPECT_NE(errors.front().find("unsupported simulator"), std::string::npos);
+	}
 }
 
 TEST(ForgeSettingsValidation, QueueOverridesAreCheckedToo) {
@@ -985,4 +1428,145 @@ TEST(ForgeSettingsValidation, ChainTargetsMustAscend) {
 	settings.paramTest->chain[0].targetTotalTimesteps = 0;
 	const std::string zeroTarget = "Chain stage 1 (" + std::string(OVERRIDE_TEST_STAGE_NAME) + "): targetTotalTimesteps must be > 0";
 	ASSERT_EQ(ErrorsContaining(ExpandAndValidate(settings), zeroTarget).size(), 1u);
+}
+
+namespace {
+
+	const char* const STATIC_ON_STAGE = "static-opponents-on-stage";
+	const char* const STATIC_OFF_STAGE = "static-opponents-off-stage";
+	const char* const STATIC_AGENT = "static-opponents-agent";
+
+	class StaticOnStage : public RocketForge::TrainingStage {
+	public:
+		explicit StaticOnStage(std::unique_ptr<Agent> agent) : TrainingStage(std::move(agent)) {
+			learnerConfig.opponents.trainAgainstStaticOpponents = true;
+		}
+	};
+
+	void RegisterStaticOpponentFixtures() {
+		AgentRegistry::RegisterOrReplace(STATIC_AGENT, [] {
+			auto agent = std::make_unique<Agent>();
+			agent->agentName = STATIC_AGENT;
+			return agent;
+		});
+		RocketForge::StageRegistry::RegisterOrReplace(
+			STATIC_ON_STAGE,
+			[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<StaticOnStage>(std::move(agent)); },
+			RocketForge::StageCompatInfo{}
+		);
+		RocketForge::StageRegistry::RegisterOrReplace(
+			STATIC_OFF_STAGE,
+			[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<RocketForge::TrainingStage>(std::move(agent)); },
+			RocketForge::StageCompatInfo{}
+		);
+	}
+}
+
+TEST(ForgeSettings, StaticOpponentsSettingRoundTripsUnsetTrueAndFalse) {
+	for (const std::optional<bool> value : {std::optional<bool>(), std::optional<bool>(true), std::optional<bool>(false)}) {
+		ForgeSettings settings;
+		StageSettings stage;
+		stage.stageName = "example-ball-chase";
+		stage.staticOpponentsEnabled = value;
+		settings.stages.push_back(stage);
+
+		nlohmann::json j;
+		RocketForge::JsonSave(settings, j);
+		ForgeSettings loaded;
+		ASSERT_TRUE(RocketForge::JsonLoad(j, loaded).empty());
+
+		ASSERT_EQ(loaded.stages[0].staticOpponentsEnabled, value);
+	}
+}
+
+TEST(ForgeSettings, StaticOpponentsSettingAbsentFromFileLoadsAsUnset) {
+	nlohmann::json j;
+	{
+		ForgeSettings settings;
+		StageSettings stage;
+		stage.stageName = "example-ball-chase";
+		stage.staticOpponentsEnabled = true;
+		settings.stages.push_back(stage);
+		RocketForge::JsonSave(settings, j);
+	}
+	j["stages"][0].erase("staticOpponentsEnabled");
+
+	ForgeSettings loaded;
+	ASSERT_TRUE(RocketForge::JsonLoad(j, loaded).empty());
+
+	ASSERT_FALSE(loaded.stages[0].staticOpponentsEnabled.has_value());
+}
+
+TEST(ForgeSettings, StageTrainsAgainstStaticOpponentsFollowsTheStageUnlessSet) {
+	RegisterStaticOpponentFixtures();
+
+	ASSERT_TRUE(StageTrainsAgainstStaticOpponents(STATIC_AGENT, STATIC_ON_STAGE, std::nullopt));
+	ASSERT_FALSE(StageTrainsAgainstStaticOpponents(STATIC_AGENT, STATIC_OFF_STAGE, std::nullopt));
+	ASSERT_FALSE(StageTrainsAgainstStaticOpponents(STATIC_AGENT, STATIC_ON_STAGE, false));
+	ASSERT_TRUE(StageTrainsAgainstStaticOpponents(STATIC_AGENT, STATIC_OFF_STAGE, true));
+	ASSERT_FALSE(StageTrainsAgainstStaticOpponents(STATIC_AGENT, "no-such-stage", std::nullopt));
+	ASSERT_FALSE(StageTrainsAgainstStaticOpponents("no-such-agent", STATIC_ON_STAGE, std::nullopt));
+}
+
+TEST(ForgeSettings, CreatedStageKeepsItsOwnWarmStartUnlessTheEntrySetsIt) {
+	class OwnWarmStartStage : public RocketForge::TrainingStage {
+	public:
+		explicit OwnWarmStartStage(std::unique_ptr<Agent> agent) : TrainingStage(std::move(agent)) {
+			learnerConfig.training.warmStart.enabled = false;
+			learnerConfig.training.warmStart.iterations = 5;
+		}
+	};
+
+	RegisterStaticOpponentFixtures();
+	const char* const stageName = "forge-settings-own-warm-start";
+	RocketForge::StageRegistry::RegisterOrReplace(
+		stageName,
+		[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<OwnWarmStartStage>(std::move(agent)); },
+		RocketForge::StageCompatInfo{}
+	);
+
+	StageSettings entry;
+	entry.stageName = stageName;
+	const auto unset = CreateTrainingStage(STATIC_AGENT, stageName, GlobalSettings{}, entry);
+	entry.warmStartPolicy = true;
+	entry.warmStartIterations = 7;
+	const auto set = CreateTrainingStage(STATIC_AGENT, stageName, GlobalSettings{}, entry);
+
+	ASSERT_TRUE(unset && set);
+	EXPECT_FALSE(unset->learnerConfig.training.warmStart.enabled);
+	EXPECT_EQ(unset->learnerConfig.training.warmStart.iterations, 5);
+	EXPECT_TRUE(set->learnerConfig.training.warmStart.enabled);
+	EXPECT_EQ(set->learnerConfig.training.warmStart.iterations, 7);
+
+	EXPECT_EQ(StageWarmStart(STATIC_AGENT, stageName).iterations, 5);
+	EXPECT_EQ(StageWarmStart(STATIC_AGENT, "no-such-stage").iterations, RocketForge::WarmStartConfig{}.iterations);
+}
+
+TEST(ForgeSettings, CreatedStageAppliesExecutionOverridesOverTheEntry) {
+	RegisterStaticOpponentFixtures();
+	StageSettings entry;
+	entry.stageName = STATIC_ON_STAGE;
+	entry.parameterOverrides = {{StageParameterOverrideKind::Hyperparameter, "Training", "Micro Batch Size", "25000"}};
+
+	GlobalSettings globals;
+	globals.executionOverrides = {{StageParameterOverrideKind::Hyperparameter, "Training", "Micro Batch Size", "50000"}};
+
+	auto stage = CreateTrainingStage(STATIC_AGENT, STATIC_ON_STAGE, globals, entry);
+
+	ASSERT_TRUE(stage);
+	EXPECT_EQ(stage->learnerConfig.rollout.microBatchSize, 50000);
+}
+
+TEST(ForgeSettings, CreatedStageKeepsItsOwnStaticOpponentsUnlessTheEntrySetsThem) {
+	RegisterStaticOpponentFixtures();
+	StageSettings entry;
+	entry.stageName = STATIC_ON_STAGE;
+
+	auto unset = CreateTrainingStage(STATIC_AGENT, STATIC_ON_STAGE, GlobalSettings{}, entry);
+	entry.staticOpponentsEnabled = false;
+	auto off = CreateTrainingStage(STATIC_AGENT, STATIC_ON_STAGE, GlobalSettings{}, entry);
+
+	ASSERT_TRUE(unset && off);
+	ASSERT_TRUE(unset->learnerConfig.opponents.trainAgainstStaticOpponents);
+	ASSERT_FALSE(off->learnerConfig.opponents.trainAgainstStaticOpponents);
 }

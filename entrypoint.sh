@@ -5,8 +5,8 @@
 # own save-and-exit runs, then exports the files its stage queue touches (see sync-manifest) to Cloudflare R2
 # (skipped when R2 is not configured). The queue segments' periodic autosaves (temp_checkpoints/)
 # ride along on every export as a crash backup: each launch pulls the newest one per segment,
-# which the trainer promotes to a durable checkpoint, then wipes the remote copies before training starts. See:
-#   docs/superpowers/specs/2026-05-31-remote-training-checkpoint-export-design.md
+# which the trainer promotes to a durable checkpoint, and the older ones are deleted after the run's first good export.
+# See Documentation/RemoteTraining/RemoteTraining.md.
 #
 # NOTE: `set -e` is intentionally NOT used — a failed export must not prevent us
 # from propagating the trainer's real exit code.
@@ -16,6 +16,9 @@ SRC_ROOT="/workspace/RocketForge"
 # Container-local capture target for the run log (see the exec-tee in main()).
 # Uploaded to R2 as a single fixed-name object, overwritten every run.
 LOG_FILE="/workspace/training.log"
+
+# The trainer's own run log (Logs/) would copy what the tee above already captures, and the container's Logs/ is lost on exit anyway.
+export ROCKETFORGE_DISABLE_RUN_LOG=1
 
 # Cloudflare R2 API tokens are scoped to a bucket with *Object* Read & Write and
 # CANNOT create buckets. rclone's default pre-upload step issues a CreateBucket call
@@ -35,6 +38,13 @@ RCLONE_SYNC_FLAGS=(--update --transfers 8 --checkers 16 -P)
 # The learner writes a temp checkpoint as several files over a few seconds;
 # skipping anything this fresh keeps a half-written checkpoint off R2 (it goes up next cycle).
 TEMP_CHECKPOINT_MIN_AGE=2m
+
+# The learner writes this file into every checkpoint. Every copy sends it after the checkpoint's other files,
+# so a checkpoint without it, on R2 or here, is one whose copy was cut off.
+CHECKPOINT_LAST_FILE=RUNNING_STATS.json
+
+# The remote autosave files that a good export makes safe to delete, one Bots-relative path per line.
+SUPERSEDED_AUTOSAVES_FILE="/workspace/superseded_autosaves.txt"
 
 # Any forge_app_state.json in the image is a build-time snapshot, not a live selection,
 # so a run that names no preset trains this one.
@@ -64,20 +74,41 @@ resolve_preset() {
     echo "${preset:-$DEFAULT_PRESET}"
 }
 
+# True when the start command trains, which it also does with no command word. $@ = the start command's arguments.
+is_train_command() {
+    [[ -z "${1:-}" || "$1" == train || "$1" == -* ]]
+}
+
 # Sets TRAINER_ARGS to the start command's arguments,
 # plus `--preset DEFAULT_PRESET` for a train run that names neither --preset nor --file.
 # Other commands are passed through unchanged, since not every command takes --preset.
 # $@ = the start command's arguments.
 build_trainer_args() {
     TRAINER_ARGS=("$@")
-    local command="${1:-}"
-    if [[ -n "$command" && "$command" != train && "$command" != -* ]]; then
+    if ! is_train_command "$@"; then
         return 0
     fi
     if [[ -n "$(resolve_option_arg preset "$@")" || -n "$(resolve_option_arg file "$@")" ]]; then
         return 0
     fi
     TRAINER_ARGS+=(--preset "$DEFAULT_PRESET")
+}
+
+# Refuses a train command whose queue the sync can't follow: every sync reads the preset's settings file,
+# so a --stage or --file run would train one thing, back up another, and lose the run when the instance ends.
+# Returns non-zero when the run must not start. $@ = the start command's arguments.
+check_run_can_sync() {
+    if [[ -z "${R2_BUCKET:-}" ]] || ! is_train_command "$@"; then
+        return 0
+    fi
+    local option
+    for option in stage file; do
+        if [[ -n "$(resolve_option_arg "$option" "$@")" ]]; then
+            echo "[entrypoint] ERROR: train --${option} can't be used with R2_BUCKET set: its checkpoints would not be backed up."
+            echo "[entrypoint] Put the run in a preset and start it with --preset, or unset R2_BUCKET. Nothing was started."
+            return 1
+        fi
+    done
 }
 
 # Writes the trainer's rclone filter list for the selected build to a temp file and prints its path.
@@ -95,12 +126,76 @@ write_manifest() {
     echo "$file"
 }
 
+# Copies listed files between two Bots folders, each checkpoint's CHECKPOINT_LAST_FILE last.
+# $1 = source, $2 = destination, $3 = file with one path per line. Returns non-zero when anything failed.
+copy_last_files_last() {
+    local rc=1
+    grep -v "/${CHECKPOINT_LAST_FILE}\$" "$3" > "$3.first"
+    grep "/${CHECKPOINT_LAST_FILE}\$" "$3" > "$3.last"
+    rclone copy "$1" "$2" --files-from-raw "$3.first" "${RCLONE_SYNC_FLAGS[@]}" \
+        && rclone copy "$1" "$2" --files-from-raw "$3.last" "${RCLONE_SYNC_FLAGS[@]}" \
+        && rc=0
+    rm -f "$3.first" "$3.last"
+    return $rc
+}
+
+# Prints the segment checkpoint folders on this disk, autosaves included, one path per line.
+list_local_checkpoints() {
+    find "${SRC_ROOT}/Bots" -regextype posix-extended -type d \
+        -regex '.*/segments/[^/]+/(temp_)?checkpoints/[0-9]+' 2>/dev/null
+}
+
+# Deletes the checkpoints whose seed was cut off, because the trainer would resume from them.
+# $1 = what list_local_checkpoints printed before the seed; those folders are never touched.
+remove_half_seeded_checkpoints() {
+    local folder
+    while IFS= read -r folder; do
+        if [[ -f "$folder/$CHECKPOINT_LAST_FILE" ]] || grep -qxF -- "$folder" <<< "$1"; then continue; fi
+        echo "[entrypoint] Removing half-downloaded checkpoint ${folder#"${SRC_ROOT}/"}"
+        rm -rf "$folder"
+    done < <(list_local_checkpoints)
+}
+
+# Copies the files a filter list selects from the local Bots folder to R2, each checkpoint's CHECKPOINT_LAST_FILE last.
+# Both passes copy one file list, so a checkpoint saved in between waits for the next export instead of going up out of order.
+# $1 = filter file, the rest = extra flags for the listing (e.g. --min-age).
+# Returns non-zero when anything failed, without sending the last files.
+upload_filtered() {
+    local filter="$1" files rc=1
+    shift
+    files="$(mktemp)" || return 1
+    if rclone lsf -R --files-only --filter-from "$filter" "$@" "${SRC_ROOT}/Bots" > "$files"; then
+        copy_last_files_last "${SRC_ROOT}/Bots" "r2:${R2_BUCKET}/Bots" "$files" && rc=0
+    fi
+    rm -f "$files"
+    return $rc
+}
+
+# Reads a remote file listing on stdin and prints it without the files of half-uploaded segment checkpoints,
+# which the trainer would otherwise load. Names each one it drops on stderr.
+drop_incomplete_checkpoints() {
+    awk -v last="$CHECKPOINT_LAST_FILE" '
+        {
+            folder = ""
+            if (match($0, /^.*\/segments\/[^\/]+\/(temp_)?checkpoints\/[0-9]+\//)) folder = substr($0, 1, RLENGTH)
+            files[NR] = $0; folders[NR] = folder
+            if (folder != "" && $0 == folder last) complete[folder] = 1
+        }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (folders[i] == "" || folders[i] in complete) { print files[i]; continue }
+                if (!(folders[i] in named)) print "[entrypoint] Skipping half-uploaded checkpoint " folders[i] > "/dev/stderr"
+                named[folders[i]] = 1
+            }
+        }'
+}
+
 # Export the files the selected build's stage queue touches to R2 (see sync-manifest):
 # the segments it continues or created, the lineage's pools, and metadata.
 # Uses `copy` (never deletes) + `--update` (never clobbers a newer remote file).
 # Returns non-zero if the copy failed, so the caller can gate pod self-termination on a successful export.
 # Recomputed on every call, so a queue that advanced to its next stage is picked up.
-# $1 = optional agent, $2 = optional preset.
+# $1 = optional agent, $2 = optional preset, $3 = "autosaves" when a failed autosave upload fails the export too.
 run_export() {
     if [[ -z "${R2_BUCKET:-}" ]]; then
         echo "[entrypoint] R2_BUCKET not set — skipping checkpoint export."
@@ -113,36 +208,45 @@ run_export() {
     fi
     local rc=0
     echo "[entrypoint] Exporting training manifest to r2:${R2_BUCKET}/Bots ..."
-    if ! rclone copy "${SRC_ROOT}/Bots" "r2:${R2_BUCKET}/Bots" --filter-from "$filter" "${RCLONE_SYNC_FLAGS[@]}"; then
+    if ! upload_filtered "$filter"; then
         echo "[entrypoint]   WARNING: export failed."
         rc=1
     fi
     rm -f "$filter"
-    run_export_temp_checkpoints "${1:-}" "${2:-}"
+    if ! run_export_temp_checkpoints "${1:-}" "${2:-}" && [[ "${3:-}" == autosaves ]]; then
+        rc=1
+    fi
+    if [[ $rc -eq 0 ]]; then
+        prune_superseded_autosaves
+    fi
     echo "[entrypoint] Export complete."
     return $rc
 }
 
-# Push the queue segments' temp checkpoints (the tsPerSave autosaves) to R2 so a lost
-# instance leaves its latest autosave recoverable by hand. Non-critical: a failure warns
-# and is ignored — it never affects export_ok or the self-terminate gate.
+# Push the queue segments' temp checkpoints (the tsPerSave autosaves) to R2, so the next launch
+# can resume a lost instance's run from its latest autosave.
+# Returns non-zero if the copy failed, which matters only when an autosave may hold the run's last progress (see run_export).
 # $1 = optional agent, $2 = optional preset.
 run_export_temp_checkpoints() {
     local filter
     if ! filter="$(write_manifest "${1:-}" "${2:-}" --temp-checkpoints)"; then
         echo "[entrypoint] WARNING: could not compute the temp-checkpoint manifest — skipping."
-        return 0
+        return 1
     fi
+    local rc=0
     echo "[entrypoint] Exporting temp checkpoints to r2:${R2_BUCKET}/Bots ..."
-    rclone copy "${SRC_ROOT}/Bots" "r2:${R2_BUCKET}/Bots" --filter-from "$filter" \
-        --min-age "$TEMP_CHECKPOINT_MIN_AGE" "${RCLONE_SYNC_FLAGS[@]}" \
-        || echo "[entrypoint]   WARNING: temp checkpoint export failed."
+    if ! upload_filtered "$filter" --min-age "$TEMP_CHECKPOINT_MIN_AGE"; then
+        echo "[entrypoint]   WARNING: temp checkpoint export failed."
+        rc=1
+    fi
     rm -f "$filter"
+    return $rc
 }
 
-# Pull each queue segment's newest remote autosave before run_prune_temp_checkpoints deletes them,
+# Pull each queue segment's newest remote autosave,
 # so a run that ended without a durable save (a crash, preemption, or SIGKILL) resumes from it.
 # The trainer promotes a resumed autosave to a durable checkpoint, which the regular export then carries.
+# Also lists the older autosaves in SUPERSEDED_AUTOSAVES_FILE for prune_superseded_autosaves to delete later.
 # Non-fatal: on failure the run resumes from the newest durable checkpoint.
 # $1 = optional agent, $2 = optional preset.
 run_seed_newest_temp_checkpoints() {
@@ -150,6 +254,7 @@ run_seed_newest_temp_checkpoints() {
         return 0
     fi
     local filter listing
+    rm -f "$SUPERSEDED_AUTOSAVES_FILE"
     if ! filter="$(write_manifest "${1:-}" "${2:-}" --temp-checkpoints)"; then
         echo "[entrypoint] WARNING: could not compute the temp-checkpoint manifest — skipping autosave seed."
         return 0
@@ -161,38 +266,52 @@ run_seed_newest_temp_checkpoints() {
     fi
     rm -f "$filter"
 
-    # Listed paths look like <segment>/temp_checkpoints/<timesteps>/POLICY.lt; keep the highest timesteps per segment.
+    # Listed paths look like <segment>/temp_checkpoints/<timesteps>/<file>.
+    # An autosave without CHECKPOINT_LAST_FILE is half-uploaded, so it is neither seeded nor counted as the newest.
     local newest checkpoint
-    newest="$(sed -nE 's#^(.+/temp_checkpoints)/([0-9]+)/POLICY\.lt$#\1\t\2#p' <<< "$listing" \
+    newest="$(sed -nE "s#^(.+/temp_checkpoints)/([0-9]+)/${CHECKPOINT_LAST_FILE}\$#\\1\\t\\2#p" <<< "$listing" \
         | sort -t $'\t' -k1,1 -k2,2n \
         | awk -F '\t' '{ newest[$1] = $2 } END { for (root in newest) print root "/" newest[root] }')"
+
+    # Only autosaves older than a complete one are superseded, so the newest usable copy always stays.
+    awk '
+        match($0, /^.*\/temp_checkpoints\/[0-9]+/) {
+            folder = substr($0, 1, RLENGTH)
+            root = folder; sub(/\/[0-9]+$/, "", root)
+            timesteps = substr(folder, length(root) + 2) + 0
+            if (NR == FNR) kept[root] = timesteps
+            else if (root in kept && timesteps < kept[root]) print
+        }' <(echo "$newest") <(echo "$listing") > "$SUPERSEDED_AUTOSAVES_FILE"
+
+    local files
+    files="$(mktemp)" || return 0
     while IFS= read -r checkpoint; do
         [[ -n "$checkpoint" ]] || continue
         echo "[entrypoint] Seeding newest autosave ${checkpoint} from r2:${R2_BUCKET}/Bots ..."
-        rclone copy "r2:${R2_BUCKET}/Bots/${checkpoint}" "${SRC_ROOT}/Bots/${checkpoint}" "${RCLONE_SYNC_FLAGS[@]}" \
-            || echo "[entrypoint] WARNING: autosave seed failed — resuming from the newest durable checkpoint."
+        awk -v folder="${checkpoint}/" 'index($0, folder) == 1' <<< "$listing" > "$files"
+        if ! copy_last_files_last "r2:${R2_BUCKET}/Bots" "${SRC_ROOT}/Bots" "$files"; then
+            echo "[entrypoint] WARNING: autosave seed failed — resuming from the newest durable checkpoint."
+        fi
     done <<< "$newest"
+    rm -f "$files"
 }
 
-# Delete the queue segments' temp checkpoints from R2 before training starts.
+# Delete the earlier runs' older autosaves from R2, as run_seed_newest_temp_checkpoints listed them at launch.
 # Exports never delete (copy --update), so this is the only thing that stops the
 # autosaves from accumulating one checkpoint per tsPerSave forever.
-# Runs after run_seed_newest_temp_checkpoints, so the newest autosave survives locally and is promoted on resume.
-# Non-fatal: a failure only means stale autosaves linger until the next launch.
-# $1 = optional agent, $2 = optional preset.
-run_prune_temp_checkpoints() {
-    if [[ -z "${R2_BUCKET:-}" ]]; then
+# Runs after this run's first good export, and leaves each segment's newest autosave in place,
+# so R2 always holds a copy to resume from.
+# Non-fatal: a failure is retried after the next good export.
+prune_superseded_autosaves() {
+    if [[ ! -s "$SUPERSEDED_AUTOSAVES_FILE" ]]; then
         return 0
     fi
-    local filter
-    if ! filter="$(write_manifest "${1:-}" "${2:-}" --temp-checkpoints)"; then
-        echo "[entrypoint] WARNING: could not compute the temp-checkpoint manifest — skipping prune."
-        return 0
+    echo "[entrypoint] Pruning earlier runs' older autosaves from r2:${R2_BUCKET}/Bots ..."
+    if rclone delete "r2:${R2_BUCKET}/Bots" --files-from-raw "$SUPERSEDED_AUTOSAVES_FILE"; then
+        rm -f "$SUPERSEDED_AUTOSAVES_FILE"
+    else
+        echo "[entrypoint] WARNING: autosave prune failed."
     fi
-    echo "[entrypoint] Pruning the previous run's temp checkpoints from r2:${R2_BUCKET}/Bots ..."
-    rclone delete "r2:${R2_BUCKET}/Bots" --filter-from "$filter" \
-        || echo "[entrypoint] WARNING: temp checkpoint prune failed."
-    rm -f "$filter"
 }
 
 # Upload the most-recent run log to R2 as a single fixed-name object, overwriting
@@ -239,7 +358,7 @@ run_seed() {
             || echo "[entrypoint] (no remote ${settings_rel} yet — using baked-in defaults)"
     fi
 
-    local mode label filter
+    local mode label filter files
     for mode in --metadata-only ""; do
         if ! filter="$(write_manifest "$seed_agent" "$seed_preset" "$mode")"; then
             echo "[entrypoint] WARNING: could not compute the sync manifest — skipping seed."
@@ -248,9 +367,13 @@ run_seed() {
         if [[ -n "$mode" ]]; then label="build metadata"; else label="training manifest"; fi
         echo "[entrypoint] Seeding ${label} from r2:${R2_BUCKET}/Bots ..."
         mkdir -p "${SRC_ROOT}/Bots"
-        rclone copy "r2:${R2_BUCKET}/Bots" "${SRC_ROOT}/Bots" --filter-from "$filter" "${RCLONE_SYNC_FLAGS[@]}" \
-            || echo "[entrypoint] WARNING: seed failed — training may start from scratch."
-        rm -f "$filter"
+        files="$(mktemp)"
+        if ! { rclone lsf -R --files-only --filter-from "$filter" "r2:${R2_BUCKET}/Bots" > "${files}.listed" \
+            && drop_incomplete_checkpoints < "${files}.listed" > "$files" \
+            && copy_last_files_last "r2:${R2_BUCKET}/Bots" "${SRC_ROOT}/Bots" "$files"; }; then
+            echo "[entrypoint] WARNING: seed failed — training may start from scratch."
+        fi
+        rm -f "$filter" "$files" "${files}.listed"
     done
 }
 
@@ -282,20 +405,22 @@ on_cloud_host() {
 }
 
 # Destroy the current cloud instance to stop billing, selecting the host's CLI.
-# Only called after a verified export. A missing/failed CLI warns and leaves the
+# Only called after a verified export, or when this disk never held a checkpoint of its own. A missing/failed CLI warns and leaves the
 # instance up for manual termination (never silently strands the meter running
 # without telling the operator).
 self_terminate() {
     if [[ -n "${RUNPOD_POD_ID:-}" ]]; then
-        echo "[entrypoint] Export verified. Self-terminating RunPod pod ${RUNPOD_POD_ID}."
+        echo "[entrypoint] Nothing left to save. Self-terminating RunPod pod ${RUNPOD_POD_ID}."
         if command -v runpodctl >/dev/null 2>&1; then
+            # The first is the older spelling, which works with the key RunPod puts in every pod.
             runpodctl remove pod "$RUNPOD_POD_ID" \
+                || runpodctl pod delete "$RUNPOD_POD_ID" \
                 || echo "[entrypoint] WARNING: self-terminate failed — terminate manually."
         else
             echo "[entrypoint] WARNING: runpodctl not found — cannot self-terminate. Terminate manually."
         fi
     elif [[ -n "${CONTAINER_ID:-}" && -n "${CONTAINER_API_KEY:-}" ]]; then
-        echo "[entrypoint] Export verified. Self-terminating Vast.ai instance ${CONTAINER_ID}."
+        echo "[entrypoint] Nothing left to save. Self-terminating Vast.ai instance ${CONTAINER_ID}."
         if command -v vastai >/dev/null 2>&1; then
             vastai destroy instance "$CONTAINER_ID" --api-key "$CONTAINER_API_KEY" --yes \
                 || echo "[entrypoint] WARNING: self-terminate failed — terminate manually."
@@ -329,68 +454,77 @@ backup_loop() {
     done
 }
 
-main() {
-    # Capture the entire entrypoint's output (trainer + [entrypoint] lines) to a
-    # container-local log while still streaming live to the console. `tee` (no -a)
-    # truncates LOG_FILE, so each run starts a fresh log. This does NOT disturb
-    # trainer_pid below (process substitution and `exec` do not set $!; only the
-    # backgrounded trainer does): the trainer is still a normal background job.
-    exec > >(tee "$LOG_FILE") 2>&1
+# The running trainer, and the setup step that runs before it; empty when there is none.
+trainer_pid=""
+step_pid=""
 
-    # The seed/export agent and preset, derived the same way run_seed does.
-    seed_agent="$(resolve_option_arg agent "$@")"
-    seed_preset="$(resolve_preset "$@")"
-    build_trainer_args "$@"
+# 1 when a stop arrived before the trainer started.
+stop_pending=0
 
-    start_sshd
+# Runs a command in the background as the leader of its own process group, so stop_group also reaches the rclone it started,
+# and a Control+C in an attached terminal reaches only this script. Its process id is left in $!.
+run_in_group() {
+    set -m
+    "$@" < /dev/null &
+    set +m
+}
 
-    run_seed "$@"
-    run_seed_newest_temp_checkpoints "$seed_agent" "$seed_preset"
-    run_prune_temp_checkpoints "$seed_agent" "$seed_preset"
+# Stops a process group that run_in_group started. $1 = its leader's process id.
+stop_group() {
+    kill -TERM -- "-$1" 2>/dev/null || true
+}
 
-    # Forward graceful-stop signals so the trainer saves a checkpoint before exiting,
-    # and USR1 (`docker kill -s USR1`) so the trainer skips to its next queued stage.
-    # Installed before the launch so no signal falls in a gap. A stop that arrives before
-    # trainer_pid is set is held and forwarded once, since a second TERM kills the trainer outright.
-    stop_pending=0
-    forward_term() {
-        if [[ -n "${trainer_pid:-}" ]]; then
-            kill -TERM "$trainer_pid" 2>/dev/null || true
-        else
-            stop_pending=1
-        fi
-    }
-    trap forward_term TERM INT
-    forward_usr1() {
-        [[ -n "${trainer_pid:-}" ]] && kill -USR1 "$trainer_pid" 2>/dev/null
-        return 0
-    }
-    trap forward_usr1 USR1
-
-    # Launch the trainer in the background so we can trap signals and export after it exits.
-    ForgeConsoleTrainer "${TRAINER_ARGS[@]}" &
-    trainer_pid=$!
-    if [[ $stop_pending -eq 1 ]]; then kill -TERM "$trainer_pid" 2>/dev/null || true; fi
-
-    # Periodically back up the manifest's files to R2 while training runs (no-op
-    # without R2 or with BACKUP_INTERVAL_SECONDS<=0). Killed before the final export
-    # below so the two never run concurrently.
-    backup_loop "$seed_agent" "$seed_preset" &
-    backup_pid=$!
-
-    # The first wait is interrupted when a trapped signal fires; loop with kill -0
-    # until the trainer process is actually gone, capturing its real exit code.
-    # A forwarded USR1 leaves the trainer running, so the loop simply waits again.
-    wait "$trainer_pid"; trainer_exit=$?
-    while kill -0 "$trainer_pid" 2>/dev/null; do
-        wait "$trainer_pid"; trainer_exit=$?
+# Waits until a process is gone and returns its exit code. $1 = process id.
+wait_for_exit() {
+    local exit_code final_code
+    wait "$1"; exit_code=$?
+    while kill -0 "$1" 2>/dev/null; do
+        wait "$1"; exit_code=$?
     done
 
-    # Stop the periodic backup so it cannot race the authoritative final export.
-    kill "$backup_pid" 2>/dev/null || true
-    wait "$backup_pid" 2>/dev/null || true
+    # A trapped signal makes `wait` return early with the signal's code, even when the process ends at that moment.
+    # Bash keeps the real code, and answers 127 only when it no longer knows the process.
+    wait "$1" 2>/dev/null; final_code=$?
+    if [[ $final_code -ne 127 ]]; then exit_code=$final_code; fi
+    return $exit_code
+}
 
-    run_export "$seed_agent" "$seed_preset"; export_ok=$?
+# Passes a stop on to whatever is running. The trainer then saves a checkpoint and exits.
+# A second TERM would kill it outright, so a stop that arrives before trainer_pid is set is held and sent once.
+forward_term() {
+    if [[ -n "$trainer_pid" ]]; then
+        kill -TERM "$trainer_pid" 2>/dev/null || true
+        return 0
+    fi
+    stop_pending=1
+    if [[ -n "$step_pid" ]]; then stop_group "$step_pid"; fi
+}
+
+# USR1 (`docker kill -s USR1`) makes the trainer skip to its next queued stage.
+forward_usr1() {
+    if [[ -n "$trainer_pid" ]]; then kill -USR1 "$trainer_pid" 2>/dev/null || true; fi
+}
+
+# Runs a setup step that a stop can end early, or nothing when a stop has already arrived. $@ = the command.
+run_step() {
+    if [[ $stop_pending -eq 1 ]]; then return 0; fi
+    run_in_group "$@"
+    step_pid=$!
+
+    # A stop between the check above and step_pid had nothing to end yet.
+    if [[ $stop_pending -eq 1 ]]; then stop_group "$step_pid"; fi
+    wait_for_exit "$step_pid"
+    step_pid=""
+}
+
+# Exports what this disk holds, then ends the instance, or idles when the export failed. Never returns.
+# $1 = exit code, $2 = "autosaves" when the last progress may be only in an autosave.
+finish_run() {
+    # Nothing is writing autosaves any more, so even the newest one can go up.
+    TEMP_CHECKPOINT_MIN_AGE=0s
+
+    local export_ok
+    run_export "$seed_agent" "$seed_preset" "${2:-}"; export_ok=$?
 
     # Upload the run log too (non-critical — never folded into export_ok).
     run_export_log
@@ -406,7 +540,77 @@ main() {
         fi
     fi
 
-    exit "$trainer_exit"
+    exit "$1"
+}
+
+# Ends a launch that trained nothing. Left up, the instance would bill or restart into the same thing.
+# A disk that outlived an earlier launch may hold checkpoints that never reached R2, so those are exported first.
+# $1 = exit code.
+exit_without_training() {
+    if [[ -n "$earlier_checkpoints" ]]; then finish_run "$1" autosaves; fi
+
+    if [[ -n "${R2_BUCKET:-}" ]] && on_cloud_host; then
+        run_export_log
+        self_terminate
+    fi
+    exit "$1"
+}
+
+main() {
+    # Installed first, because process 1 ignores a signal it has no handler for.
+    trap forward_term TERM INT
+    trap forward_usr1 USR1
+
+    # Capture the entire entrypoint's output (trainer + [entrypoint] lines) to a
+    # container-local log while still streaming live to the console. `tee` (no -a)
+    # truncates LOG_FILE, so each run starts a fresh log. This does NOT disturb
+    # trainer_pid below (process substitution and `exec` do not set $!; only the
+    # backgrounded trainer does): the trainer is still a normal background job.
+    # -i: a Control+C in an attached terminal must not end the log before the final export.
+    exec > >(tee -i "$LOG_FILE") 2>&1
+
+    # The seed/export agent and preset, derived the same way run_seed does.
+    seed_agent="$(resolve_option_arg agent "$@")"
+    seed_preset="$(resolve_preset "$@")"
+    build_trainer_args "$@"
+    earlier_checkpoints="$(list_local_checkpoints)"
+
+    if ! check_run_can_sync "$@"; then
+        exit_without_training 2
+    fi
+
+    start_sshd
+
+    run_step run_seed "$@"
+    run_step run_seed_newest_temp_checkpoints "$seed_agent" "$seed_preset"
+    remove_half_seeded_checkpoints "$earlier_checkpoints"
+
+    if [[ $stop_pending -eq 1 ]]; then
+        echo "[entrypoint] Stopped before training started."
+        exit_without_training 0
+    fi
+
+    # Launch the trainer in the background so we can trap signals and export after it exits.
+    run_in_group ForgeConsoleTrainer "${TRAINER_ARGS[@]}"
+    trainer_pid=$!
+    if [[ $stop_pending -eq 1 ]]; then kill -TERM "$trainer_pid" 2>/dev/null || true; fi
+
+    # Periodically back up the manifest's files to R2 while training runs (no-op
+    # without R2 or with BACKUP_INTERVAL_SECONDS<=0). Killed before the final export
+    # below so the two never run concurrently.
+    run_in_group backup_loop "$seed_agent" "$seed_preset"
+    backup_pid=$!
+
+    wait_for_exit "$trainer_pid"; trainer_exit=$?
+
+    # Stop the periodic backup, a running upload included, so it doesn't compete with the final export.
+    stop_group "$backup_pid"
+    wait_for_exit "$backup_pid"
+
+    # A trainer that crashed may have left its last progress only in an autosave.
+    autosaves=""
+    if [[ $trainer_exit -ne 0 ]]; then autosaves=autosaves; fi
+    finish_run "$trainer_exit" "$autosaves"
 }
 
 # Only run main when executed directly; sourcing (e.g. tests) just loads the helpers.

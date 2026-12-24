@@ -183,12 +183,20 @@ RUN device="$(cat /tmp/rlbot-device)" && \
 # Models and portable runtime data live beside each Torch-linked core.
 RUN set -e; for platform in /out/*; do \
         runtime="$platform/000-runtime"; \
-        cp /src/rlbot/POLICY.lt "$runtime/POLICY.lt"; \
-        if [ -f /src/rlbot/SHARED_HEAD.lt ]; then \
-            cp /src/rlbot/SHARED_HEAD.lt "$runtime/SHARED_HEAD.lt"; \
+        if [ -f /src/rlbot/model_routing.json ]; then \
+            cp /src/rlbot/model_routing.json "$runtime/model_routing.json"; \
+            cp -a /src/rlbot/models "$runtime/models"; \
+        else \
+            cp /src/rlbot/POLICY.lt "$runtime/POLICY.lt"; \
+            if [ -f /src/rlbot/SHARED_HEAD.lt ]; then \
+                cp /src/rlbot/SHARED_HEAD.lt "$runtime/SHARED_HEAD.lt"; \
+            fi; \
+            if [ -f /src/rlbot/agent_setup.json ]; then \
+                cp /src/rlbot/agent_setup.json "$runtime/agent_setup.json"; \
+            fi; \
         fi; \
-        if [ -f /src/rlbot/agent_setup.json ]; then \
-            cp /src/rlbot/agent_setup.json "$runtime/agent_setup.json"; \
+        if [ -f /src/rlbot/save_format.json ]; then \
+            cp /src/rlbot/save_format.json "$runtime/save_format.json"; \
         fi; \
         cp -a /src/ForgeTraining/RLGym/Sim/collision_meshes "$runtime/collision_meshes"; \
     done

@@ -6,7 +6,7 @@
 
 #include "TrainingSetup/TrainingWorker.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <RocketSim/Engine.h>
 #include <StageRegistry.h>
 #include <TrainingStage.h>
@@ -47,12 +47,12 @@ namespace {
 			stageName = WORKER_STAGE;
 			timestepsPerIteration = TIMESTEPS_PER_ITERATION;
 			learnerConfig.numGames = 2;
-			learnerConfig.deviceType = GGL::LearnerDeviceType::CPU;
-			learnerConfig.ppo.tsPerItr = TIMESTEPS_PER_ITERATION;
-			learnerConfig.ppo.batchSize = TIMESTEPS_PER_ITERATION;
-			learnerConfig.ppo.microBatchSize = TIMESTEPS_PER_ITERATION;
-			learnerConfig.ppo.epochs = 1;
-			learnerConfig.ppo.maxEpisodeDuration = 1.0;
+			learnerConfig.PPO().useEntropyController.reset();
+			learnerConfig.compute.deviceType = RocketForge::LearnerDeviceType::CPU;
+			learnerConfig.rollout.timestepsPerIteration = TIMESTEPS_PER_ITERATION;
+			learnerConfig.rollout.batchSize = TIMESTEPS_PER_ITERATION;
+			learnerConfig.rollout.microBatchSize = TIMESTEPS_PER_ITERATION;
+			learnerConfig.PPO().epochs = 1;
 			learnerConfig.tsPerSave = TIMESTEPS_PER_ITERATION;
 			learnerConfig.skillTracker.enabled = false;
 			learnerConfig.sendMetrics = false;
@@ -63,11 +63,13 @@ namespace {
 	void RegisterWorkerFixtures(const fs::path& modelsRoot) {
 		g_modelsRoot = modelsRoot;
 
-		AgentRegistry::Register(WORKER_AGENT, [] { return MakeWorkerAgent(WORKER_AGENT, 2); });
-		AgentRegistry::Register(V3_AGENT, [] { return MakeWorkerAgent(V3_AGENT, 3); });
-		RocketForge::StageRegistry::Register(WORKER_STAGE, [](std::unique_ptr<Agent> agent) {
-			return RocketForge::TrainingStage::Create<WorkerTestStage>(std::move(agent));
-		}, {});
+		AgentRegistry::RegisterOrReplace(WORKER_AGENT, [] { return MakeWorkerAgent(WORKER_AGENT, 2); });
+		AgentRegistry::RegisterOrReplace(V3_AGENT, [] { return MakeWorkerAgent(V3_AGENT, 3); });
+		RocketForge::StageRegistry::RegisterOrReplace(
+			WORKER_STAGE,
+			[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<WorkerTestStage>(std::move(agent)); },
+			{}
+		);
 	}
 
 	ForgeSettings MakeSingleStageQueue(const std::string& agentName) {

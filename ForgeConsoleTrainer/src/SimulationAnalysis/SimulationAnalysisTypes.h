@@ -21,7 +21,7 @@ namespace RocketForge::SimulationAnalysis
 	/**
 	 * CLI options for tracing a saved policy without starting a training run.
 	 * Paths are absolute once parsed; build and segment are empty when explicit paths replaced the segment.
-	 **/
+	 */
 	struct SimulationAnalysisOptions
 	{
 		std::string agentName;
@@ -54,7 +54,7 @@ namespace RocketForge::SimulationAnalysis
 	/**
 	 * One row in the output CSV.
 	 * Records both the selected policy action and the action applied on this physics tick.
-	 **/
+	 */
 	struct TraceSample
 	{
 		std::string source = "rocketsim";
@@ -193,7 +193,7 @@ namespace RocketForge::SimulationAnalysis
 	{
 		GameState state;
 
-		/** Engine the snapshot was recorded on, or the loaded agent's training engine for snapshots that don't record one. **/
+		/** Engine the snapshot was recorded on, or the loaded agent's training engine for snapshots that don't record one. */
 		RocketSim::EngineId engine = RocketSim::EngineId::V2;
 
 		uint32_t tracedCarId = 0;

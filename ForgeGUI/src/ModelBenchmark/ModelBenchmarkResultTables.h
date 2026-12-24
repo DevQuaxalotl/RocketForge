@@ -17,36 +17,36 @@ namespace ForgeGUI::ModelBenchmarkTables
     inline constexpr int ModelFadedRole = Qt::UserRole + 102;
     inline constexpr int ModelColorCount = 8;
 
-    /** Installs the delegate that colors model names and model mentions. **/
+    /** Installs the delegate that colors model names and model mentions. */
     void InstallModelColorDelegate(QTableWidget* table);
 
-    /** Centers icon-only cells while preserving row backgrounds and selection. **/
+    /** Centers icon-only cells while preserving row backgrounds and selection. */
     void InstallCenteredIconDelegate(QTableWidget* table, int column);
 
-    /** Installs the themed centered checkbox delegate on one table column. **/
+    /** Installs the themed centered checkbox delegate on one table column. */
     void InstallCenteredCheckBoxDelegate(QTableWidget* table, int column);
 
-    /** Returns the stable display color assigned to a ranked row. **/
+    /** Returns the stable display color assigned to a ranked row. */
     int ResultRowColorIndex(int row);
 
-    /** Creates a centered, read-only table item. **/
+    /** Creates a centered, read-only table item. */
     QTableWidgetItem* ReadOnlyItem(const QString& text);
 
-    /** Creates a centered, read-only item rendered with a model color. **/
+    /** Creates a centered, read-only item rendered with a model color. */
     QTableWidgetItem* ReadOnlyModelItem(const QString& text, int colorIndex);
 
-    /** Formats a scored-game record with its win percentage. **/
+    /** Formats a scored-game record with its win percentage. */
     QString FormatRecord(const RocketForgeTraining::ModelBenchmarkRecord& record);
     QString FormatRecordWinPct(const RocketForgeTraining::ModelBenchmarkRecord& record);
     QString FormatSigned(double value, int precision = 0);
-    QString FormatOptionalElo(bool available, double value);
-    QString FormatEloEstimate(bool available, double elo, double rangeLow, double rangeHigh);
+    QString FormatOptionalMmr(bool available, double value);
+    QString FormatMmrEstimate(bool available, double mmr, double rangeLow, double rangeHigh);
 
-    /** Fits content columns and distributes unused viewport width evenly. **/
+    /** Fits content columns and distributes unused viewport width evenly. */
     void FitTableColumnsToContentsAndFillWidth(QTableWidget* table);
     void FitRankingTableColumns(QTableWidget* table, int betterThanColumn);
 
-    /** Populates result tables identically in live and saved benchmark views. **/
+    /** Populates result tables identically in live and saved benchmark views. */
     void PopulateRankingTable(QTableWidget* table, const RocketForgeTraining::ModelBenchmarkResult& result, bool refreshLayout = true);
     void PopulateBreakdownTable(QTableWidget* table, const RocketForgeTraining::ModelBenchmarkResult& result, bool refreshLayout = true);
     void PopulatePairwiseTable(QTableWidget* table, const RocketForgeTraining::ModelBenchmarkResult& result, bool refreshLayout = true);

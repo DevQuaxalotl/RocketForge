@@ -32,7 +32,7 @@ signals:
     void Completed(RocketForgeTraining::ModelBenchmarkResult result);
     void Cancelled();
 
-    /** simulatorUnavailable marks a RocketSim::EngineUnavailableError reason. **/
+    /** simulatorUnavailable marks a RocketSim::EngineUnavailableError reason. */
     void Failed(QString message, bool simulatorUnavailable);
 
 private:

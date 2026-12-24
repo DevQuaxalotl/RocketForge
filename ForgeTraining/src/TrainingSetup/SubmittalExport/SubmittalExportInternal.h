@@ -2,7 +2,7 @@
 
 #include "SubmittalExport.h"
 
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
 
 #include <filesystem>
 #include <functional>
@@ -15,6 +15,12 @@ class Agent;
 
 namespace RocketForgeTraining
 {
+	/**
+	 * Throws std::runtime_error, naming the engine, when the agent trains or predicts on an added engine.
+	 * A package holds RocketForge's own engines; an added engine's source lives outside the repository.
+	 */
+	void RequirePackagedEngines(const Agent& agent);
+
 	/** True when the package must build RocketSim v3: the agent trains (and so warms up) or predicts with it. */
 	bool PackageNeedsV3(const Agent& agent);
 }
@@ -55,11 +61,29 @@ namespace RocketForgeTraining::SubmittalExportInternal
 	void CommitPackage(const std::filesystem::path& temporaryRoot, const std::filesystem::path& packageRoot, bool overwrite);
 
 	std::filesystem::path ResolveBotSourceRoot(const std::string& agentName, const std::filesystem::path& modelsRoot);
+
+	/**
+	 * The bot's own sources a package needs: those of its observation builders, action parsers and custom encoders,
+	 * found by the file that registers each and followed through their includes.
+	 * Throws std::runtime_error when a component's registration can't be found or sits in the agent's own source, which a package leaves out.
+	 */
+	BotSourceExport ResolveBotSourceExport(
+		const std::filesystem::path& botSourceRoot,
+		const std::string& agentName,
+		const std::set<std::string>& obsBuilderNames,
+		const std::set<std::string>& actionParserNames,
+		const std::set<std::string>& encoderNames
+	);
+
+	/** Convenience overload for a single-model package with one observation builder and one action parser. */
 	BotSourceExport ResolveBotSourceExport(
 		const std::filesystem::path& botSourceRoot,
 		const std::string& agentName,
 		const std::string& obsBuilderName,
-		const std::string& actionParserName);
+		const std::string& actionParserName,
+		const std::set<std::string>& encoderNames
+	);
+
 	std::string MakeBotsCMake(const std::filesystem::path& botFolderName, const std::set<std::filesystem::path>& botFiles);
 
 	std::string MakeProjectName(
@@ -118,6 +142,11 @@ namespace RocketForgeTraining::SubmittalExportInternal
 	/** Copies the v3 bindings and upstream crate into `packageRoot`, and vendors their crates.io dependencies. */
 	void CopyRocketSimV3(const std::filesystem::path& projectRoot, const std::filesystem::path& packageRoot);
 
-	void CopyMinimalGigaLearn(const std::filesystem::path& projectRoot, const std::filesystem::path& destinationRoot);
+	/**
+	 * Copies the inference library's runtime sources and the JSON header into `destinationRoot`,
+	 * which stands for the package's ForgeTraining folder.
+	 */
+	void CopyMinimalInference(const std::filesystem::path& projectRoot, const std::filesystem::path& destinationRoot);
+
 	void CopyMinimalRLBot(const std::filesystem::path& projectRoot, const std::filesystem::path& destinationRoot);
 }

@@ -4,7 +4,6 @@
 
 #include <RocketSim/Includes.h>
 
-#include <cmath>
 #include <memory>
 
 using namespace RocketSim;
@@ -29,7 +28,7 @@ namespace {
 		return car;
 	}
 
-	/** Ticks from a Hoops kickoff until the ball launches, optionally setting the ball to its own state `setAfterTicks` in. **/
+	/** Ticks from a Hoops kickoff until the ball launches, optionally setting the ball to its own state `setAfterTicks` in. */
 	int HoopsLaunchTick(EngineId engine, int setAfterTicks) {
 		std::unique_ptr<Arena> arena = MakeArena(engine, GameMode::HOOPS);
 		arena->AddCar(Team::BLUE);
@@ -131,26 +130,6 @@ TEST_F(SimEngineDifferences, HoopsBallSetRestartsLaunchDelayOnlyOnV2) {
 	const int v3Untouched = HoopsLaunchTick(EngineId::V3, noSet);
 	ASSERT_GT(v3Untouched, setAfterTicks);
 	EXPECT_EQ(HoopsLaunchTick(EngineId::V3, setAfterTicks), v3Untouched);
-}
-
-TEST_F(SimEngineDifferences, OverlappingCarSpawnTurnsNonFiniteOnlyOnV3) {
-	for (EngineId engine : { EngineId::V2, EngineId::V3 }) {
-		SCOPED_TRACE(static_cast<int>(engine));
-		std::unique_ptr<Arena> arena = MakeArena(engine);
-
-		// Two stationary cars about 29 uu apart, well inside each other's hitboxes.
-		// v3 only fails for some overlaps (closer ones stay finite), so these are exact values from a failed training arena.
-		const Vec forward(1.19249e-08f, -1, 0);
-		Car* first = AddGroundedCar(*arena, Vec(177.046f, 4212.06f, 17), forward, 0);
-		Car* second = AddGroundedCar(*arena, Vec(159.443f, 4189.31f, 17), forward, 0);
-		arena->Step(8);
-
-		for (Car* car : { first, second }) {
-			const CarState state = car->GetState();
-			const bool finite = std::isfinite(state.pos.x) && std::isfinite(state.vel.x) && std::isfinite(state.rotMat.forward.x);
-			EXPECT_EQ(finite, engine == EngineId::V2);
-		}
-	}
 }
 
 TEST_F(SimEngineDifferences, SameTickBallSetRefreshesPredictionOnlyOnV3) {

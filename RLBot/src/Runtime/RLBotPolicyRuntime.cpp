@@ -1,7 +1,7 @@
 #include "RLBotPolicyRuntime.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/InferUnit.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Inference/InferUnit.h>
 #include <RLGymCPP/Framework.h>
 
 #include <chrono>
@@ -26,13 +26,7 @@ RLBotPolicyRuntime::RLBotPolicyRuntime(
     obsBuilder_.reset(agent.MakeConfiguredObsBuilder());
     actionParser_.reset(agent.MakeActionParser());
     const int obsSize = agent.GetObsSize();
-    inferUnit_ = std::make_unique<GGL::InferUnit>(
-        obsBuilder_.get(),
-        obsSize,
-        actionParser_.get(),
-        agent,
-        modelsFolder,
-        useGPU);
+    inferUnit_ = std::make_unique<RocketForge::InferUnit>(obsBuilder_.get(), obsSize, actionParser_.get(), agent, modelsFolder, useGPU);
 
     RocketSim::ArenaConfig warmupConfig = {};
     warmupConfig.engine = RocketSim::EngineFromVersion(agent.trainingEngineVersion);
@@ -78,6 +72,7 @@ void RLBotPolicyRuntime::PrepareObservationState(RLGC::GameState& gameState)
         return;
 
     obsBuilder_->Reset(gameState);
+    actionParser_->ResetRuntimeActionOverride();
     startupWarmupArena_.reset();
     observationNeedsReset_ = false;
 }

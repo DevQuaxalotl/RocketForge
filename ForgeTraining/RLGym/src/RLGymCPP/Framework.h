@@ -27,8 +27,9 @@ exit(EXIT_FAILURE); \
 
 #define RG_DIVIDER std::string(40, '=')
 
-#define RG_REWARD_LOG(rewardPtr, s) { \
-	if ((rewardPtr)->IsDebugEnabled()) { \
-		std::cout << "[REWARD_DBG][" << (rewardPtr)->GetName() << "] " << s << std::endl; \
-	} \
-}
+#define RG_REWARD_LOG(rewardPtr, s)                                                                                                        \
+	{                                                                                                                                      \
+		if ((rewardPtr)->IsDebugEnabled()) {                                                                                               \
+			std::cout << "[REWARD_DBG][" << (rewardPtr)->GetName() << "] " << s << std::endl;                                              \
+		}                                                                                                                                  \
+	}

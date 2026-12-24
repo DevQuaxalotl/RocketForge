@@ -3,9 +3,11 @@
 
 #include "ConsoleCapture.h"
 #include "DebugBridge.h"
+#include "Logging/RunLog.h"
 #include "Debug/DebugRenderWorker.h"
 #include "Debug/DebugTabWidget.h"
 #include "MainWindow/SkillRatingsPanel.h"
+#include "MainWindow/TransferDashboardCards.h"
 #include "ModelBenchmark/ModelBenchmarkWidget.h"
 #include "ParamTesting/ParamTestingWidget.h"
 #include "RemoteSync/RemoteSyncPanel.h"
@@ -68,7 +70,6 @@ namespace
     constexpr int MainWindowMinHeight = 840;
     constexpr int SettingsSaveDebounceMilliseconds = 500;
     constexpr int TrainingDurationRefreshMilliseconds = 1000;
-    constexpr int DebugThreadStopTimeoutMilliseconds = 3000;
     constexpr bool LoadSettingsOnStartup = true;
 
     QSettings AppSettings()
@@ -136,10 +137,13 @@ MainWindow::MainWindow(QWidget* parent, bool loadSettings)
     ConfigurePaneSizing();
 
     m_currentAgent = ui->agentCombo->CurrentAgentName();
-    if (loadSettings)
+
+    if (loadSettings) {
         LoadSelectedPresetForAgent();
-    else
+        ScheduleSaveConversionOffer();
+    } else {
         m_autoSaveSuspended = true;
+    }
 
     m_statusStateLabel = new QLabel(this);
     ui->statusbar->addWidget(m_statusStateLabel, 1);
@@ -209,6 +213,7 @@ void MainWindow::SetupModeTabs()
         QString(),
         QString(),
         m_modeStack);
+    m_fileManagementWidget->SetSavePreparation([this](const QString& agentName) { return PrepareAgentSaves(agentName); });
 
     m_modeStack->addWidget(trainingPage);
     m_modeStack->addWidget(m_modelBenchmarkWidget);
@@ -234,6 +239,7 @@ void MainWindow::SetupModeTabs()
     });
 
     connect(m_modelBenchmarkWidget, &ModelBenchmarkWidget::RunningChanged, this, &MainWindow::OnModelBenchmarkRunningChanged);
+    connect(m_modelBenchmarkWidget, &ModelBenchmarkWidget::RunEnded, this, &MainWindow::OnModelBenchmarkEnded);
 
     connect(m_paramTestingWidget,   &ParamTestingWidget::BenchmarkSetupReady,
             m_modelBenchmarkWidget, &ModelBenchmarkWidget::ReloadPersistedSetup);
@@ -262,7 +268,7 @@ void MainWindow::SetupTrainingPane()
     m_remoteSyncPanel = new ForgeGUI::RemoteSyncPanel(QString::fromUtf8(PROJECT_ROOT), this);
     ui->leftPaneLayout->addWidget(m_remoteSyncPanel);
 
-    connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::FlushSettingsRequested, this, &MainWindow::FlushPresetEdits);
+    m_remoteSyncPanel->SetFlushSettings([this]() { return FlushPresetEdits(); });
     connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::RunningChanged,         this, &MainWindow::OnRemoteSyncRunningChanged);
     connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::Finished,               this, &MainWindow::OnRemoteSyncFinished);
     connect(m_remoteSyncPanel, &ForgeGUI::RemoteSyncPanel::LineReceived,           this, [this](const QString& line) {
@@ -274,6 +280,9 @@ void MainWindow::SetupLogCapture()
 {
     m_capture = new ConsoleCapture(this);
     std::cout.rdbuf(m_capture);
+
+    // Started after the capture is installed, so the log's tee wraps it and the panel keeps getting every line.
+    m_runLog = RocketForge::RunLog::Start({.app = "gui"});
 
     m_parser = new TrainingLogParser(this);
 
@@ -360,22 +369,22 @@ void MainWindow::ConnectTrainingControls()
     connect(ui->staticOpponentsBtn,  &QPushButton::clicked, this, &MainWindow::OnStaticOpponentsClicked);
     connect(ui->skillReferencesBtn,  &QPushButton::clicked, this, &MainWindow::OnSkillReferencesClicked);
     connect(ui->rewardTableBtn,      &QPushButton::clicked, this, &MainWindow::OnRewardTableClicked);
+    connect(ui->machineSettingsBtn, &QPushButton::clicked, this, &MainWindow::OnMachineSettingsClicked);
     connect(ui->newBuildBtn,         &QPushButton::clicked, this, &MainWindow::OnNewBuildClicked);
     connect(ui->newBotBtn,           &QPushButton::clicked, this, &MainWindow::OnNewBotClicked);
     connect(ui->renameBuildBtn,      &QPushButton::clicked, this, &MainWindow::OnRenameBuildClicked);
     connect(ui->presetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { OnPresetChanged(); });
-    connect(ui->pruneSourceCheck,    &QCheckBox::clicked,   this, &MainWindow::OnPruneToggleClicked);
 
     connect(ui->agentCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { OnAgentChanged(); });
     connect(ui->buildCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { OnBuildChanged(); });
 
-    for (QCheckBox* globalSetting : { ui->metricsCheck, ui->persistSnapshotsCheck, ui->performanceCoresCheck })
+    for (QCheckBox* globalSetting : {ui->metricsCheck, ui->debugMetricsCheck, ui->persistSnapshotsCheck})
         connect(globalSetting, &QCheckBox::checkStateChanged, this, [this](int) { OnQueueChanged(); });
 
     m_saveDebounceTimer = new QTimer(this);
     m_saveDebounceTimer->setSingleShot(true);
     m_saveDebounceTimer->setInterval(SettingsSaveDebounceMilliseconds);
-    connect(m_saveDebounceTimer, &QTimer::timeout, this, &MainWindow::SaveSettingsNow);
+    connect(m_saveDebounceTimer, &QTimer::timeout, this, [this]() { SaveSettingsNow(); });
 
     m_trainingDurationRefreshTimer = new QTimer(this);
     m_trainingDurationRefreshTimer->setInterval(TrainingDurationRefreshMilliseconds);
@@ -413,8 +422,7 @@ void MainWindow::ConfigurePaneSizing()
 
 MainWindow::~MainWindow()
 {
-    std::cout.rdbuf(nullptr);
-
+    // Every background thread ends before what it uses is destroyed, however long its current step takes.
     if (m_thread && m_thread->isRunning()) {
         m_worker->RequestStop();
         m_thread->quit();
@@ -428,8 +436,15 @@ MainWindow::~MainWindow()
 
     if (m_debugThread && m_debugThread->isRunning()) {
         m_debugThread->quit();
-        m_debugThread->wait(DebugThreadStopTimeoutMilliseconds);
+        m_debugThread->wait();
     }
+
+    if (m_impactAnalysisWidget)
+        m_impactAnalysisWidget->StopAndWait();
+
+    // The threads above print until they end. The log restores the capture as cout's buffer, which the line after it detaches.
+    m_runLog.reset();
+    std::cout.rdbuf(nullptr);
 
     delete m_worker;
     delete m_debugWorker;
@@ -509,6 +524,49 @@ void MainWindow::closeEvent(QCloseEvent* event)
 
         return;
     }
+
+    if (m_modelBenchmarkWidget && m_modelBenchmarkWidget->IsRunning()) {
+        event->ignore();
+
+        if (m_closeAfterBenchmark)
+            return;
+
+        const QMessageBox::StandardButton answer = QMessageBox::question(
+            this,
+            "Model benchmark is running",
+            "Stop the benchmark and save its finished games before closing?",
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Yes
+        );
+
+        if (answer != QMessageBox::Yes)
+            return;
+
+        // The benchmark may have ended while the question was open.
+        if (m_modelBenchmarkWidget->IsRunning()) {
+            m_closeAfterBenchmark = true;
+            m_modelBenchmarkWidget->StopAndSave();
+        } else {
+            QTimer::singleShot(0, this, &QWidget::close);
+        }
+
+        return;
+    }
+
+    // The last edits may still be waiting for their save timers.
+    QString paramTestError;
+    const bool leaves = ConfirmLeavingEdits() &&
+        (!m_paramTestingWidget || m_paramTestingWidget->FlushPendingSave(&paramTestError) ||
+         ConfirmDroppingEdits("The last edits to the param test could not be saved, so closing drops them.", paramTestError));
+
+    if (!leaves) {
+        m_closeAfterTraining = false;
+        event->ignore();
+        return;
+    }
+
+    if (m_debugTab)
+        m_debugTab->FlushPendingSave();
 
     if (m_remoteSyncPanel && m_remoteSyncPanel->IsRunning()) {
         const QMessageBox::StandardButton answer = QMessageBox::question(

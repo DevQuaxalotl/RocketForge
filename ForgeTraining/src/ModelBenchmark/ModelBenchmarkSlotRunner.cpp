@@ -1,7 +1,8 @@
 #include "ModelBenchmarkInternal.h"
 #include "BenchmarkStartingStates.h"
 #include "ModelBenchmarkEngine.h"
-#include <GigaLearnInfer/RuntimeOptions.h>
+#include <RocketForgeInference/Core/RuntimeOptions.h>
+#include <RocketForgeLearner/Ratings/DropshotSkillFloors.h>
 
 #include <ATen/CPUGeneratorImpl.h>
 
@@ -42,7 +43,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		return goalScored && mirrorGroupComplete;
 	}
 
-	std::vector<GGL::PolicyMatchTask> BuildBenchmarkMirrorTasks(
+	std::vector<RocketForge::PolicyMatchTask> BuildBenchmarkMirrorTasks(
 		int modelA,
 		int modelB,
 		int teamSize,
@@ -52,15 +53,16 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		uint64_t snapshotId,
 		uint64_t firstGameId,
 		int gameCount,
-		bool modelABlueFirst) {
+		bool modelABlueFirst
+	) {
 		if (gameCount < 1 || gameCount > 2)
 			throw std::invalid_argument("ModelBenchmark: mirror task count must be one or two.");
 
-		std::vector<GGL::PolicyMatchTask> tasks;
+		std::vector<RocketForge::PolicyMatchTask> tasks;
 		tasks.reserve(gameCount);
 		for (int side = 0; side < gameCount; side++) {
 			const bool modelABlue = side == 0 ? modelABlueFirst : !modelABlueFirst;
-			GGL::PolicyMatchTask task = {};
+			RocketForge::PolicyMatchTask task = {};
 			task.blueModel = modelABlue ? modelA : modelB;
 			task.orangeModel = modelABlue ? modelB : modelA;
 			task.blueArenaKey = modelABlue ? modelAArenaKey : modelBArenaKey;
@@ -124,7 +126,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 				&& a.dodgeDeadzone == b.dodgeDeadzone;
 		}
 
-		void AddTiming(BenchmarkTiming& out, const GGL::PolicyMatchTiming& timing) {
+		void AddTiming(BenchmarkTiming& out, const RocketForge::PolicyMatchTiming& timing) {
 			out.physicsSeconds += timing.physicsSeconds;
 			out.obsMaskSeconds += timing.obsMaskSeconds;
 			out.gpuTransferSeconds += timing.gpuTransferSeconds;
@@ -177,6 +179,12 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			return (MixBenchmarkSeed(value) & 1ULL) == 0;
 		}
 
+		// A double holds 53 significant bits, so the high 53 of the 64 random bits map evenly onto [0, 1).
+		double UniformUnitIntervalFromBits(uint64_t randomBits) {
+			constexpr int DOUBLE_SIGNIFICANT_BITS = 53;
+			constexpr int UINT64_BITS = 64;
+			return std::ldexp((double)(randomBits >> (UINT64_BITS - DOUBLE_SIGNIFICANT_BITS)), -DOUBLE_SIGNIFICANT_BITS);
+		}
 	}
 
 	bool BenchmarkMirrorBuffer::Add(
@@ -272,24 +280,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			return state.scheduledByPairMode.find(MakePairModeKey(matchup, mode))
 				!= state.scheduledByPairMode.end();
 		};
-		std::map<std::pair<int, int>, double> overallOutcomeWeights;
-		for (const auto& matchup : params.matchups) {
-			const std::pair<int, int> pair = {
-				std::min(matchup.first, matchup.second),
-				std::max(matchup.first, matchup.second)
-			};
-			if (std::any_of(
-				eligiblePairModes.begin(),
-				eligiblePairModes.end(),
-				[&](const PairKey& pairMode) {
-					return pairMode.a == pair.first && pairMode.b == pair.second;
-				})) {
-				overallOutcomeWeights[pair] = OverallOutcomeWeightForPair(
-					eligiblePairModes,
-					pair.first,
-					pair.second);
-			}
-		}
+		const auto overallOutcomeWeights = BuildOverallOutcomeWeights(eligiblePairModes);
 
 		std::map<ArenaLayoutKey, int> targetGamesByArenaLayout;
 		for (int mode : params.modes) {
@@ -396,7 +387,11 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 
 		uint64_t nextModeSnapshotId[4] = {};
 
-		auto scheduleWorkTarget = [&](std::vector<GGL::PolicyMatchTask>& pendingTasks, const BenchmarkWorkTarget& target) {
+		// Each team size fills its own blocks of Dropshot floors, so its games spread evenly over the severities.
+		int dropshotStarts[4] = {};
+		uint64_t dropshotBlockSeeds[4] = {};
+
+		auto scheduleWorkTarget = [&](std::vector<RocketForge::PolicyMatchTask>& pendingTasks, const BenchmarkWorkTarget& target) {
 			if (!target.valid)
 				return false;
 			if (params.isCancelled && params.isCancelled()) {
@@ -408,14 +403,34 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			const uint64_t snapshotId = params.config.startingStateDirectory.empty()
 				? state.nextSnapshotId++
 				: params.config.snapshotOffset + uint64_t(target.mode) * BENCHMARK_START_MODE_ID_STRIDE + nextModeSnapshotId[target.mode]++;
-			ArenaSnapshot snapshot = params.runSeed != 0
-				? SampleKickoffState(
+
+			const uint64_t snapshotSeed = BenchmarkSnapshotSeed(params.runSeed, snapshotId);
+			ArenaSnapshot snapshot;
+
+			if (params.startLibrary) {
+				snapshot = SelectLibraryStart(*params.startLibrary, params.runSeed, snapshotId);
+			} else if (params.runSeed != 0) {
+				snapshot = SampleKickoffState(
 					target.mode,
 					params.loadedModels.front().carConfig,
-					BenchmarkSnapshotSeed(params.runSeed, snapshotId),
+					snapshotSeed,
 					params.config.engine,
-					params.config.startingStateDirectory)
-				: SampleKickoffState(target.mode, params.loadedModels.front().carConfig, params.config.engine);
+					params.config.gameMode,
+					params.config.startingStateDirectory
+				);
+			} else {
+				snapshot =
+					SampleKickoffState(target.mode, params.loadedModels.front().carConfig, params.config.engine, params.config.gameMode);
+			}
+
+			if (params.config.gameMode == GameMode::DROPSHOT) {
+				const int indexInBlock = dropshotStarts[target.mode]++ % RocketForge::DropshotSkillFloors::CONDITIONS;
+				if (indexInBlock == 0)
+					dropshotBlockSeeds[target.mode] = snapshotSeed;
+
+				RocketForge::DropshotSkillFloors::PlaceFloor(snapshot, dropshotBlockSeeds[target.mode], indexInBlock, snapshotSeed);
+			}
+
 			const size_t pendingBefore = pendingTasks.size();
 			for (const auto& matchup : params.matchups) {
 				PairKey scheduleKey = MakePairModeKey(matchup, target.mode);
@@ -432,7 +447,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 						matchup,
 						target.mode);
 
-				std::vector<GGL::PolicyMatchTask> mirrorTasks = BuildBenchmarkMirrorTasks(
+				std::vector<RocketForge::PolicyMatchTask> mirrorTasks = BuildBenchmarkMirrorTasks(
 					matchup.first,
 					matchup.second,
 					target.mode,
@@ -442,9 +457,11 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 					snapshotId,
 					state.nextGameId,
 					mirrorGameCount,
-					modelABlueFirst);
+					modelABlueFirst
+				);
 				state.nextGameId += mirrorTasks.size();
-				for (GGL::PolicyMatchTask& task : mirrorTasks) {
+
+				for (RocketForge::PolicyMatchTask& task : mirrorTasks) {
 					pendingTasks.push_back(std::move(task));
 					state.scheduledByPairMode[scheduleKey]++;
 					state.scheduledGamesByMode[target.mode]++;
@@ -454,7 +471,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			return pendingTasks.size() > pendingBefore;
 		};
 
-		auto fillPendingTasks = [&](std::vector<GGL::PolicyMatchTask>& pendingTasks, int activeSlots, int targetQueueSize) {
+		auto fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pendingTasks, int activeSlots, int targetQueueSize) {
 			targetQueueSize = std::clamp(targetQueueSize, 1, params.numArenas);
 			while (!state.cancelled
 				&& !allPairModesScheduled()
@@ -464,16 +481,13 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			}
 		};
 
-		auto taskUsesDemand = [](
-			const GGL::PolicyMatchTask& task,
-			const GGL::PolicyMatchArenaLayoutDemand& demand) {
+		auto taskUsesDemand = [](const RocketForge::PolicyMatchTask& task, const RocketForge::PolicyMatchArenaLayoutDemand& demand) {
 			return task.teamSize == demand.teamSize
 				&& task.blueArenaKey == demand.blueArenaKey
 				&& task.orangeArenaKey == demand.orangeArenaKey;
 		};
 
-		auto demandHasUnscheduledWork = [&](
-			const GGL::PolicyMatchArenaLayoutDemand& demand) {
+		auto demandHasUnscheduledWork = [&](const RocketForge::PolicyMatchArenaLayoutDemand& demand) {
 			for (const auto& matchup : params.matchups) {
 				const PairKey scheduleKey = MakePairModeKey(matchup, demand.teamSize);
 				if (state.scheduledByPairMode.find(scheduleKey) == state.scheduledByPairMode.end())
@@ -507,19 +521,15 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			return false;
 		};
 
-		auto fillPendingTasksForArenaLayouts = [&](
-			std::vector<GGL::PolicyMatchTask>& pendingTasks,
-			const std::vector<GGL::PolicyMatchArenaLayoutDemand>& demands) {
-			auto pendingTaskCountForDemand = [&](const GGL::PolicyMatchArenaLayoutDemand& demand) {
-				return (int)std::count_if(
-					pendingTasks.begin(),
-					pendingTasks.end(),
-					[&](const GGL::PolicyMatchTask& task) {
-						return taskUsesDemand(task, demand);
-					});
+		auto fillPendingTasksForArenaLayouts = [&](std::vector<RocketForge::PolicyMatchTask>& pendingTasks,
+												   const std::vector<RocketForge::PolicyMatchArenaLayoutDemand>& demands) {
+			auto pendingTaskCountForDemand = [&](const RocketForge::PolicyMatchArenaLayoutDemand& demand) {
+				return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [&](const RocketForge::PolicyMatchTask& task) {
+					return taskUsesDemand(task, demand);
+				});
 			};
 
-			std::vector<GGL::PolicyMatchArenaLayoutDemand> unmetDemands;
+			std::vector<RocketForge::PolicyMatchArenaLayoutDemand> unmetDemands;
 			for (const auto& demand : demands) {
 				if (pendingTaskCountForDemand(demand) < demand.idleSlots
 					&& demandHasUnscheduledWork(demand)) {
@@ -537,28 +547,32 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 					std::remove_if(
 						unmetDemands.begin(),
 						unmetDemands.end(),
-						[&](const GGL::PolicyMatchArenaLayoutDemand& demand) {
+						[&](const RocketForge::PolicyMatchArenaLayoutDemand& demand) {
 							return pendingTaskCountForDemand(demand) >= demand.idleSlots
 								|| !demandHasUnscheduledWork(demand);
-						}),
-					unmetDemands.end());
+						}
+
+					),
+					unmetDemands.end()
+				);
 			}
 		};
 
-		std::vector<GGL::PolicyMatchRuntime> runtimes;
+		std::vector<RocketForge::PolicyMatchRuntime> runtimes;
 		runtimes.reserve(params.loadedModels.size());
 		for (int modelIdx = 0; modelIdx < (int)params.loadedModels.size(); modelIdx++) {
 			LoadedModel& model = params.loadedModels[modelIdx];
-			GGL::PolicyMatchRuntime runtime = {};
+			RocketForge::PolicyMatchRuntime runtime = {};
 			runtime.models = model.modelSet.get();
 			runtime.carConfig = model.carConfig;
 			runtime.obsSize = model.obsSize;
 			runtime.numActions = model.numActions;
 			runtime.usesActionMask = model.usesActionMask;
-			runtime.deterministic = true;
+			runtime.deterministic = !params.config.sampleActions;
 			runtime.stochasticKickoff = params.config.stochasticKickoff;
 			runtime.kickoffTemperature = params.config.kickoffTemperature;
-			if (runtime.stochasticKickoff) {
+
+			if (runtime.stochasticKickoff || params.config.sampleActions) {
 				const uint64_t actionSeed = MixBenchmarkSeed(params.runSeed + modelIdx);
 #ifdef RG_CUDA_SUPPORT
 				if (params.device.is_cuda()) {
@@ -569,14 +583,13 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 					runtime.actionGenerator = at::detail::createCPUGenerator(actionSeed);
 			}
 
-			runtime.useHalfPrecision = false;
 			runtime.useCudaGraph = params.device.is_cuda();
 			runtime.policyTemperature = model.policyTemperature;
 			runtime.tickSkip = model.tickSkip;
 			runtime.actionDelay = model.actionDelay;
 			runtime.runtimeGroup = modelIdx;
 			runtime.makeRuntimeComponents = [&params, modelIdx]() {
-				return GGL::PolicyMatchRuntimeComponents{
+				return RocketForge::PolicyMatchRuntimeComponents{
 					std::unique_ptr<ObsBuilder>(params.loadedModels[modelIdx].agent->MakeConfiguredObsBuilder()),
 					std::unique_ptr<ActionParser>(params.loadedModels[modelIdx].agent->MakeActionParser())
 				};
@@ -589,11 +602,12 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			params.slotPathLabel + ": creating reusable arena slots before simulation starts.",
 			{});
 
-		const LiveEloEstimate initialEstimate = BuildLiveEloEstimate(params.numModels, state.outcomes, params.modelNames);
+		const LiveMmrEstimate initialEstimate = BuildLiveMmrEstimate(params.numModels, state.outcomes, params.modelNames);
 		params.reportProgress(
 			"Benchmark simulation started",
 			params.slotPathLabel + "\n" + FormatRecordSummary(state.records, params.modelNames, initialEstimate.order),
-			FormatLiveEstimateSummary(initialEstimate, params.modelNames, params.config.eloRangeConfidence));
+			FormatLiveEstimateSummary(initialEstimate, params.modelNames, params.config.mmrRangeConfidence)
+		);
 
 		std::unordered_map<uint64_t, BenchmarkPassTracker> passTrackers;
 		passTrackers.reserve(params.numArenas);
@@ -610,7 +624,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 
 		std::vector<SlotStats> slotStats(params.numArenas);
 		const bool parallelStatsByDefault = true;
-		const bool parallelStats = GGL::RuntimeOptionEnabled("RF_BENCHMARK_PARALLEL_STATS", parallelStatsByDefault);
+		const bool parallelStats = RocketForge::RuntimeOptionEnabled("RF_BENCHMARK_PARALLEL_STATS", parallelStatsByDefault);
 
 		auto mergeStats = [&](int blue, int orange, int mode, const std::array<RunningStats, 2>& totals) {
 			const PairKey key{ std::min(blue, orange), std::max(blue, orange), mode };
@@ -635,10 +649,41 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			}
 		};
 
-		auto finishBenchmarkTask = [&](const GGL::PolicyMatchFinish& finish) {
+		struct GameCaptureClock {
+			double elapsedSeconds = 0.0;
+			double captureSeconds = 0.0;
+		};
+
+		const ModelBenchmarkStartCapture& startCapture = params.config.startCapture;
+		std::map<uint64_t, GameCaptureClock> captureClocksByGame;
+
+		// One state per game, at a time the run seed and game id pick, so capture times don't depend on how games are scheduled.
+		auto captureStartState = [&](const RocketForge::PolicyMatchStep& step) {
+			if (step.state.goalScored || !step.state.lastArena)
+				return;
+
+			const uint64_t gameId = step.task.gameId;
+			auto [clockEntry, firstStep] = captureClocksByGame.try_emplace(gameId);
+			GameCaptureClock& clock = clockEntry->second;
+
+			if (firstStep) {
+				const double captureFraction = UniformUnitIntervalFromBits(MixBenchmarkSeed(params.runSeed ^ gameId));
+				clock.captureSeconds = startCapture.minSeconds + (startCapture.maxSeconds - startCapture.minSeconds) * captureFraction;
+			}
+
+			const double stepSeconds = step.deltaSeconds > 0.0f ? step.deltaSeconds : params.tickSkip / 120.0;
+			const double previousSeconds = clock.elapsedSeconds;
+			clock.elapsedSeconds += stepSeconds;
+
+			if (previousSeconds < clock.captureSeconds && clock.elapsedSeconds >= clock.captureSeconds)
+				startCapture.onCapture(gameId, RocketForge::CapturePolicyMatchSnapshot(step.state.lastArena));
+		};
+
+		auto finishBenchmarkTask = [&](const RocketForge::PolicyMatchFinish& finish) {
 			flushStats();
-			const GGL::PolicyMatchTask& task = finish.task;
+			const RocketForge::PolicyMatchTask& task = finish.task;
 			passTrackers.erase(task.gameId);
+			captureClocksByGame.erase(task.gameId);
 			const int modelA = task.userValues[TaskValueModelA];
 			const int modelB = task.userValues[TaskValueModelB];
 			const int mode = task.userValues[TaskValueMode];
@@ -693,12 +738,13 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 
 			const int finishedGames = state.scoredGames + state.noResultGames;
 			if (params.shouldReportLiveProgress(finishedGames)) {
-				const LiveEloEstimate estimate = BuildLiveEloEstimate(params.numModels, state.outcomes, params.modelNames);
+				const LiveMmrEstimate estimate = BuildLiveMmrEstimate(params.numModels, state.outcomes, params.modelNames);
 				params.reportProgress(
 					params.benchmarkingLabel,
-					ModelBenchmarkStrategyName(params.benchmarkStrategy) + "\n"
-						+ FormatRecordSummary(state.records, params.modelNames, estimate.order),
-					FormatLiveEstimateSummary(estimate, params.modelNames, params.config.eloRangeConfidence));
+					ModelBenchmarkStrategyName(params.benchmarkStrategy) + "\n" +
+						FormatRecordSummary(state.records, params.modelNames, estimate.order),
+					FormatLiveEstimateSummary(estimate, params.modelNames, params.config.mmrRangeConfidence)
+				);
 			}
 
 			return stopRequested;
@@ -716,7 +762,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 				targetItr->second);
 		};
 
-		auto updateRunnerStatus = [&](const GGL::PolicyMatchRunnerStatus& status) {
+		auto updateRunnerStatus = [&](const RocketForge::PolicyMatchRunnerStatus& status) {
 			state.activeArenas = status.activeSlots;
 			state.totalArenas = status.totalSlots;
 			state.pendingGames = status.pendingTasks;
@@ -744,55 +790,59 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			}
 		};
 
-		GGL::PolicyMatchRunnerParams runnerParams = {
-			runtimes,
-			params.device,
-			params.numArenas,
-			params.tickSkip,
-			params.actionDelay,
-			params.noGoalSteps,
-			[&params](const GGL::PolicyMatchTask& task) {
-				return GGL::PolicyMatchArena{
-					MakeArena(
-						task.teamSize,
-						params.loadedModels[task.blueModel].carConfig,
-						params.loadedModels[task.orangeModel].carConfig,
-						params.config.engine),
-					nullptr
-				};
-			},
-			fillPendingTasks,
-			allPairModesScheduled,
-			params.isCancelled,
-			[&](const GGL::PolicyMatchStep& step) {
-				const int64_t processedPhysicsTicks = step.deltaSeconds > 0.0f
-					? std::max<int64_t>(1, (int64_t)std::llround((double)step.deltaSeconds * 120.0))
-					: (int64_t)params.tickSkip;
-				state.processedPhysicsTicksByMode[step.task.teamSize] += processedPhysicsTicks;
-				if (!params.config.collectOptionalStats || (parallelStats && step.slotIndex >= 0))
-					return;
+		RocketForge::PolicyMatchRunnerParams runnerParams;
+		runnerParams.runtimes = runtimes;
+		runnerParams.device = params.device;
+		runnerParams.numSlots = params.numArenas;
+		runnerParams.tickSkip = params.tickSkip;
+		runnerParams.actionDelay = params.actionDelay;
+		runnerParams.noGoalSteps = params.noGoalSteps;
+		runnerParams.fillPendingTasks = fillPendingTasks;
+		runnerParams.isSchedulingComplete = allPairModesScheduled;
+		runnerParams.isCancelled = params.isCancelled;
+		runnerParams.onFinished = [&](const RocketForge::PolicyMatchFinish& finish) { return finishBenchmarkTask(finish); };
 
-				std::array<RunningStats, 2> totals = {};
-				const BenchmarkPassCounts passes = step.task.teamSize > 1
-					? AccumulateCompletedPasses(passTrackers[step.task.gameId], step.state)
-					: BenchmarkPassCounts{};
-				const float delta = step.deltaSeconds > 0 ? step.deltaSeconds : params.tickSkip / 120.0f;
-				AccumulateStepStats(totals[0], step.state, step.prevState, Team::BLUE, delta);
-				AccumulateStepStats(totals[1], step.state, step.prevState, Team::ORANGE, delta);
-				totals[0].passes += passes.ForTeam(Team::BLUE);
-				totals[1].passes += passes.ForTeam(Team::ORANGE);
-				mergeStats(step.task.blueModel, step.task.orangeModel, step.task.teamSize, totals);
-			},
-			[&](const GGL::PolicyMatchFinish& finish) {
-				return finishBenchmarkTask(finish);
-			}
+		runnerParams.makeArena = [&params](const RocketForge::PolicyMatchTask& task) {
+			return RocketForge::PolicyMatchArena{
+				MakeArena(
+					task.teamSize,
+					params.loadedModels[task.blueModel].carConfig,
+					params.loadedModels[task.orangeModel].carConfig,
+					params.config.engine,
+					params.config.gameMode
+				),
+				nullptr
+			};
+		};
+
+		runnerParams.onStep = [&](const RocketForge::PolicyMatchStep& step) {
+			const int64_t processedPhysicsTicks = step.deltaSeconds > 0.0f
+				? std::max<int64_t>(1, (int64_t)std::llround((double)step.deltaSeconds * 120.0))
+				: (int64_t)params.tickSkip;
+			state.processedPhysicsTicksByMode[step.task.teamSize] += processedPhysicsTicks;
+			if (startCapture.onCapture)
+				captureStartState(step);
+
+			if (!params.config.collectOptionalStats || (parallelStats && step.slotIndex >= 0))
+				return;
+
+			std::array<RunningStats, 2> totals = {};
+			const BenchmarkPassCounts passes =
+				step.task.teamSize > 1 ? AccumulateCompletedPasses(passTrackers[step.task.gameId], step.state) : BenchmarkPassCounts{};
+			const float delta = step.deltaSeconds > 0 ? step.deltaSeconds : params.tickSkip / 120.0f;
+			AccumulateStepStats(totals[0], step.state, step.prevState, Team::BLUE, delta);
+			AccumulateStepStats(totals[1], step.state, step.prevState, Team::ORANGE, delta);
+			totals[0].passes += passes.ForTeam(Team::BLUE);
+			totals[1].passes += passes.ForTeam(Team::ORANGE);
+			mergeStats(step.task.blueModel, step.task.orangeModel, step.task.teamSize, totals);
 		};
 
 		const bool independentTimingByDefault = true;
-		runnerParams.independentSlotTiming = GGL::RuntimeOptionEnabled("RF_BENCHMARK_INDEPENDENT_TIMING", independentTimingByDefault);
+		runnerParams.independentSlotTiming =
+			RocketForge::RuntimeOptionEnabled("RF_BENCHMARK_INDEPENDENT_TIMING", independentTimingByDefault);
 
 		if (parallelStats && params.config.collectOptionalStats) {
-			runnerParams.onStepParallel = [&](const GGL::PolicyMatchStep& step) {
+			runnerParams.onStepParallel = [&](const RocketForge::PolicyMatchStep& step) {
 				SlotStats& slot = slotStats.at(step.slotIndex);
 				if (!slot.assigned || slot.gameId != step.task.gameId) {
 					slot = {};
@@ -813,7 +863,6 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 			};
 		}
 
-		runnerParams.noGoalTicks = params.noGoalTicks;
 		if (!params.config.startingStateDirectory.empty())
 			runnerParams.maxPhysicsStepTicks = 1;
 
@@ -823,11 +872,10 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		}
 		runnerParams.onStatus = updateRunnerStatus;
 
-		GGL::PolicyMatchRunnerResult result = params.runPolicyMatchRunner
+		RocketForge::PolicyMatchRunnerResult result = params.runPolicyMatchRunner
 			? params.runPolicyMatchRunner(runnerParams)
-			: (params.useVariableTiming
-				? GGL::RunPolicyMatchVariableTimingSlots(runnerParams)
-				: GGL::RunPolicyMatchSlots(runnerParams));
+			: (params.useVariableTiming ? RocketForge::RunPolicyMatchVariableTimingSlots(runnerParams)
+										: RocketForge::RunPolicyMatchSlots(runnerParams));
 
 		flushStats();
 		if (result.cancelled) {

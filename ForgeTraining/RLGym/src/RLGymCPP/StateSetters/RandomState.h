@@ -13,5 +13,13 @@ namespace RLGC {
 		}
 
 		virtual void ResetArena(Arena* arena);
+
+		std::string DescribeSettings() const override {
+			return SettingsText({
+				{"random ball speed", randBallSpeed ? 1.f : 0.f},
+				{"random car speed", randCarSpeed ? 1.f : 0.f},
+				{"cars on ground", carsOnGround ? 1.f : 0.f},
+			});
+		}
 	};
 }

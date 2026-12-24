@@ -38,6 +38,11 @@ The workflow uses the following four external services, each of which you set up
 Checkpoints move through R2 with `rclone copy --update`,
 which **never deletes** files and **never overwrites a newer file**,
 so you can safely repeat any pull or push.
+Two things work differently: the preset's settings file, described in [How the queue travels](#how-the-queue-travels),
+and old autosaves, which a pod cleans up as described in [Temporary checkpoints on R2](#temporary-checkpoints-on-r2).
+
+Every upload sends a checkpoint's `RUNNING_STATS.json` after its other files.
+A checkpoint on R2 without that file is one whose upload was cut off, so a pod's seed and a pull both skip it and say so.
 
 ### What each sync transfers
 
@@ -47,24 +52,45 @@ The sync points are `push_models.ps1`, `pull_models.ps1 -Agent -TrainingOnly`,
 and the pod's seed, export, and periodic backup.
 The manifest lists the following items:
 
-- The build's metadata: the preset's settings file (`forge_settings.json` for the default `main` preset,
-  `presets/<name>.json` for any other), `builds.json`, `build.json`, the registries,
+- The build's metadata: `builds.json`, `build.json`, the registries,
   and every segment's `segment.json` and `training_setup.json` files.
 - The **whole folders** of the segments that the queue continues, loads from, or created.
 - The recent-policy and skill-benchmark pool entries whose source segment is in that lineage.
 - The static opponents that the build names, both imported models and source segments.
+- Each transfer stage's teacher checkpoint, which must be under `Bots/`.
+  A teacher path saved on your machine resolves to the same place under the pod's repository.
 
-Each sync point writes that list to a temporary file and runs **one** `rclone copy --filter-from` call rooted at `Bots/`,
+Each sync point hands that list to rclone as a filter rooted at `Bots/`,
 so rclone never walks the segments and pool entries that it doesn't need.
 On a build with dozens of segments, that's the difference between minutes and seconds.
 
-The settings file is baked into the image, but it also travels through R2,
-where the last writer wins through `--update`.
-It travels because it carries `createdSegmentId`, which records the segment that a run already created or continued.
-Pulling it first, with the `settings-path` command (which checks only the agent and preset names, not the file's content),
-lets the next run, local or remote, continue that segment instead of creating a duplicate.
-Pulls, meaning `-TrainingOnly` and the pod's seed, then run a `--metadata-only` pass before the full pass,
+Pulls, meaning `-TrainingOnly` and the pod's seed, run a `--metadata-only` pass before the full pass,
 because the lineage walk reads `segment.json` files that a remote run might have created.
+
+### How the queue travels
+
+The preset's settings file (`forge_settings.json` for the default `main` preset, `presets/<name>.json` for any other)
+holds both the queue you edit and the progress a run records in it, such as each entry's `createdSegmentId`.
+It's baked into the image, but it also travels through R2, so the next run, local or remote,
+continues the segments that the last one trained instead of creating duplicates.
+Your local copy of the queue always wins, and only the recorded progress comes back from a pod:
+
+- **A push** first adds the progress that a pod recorded on R2 to your local file, and checks once more after the models are up.
+  Then it uploads your file, whatever the two files' dates are.
+- **A pull with `-Agent`** adds the pod's progress to your local file and keeps every other local edit.
+  It copies the whole file only when you have none.
+  To take the queue from R2 instead of keeping yours, delete or rename the local file before you pull.
+- **A pod's seed** takes the R2 copy when it's newer than the one baked into the image.
+
+Only progress that a pod recorded since your last push or pull is added, so progress that you reset on your machine stays reset.
+The scripts keep R2's copy from that sync beside your file, as `.forge_settings.json.synced` or `.<name>.json.synced`, to tell the difference.
+The first sync has no such copy, so it adds everything that R2's file recorded.
+
+Entries are matched by their settings, so you can reorder the queue while a pod trains.
+If no entry clearly matches, both sides trained a different segment, or the files name different builds, nothing is added for that segment.
+The script lists those segments, and you can continue one by selecting it in the queue.
+
+When R2 holds progress to add, both scripts stop before they transfer anything if a training run on your machine is using the preset.
 
 The `forge_app_state.json` file, which records the selected agent and preset, is only baked into the image and never travels through R2.
 `build-info` (`BUILD_FOLDER`, `MODELS_REL`, `START_SEGMENT`, `TAG`, and the other keys) names the image tag.
@@ -256,7 +282,7 @@ The read-only `Bots/PublicBots` mount restores the public bots' models,
 which the image excludes along with every other `Models/` folder;
 without the mount, the PublicBots and static-opponent tests fail.
 
-On Linux, the Qt-only tests report as skipped, because the image has no Qt.
+In the image, the Qt-only tests report as skipped, because it has no Qt.
 One failure is known on Linux:
 `PublicBots.PaddedAttentionPoliciesMatchPublishedVariablePlayerOutputs` exceeds its CPU logit tolerance.
 
@@ -289,13 +315,13 @@ This test needs a GPU.
    docker run --gpus all `
      -v ${PWD}/Bots:/workspace/RocketForge/Bots `
      rocketforge `
-     train --agent example-agent --stage example-ball-chase --no-metrics
+     train --agent example-agent --stage example-basic-score --no-metrics
    ```
 
    - `--no-metrics` skips W&B, so the smoke test doesn't need an API key.
    - The `-v` mount keeps `Bots/**/Models` on your machine.
      Without it, the checkpoints disappear when Docker removes the container.
-   - To use your own agent and stage, replace `--agent example-agent --stage example-ball-chase`.
+   - To use your own agent and stage, replace `--agent example-agent --stage example-basic-score`.
      To run the agent's `main` queue, which is what a pod runs by default, omit the trailing arguments.
 
 1. Let it train for a few iterations.
@@ -345,8 +371,7 @@ The run goes through the pod's lifecycle:
    The seed must succeed for a `continueExisting` queue.
    A saved stage queue usually continues an existing version,
    so the trainer needs that stage's checkpoints after the seed.
-   If they aren't in R2 yet, the trainer stops immediately with
-   `No version metadata or checkpoints found ... Use StartNewStage`.
+   If they aren't in R2 yet, the trainer stops immediately because the segment was not found.
    That stops the container, so a RunPod pod then self-terminates,
    and the web UI shows a confusing **No such container** message.
    Only a queue whose first stage is a new stage (`StartNewStage`) starts from scratch on an empty seed.
@@ -361,6 +386,7 @@ The run goes through the pod's lifecycle:
    The entrypoint saves the final checkpoint,
    and then copies the queue's segments, pools, and metadata back up to R2 with `rclone copy`.
    Look for `[entrypoint] Exporting training manifest to r2:...`.
+   A queue that finished is exported the same way: the settings file lists the finished run's segments until the next run starts.
 
 The only difference from a pod is the last step:
 because `RUNPOD_POD_ID` isn't set, the entrypoint exits cleanly instead of self-terminating.
@@ -472,16 +498,13 @@ When all of these checks pass, you're ready to train remotely.
 ```
 
 - `-Agent AGENT -TrainingOnly` is the normal pull after a run. `-TrainingOnly` requires `-Agent`.
-  It fetches the preset's settings file, then the build metadata,
+  It takes over the progress in the preset's settings file ([How the queue travels](#how-the-queue-travels)), then fetches the build metadata,
   and then only the segments and pool entries that the queue touches.
-
-  If your local settings file is newer than the remote one, the script keeps it,
-  but gives it the segment IDs that the remote run recorded (`ForgeConsoleTrainer merge-segment-ids`),
-  so that the local queue continues those segments instead of planning new ones.
-- `-Agent AGENT` alone pulls that agent's entire `Models` tree plus the preset's settings file.
-- `-Preset NAME` picks the preset whose settings file and stage queue are pulled. It defaults to `main`
+- `-Agent AGENT` alone takes over the same progress and pulls that agent's entire `Models` tree.
+- `-Preset NAME` picks the preset whose progress and stage queue are pulled. It defaults to `main`
   (`forge_settings.json`), never to the GUI's selection, and it applies with `-Agent`.
 - With no arguments, the script pulls all of `Bots`.
+  Settings files that you already have are left as they are, without the remote run's progress; pull with `-Agent` to get that.
 - `-Build` overrides the selected build.
   It accepts either the display name from `builds.json` or the folder name under `Models`.
   With `-Agent` alone, it narrows the pull to that build's folder plus `builds.json`.
@@ -504,12 +527,14 @@ The startup log names the file it resolved (`[entrypoint] Seeding settings Bots/
 - A pod never reads a selected preset from app state, so name the preset on the start command.
   A start command with no `--preset` trains `main`: the entrypoint syncs `main`,
   and adds `--preset main` to a `train` start command that names neither `--preset` nor `--file`.
+- When R2 is configured, the entrypoint refuses to start `train --stage` or `train --file`:
+  every sync follows a preset, so what such a run trained would never reach R2. Put the stage in a preset's queue instead.
+  On a cloud host, it uploads the log, which holds the reason, and then terminates the instance.
 - Seed R2 for the same preset from your machine with `-Preset`:
   `./tools/remote/push_training_image.ps1 -Preset sweep`, or `./tools/remote/push_models.ps1 -Agent example-agent -Preset sweep`.
 - After the run, pull that preset's queue back with `./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -Preset sweep`.
-  The recorded segment ids merge into the preset's own file, not `forge_settings.json`.
-- Because the preset file is baked into the image, rebuild and push the image after you edit the preset;
-  R2 carries the file too, but the last writer wins.
+  The recorded progress goes into the preset's own file, not `forge_settings.json`.
+- After you edit a preset, run `push_models.ps1` for it, or push the image again, which does the same unless you pass `-SkipModels`.
 
 ## Iterate after the first run
 
@@ -556,6 +581,9 @@ Both scripts resolve the agent through the built `ForgeConsoleTrainer`.
 and the form without arguments pulls all of `Bots`.
 To override the selected build, add `-Build BUILD`.
 
+If a segment's newest autosave is ahead of its last saved checkpoint, for example after a crash,
+`push_models.ps1` pushes that autosave too and names it, so the pod continues from there.
+
 The manifest already includes the imported models and source segments that the build names as static opponents.
 To place an imported model on R2 before you select it,
 or for an agent that has no build of its own, such as a public bot,
@@ -571,6 +599,7 @@ push its whole imported-models tree:
 ### Sync from the GUI
 
 The **Remote Sync** group on the **Training** tab runs the same scripts for the selected agent, build, and preset.
+It needs Windows PowerShell, so on Linux it's disabled and says so; the sync scripts themselves are Windows only.
 Every script gets `-Preset` with the selected preset, and the argument is left out for `main`.
 
 - **Pull Models** pulls training files only, like `-TrainingOnly`, unless you select **All models**.
@@ -581,9 +610,10 @@ Every script gets `-Preset` with the selected preset, and the argument is left o
   `DOCKERHUB_USER` must be set before the GUI starts.
 
 Output streams into **Console Output**, and **Cancel** stops the script and everything that it launched.
-After any pull, the GUI reloads the selected preset's settings file,
+A sync doesn't start if your last edits to the preset could not be saved.
+After any sync, the GUI reloads the selected preset's settings file,
 so the next auto-save doesn't overwrite the segment IDs that a remote run recorded.
-The **Param Testing** tab adopts the arm progress that a pull merged into a param-test preset in the same way.
+The **Param Testing** tab adopts the arm progress that a sync merged into a param-test preset in the same way.
 
 The GUI passes `-PlainProgress`, which every sync script accepts.
 It replaces rclone's in-place `-P` display with one-line statistics every two seconds,
@@ -635,12 +665,12 @@ The remote copies follow these rules:
   and logs `[entrypoint] Seeding newest autosave ...`.
   That covers a pod that died without a final export, such as a pre-empted or killed one:
   the next launch resumes from its last pushed autosave and promotes it.
-- **They're deleted at launch.**
-  After that seed, the entrypoint deletes the queue segments' remote `temp_checkpoints/` folders,
-  and logs `[entrypoint] Pruning the previous run's temp checkpoints ...`.
-  As a result, they never grow beyond one run's worth: one checkpoint of about 25 MB per `tsPerSave`.
-  The newest one survives as the new pod's promoted durable checkpoint; older ones are gone,
-  so pull them first if you might want to roll back.
+- **The older ones are deleted after the first good backup.**
+  Once the new run has backed up successfully, the entrypoint deletes the autosaves that were older than the one it seeded,
+  and logs `[entrypoint] Pruning earlier runs' older autosaves ...`.
+  The newest one always stays, so R2 holds a copy to resume from at every moment,
+  and the folders never grow much beyond one run's worth: one checkpoint of about 25 MB per `tsPerSave`.
+  Pull the older ones before you launch again if you might want to roll back.
 - **Locally, they're pulled only on request.**
   A plain `pull_models.ps1` never pulls them.
   `pull_models.ps1 -Agent AGENT -TrainingOnly -TempCheckpoints` pulls the newest one for each queue segment,
@@ -649,8 +679,12 @@ The remote copies follow these rules:
 - **They upload two minutes late.**
   The copy uses `--min-age 2m`, so a checkpoint that the learner is still writing is never uploaded half-written;
   it goes up on the next backup.
+  The final export has no such wait, because nothing is writing any more.
 - **They're non-critical.**
-  A failed push or deletion logs a warning and never blocks the durable export or self-termination.
+  A failed push or deletion logs a warning and doesn't block the durable export or self-termination.
+  The exception is the final export after the trainer crashed, or when a restarted instance stops before it trains,
+  because an autosave may then hold the last progress:
+  if it can't be uploaded, the instance stays up so that you can recover it.
 
 ### Recover from a crash
 
@@ -745,9 +779,23 @@ To get more cloud throughput, use the following levers:
 - Pick an instance with a **higher-clock CPU**.
   For this workload, clock speed matters more than core count.
 - Raise **`numGames`**, the number of parallel arenas, to keep more cores busy.
+  It is an [execution setting](../Concepts/ModelVersioning.md#execution-settings), so `--exec "Environment/Games=512"` sets it for one run.
 
 To check where you stand, read the `[RLGC] Collection thread pool: ...` startup log line,
-and compare with a single-thread run (`RLGC_NUM_THREADS=1`).
+and compare with a single-thread run (`--exec "Environment/Collection Threads=1"`).
+
+### Execution settings for the pod's GPU
+
+Your machine's `forge_machine_settings.json` stays out of the image, so a pod trains with each stage's own speed and memory settings.
+To tune them for the pod's GPU, add `--exec` to the start command, for example:
+
+```text
+train --agent example-agent --preset sweep --exec "Training/Micro Batch Size=100000"
+```
+
+These are [execution settings](../Concepts/ModelVersioning.md#execution-settings),
+so the pod continues the same segments as your machine even with different values.
+The startup log prints each one as an `execution` entry.
 
 ## Troubleshooting
 

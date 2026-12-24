@@ -33,15 +33,13 @@ namespace RocketForgeTraining::ModelBenchmarkInternal {
 		return directory / (std::to_string(mode) + "-" + std::to_string(seed) + ".json");
 	}
 
-	static Json Encode(const GGL::PolicyMatchSnapshot& snapshot, int mode, uint64_t seed) {
+	Json EncodeStartState(const RocketForge::PolicyMatchSnapshot& snapshot) {
 		Json result = {
-			{ "schema", 1 },
-			{ "mode", mode },
-			{ "snapshotSeed", seed },
 			{ "ball", Physical(snapshot.ball) },
 			{ "cars", Json::array() }
 		};
-		for (const GGL::PolicyMatchCarSnapshot& car : snapshot.cars) {
+
+		for (const RocketForge::PolicyMatchCarSnapshot& car : snapshot.cars) {
 			Json out = { { "team", int(car.team) }, { "phys", Physical(car.state) }, { "flipRelTorque", Vector(car.state.flipRelTorque) } };
 			out["isOnGround"] = car.state.isOnGround;
 			out["hasJumped"] = car.state.hasJumped;
@@ -77,20 +75,18 @@ namespace RocketForgeTraining::ModelBenchmarkInternal {
 		return result;
 	}
 
-	GGL::PolicyMatchSnapshot ReadBenchmarkStartingState(const std::filesystem::path& directory, int mode, uint64_t seed) {
-		std::ifstream input(Filename(directory, mode, seed));
-		if (!input)
-			throw std::runtime_error("Missing frozen benchmark starting state: " + Filename(directory, mode, seed).string());
+	static Json Encode(const RocketForge::PolicyMatchSnapshot& snapshot, int mode, uint64_t seed) {
+		Json result = {{"schema", 1}, {"mode", mode}, {"snapshotSeed", seed}};
+		result.update(EncodeStartState(snapshot));
+		return result;
+	}
 
-		const Json json = Json::parse(input);
-		if (json.at("schema") != 1 || json.at("mode") != mode || json.at("snapshotSeed") != seed)
-			throw std::runtime_error("Frozen benchmark start identity mismatch");
-
-		GGL::PolicyMatchSnapshot snapshot;
+	RocketForge::PolicyMatchSnapshot DecodeStartState(const Json& json) {
+		RocketForge::PolicyMatchSnapshot snapshot;
 		Physical(snapshot.ball, json.at("ball"));
 
 		for (const Json& row : json.at("cars")) {
-			GGL::PolicyMatchCarSnapshot car;
+			RocketForge::PolicyMatchCarSnapshot car;
 			car.team = RocketSim::Team(row.at("team").get<int>());
 			Physical(car.state, row.at("phys"));
 			car.state.flipRelTorque = Vector(row.at("flipRelTorque"));
@@ -122,6 +118,19 @@ namespace RocketForgeTraining::ModelBenchmarkInternal {
 			snapshot.cars.push_back(std::move(car));
 		}
 
+		return snapshot;
+	}
+
+	RocketForge::PolicyMatchSnapshot ReadBenchmarkStartingState(const std::filesystem::path& directory, int mode, uint64_t seed) {
+		std::ifstream input(Filename(directory, mode, seed));
+		if (!input)
+			throw std::runtime_error("Missing frozen benchmark starting state: " + Filename(directory, mode, seed).string());
+
+		const Json json = Json::parse(input);
+		if (json.at("schema") != 1 || json.at("mode") != mode || json.at("snapshotSeed") != seed)
+			throw std::runtime_error("Frozen benchmark start identity mismatch");
+
+		const RocketForge::PolicyMatchSnapshot snapshot = DecodeStartState(json);
 		if (snapshot.cars.size() != size_t(mode * 2))
 			throw std::runtime_error("Frozen benchmark start has wrong car count");
 
@@ -157,8 +166,13 @@ namespace RocketForgeTraining::ModelBenchmarkInternal {
 					continue;
 				}
 
-				const GGL::PolicyMatchSnapshot state = GGL::SamplePolicyMatchStartState(
-					GGL::PolicyMatchStartType::Kickoff, mode, RocketSim::CAR_CONFIG_OCTANE, seed, config.engine);
+				const RocketForge::PolicyMatchSnapshot state = RocketForge::SamplePolicyMatchStartState(
+					RocketForge::PolicyMatchStartType::Kickoff,
+					mode,
+					RocketSim::CAR_CONFIG_OCTANE,
+					seed,
+					config.engine
+				);
 
 				std::ofstream out(file);
 				out << Encode(state, mode, seed).dump(2);
@@ -166,7 +180,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal {
 				if (!out)
 					throw std::runtime_error("Cannot write frozen benchmark start");
 
-				const GGL::PolicyMatchSnapshot reloaded = ReadBenchmarkStartingState(config.startingStateDirectory, mode, seed);
+				const RocketForge::PolicyMatchSnapshot reloaded = ReadBenchmarkStartingState(config.startingStateDirectory, mode, seed);
 				if (Encode(state, mode, seed) != Encode(reloaded, mode, seed))
 					throw std::runtime_error("Frozen start roundtrip mismatch");
 			}

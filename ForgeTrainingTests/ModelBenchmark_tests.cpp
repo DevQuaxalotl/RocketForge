@@ -1,20 +1,30 @@
 #include "TestSupport.h"
+#include <RocketForgeLearner/Ratings/SkillLikelihood.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 
 #include <ModelBenchmark/ModelBenchmark.h>
+#include <ModelBenchmark/ModelBenchmarkRoster.h>
+#include <RocketForgeInference/Networks/Model.h>
 #include <ModelBenchmark/ModelBenchmarkLiveGames.h>
 #include <ModelBenchmark/BenchmarkStartingStates.h>
 #include <ModelBenchmark/ModelBenchmarkInternal.h>
+#include <ModelBenchmark/StartLibrary.h>
 #include <Settings/ForgeSettings.h>
 
-#include <GigaLearnCPP/Eval/PolicyMatchCudaOomRecovery.h>
-#include <GigaLearnInfer/ModelManager.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeLearner/Matches/PolicyMatchCudaOomRecovery.h>
+#include <RocketForgeLearner/Ratings/DropshotSkillFloors.h>
+#include <RocketForgeInference/Inference/ModelManager.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
+#include <RLGymCPP/EnvSet/EnvSet.h>
 #include <ATen/CPUGeneratorImpl.h>
 #include <torch/cuda.h>
 #ifdef RG_CUDA_SUPPORT
 #include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <cuda_runtime_api.h>
 #endif
 
 #include <algorithm>
@@ -24,10 +34,15 @@
 #include <fstream>
 #include <memory>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <numbers>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // GTest fatal assertions run in a void scope so value-returning test callbacks compile.
@@ -42,7 +57,7 @@ using namespace RocketForgeTraining::ModelBenchmarkInternal;
 
 TEST(ModelBenchmark, AgentSetupLoadsCurrentSavedAndCapturedSettings)
 {
-	AgentRegistry::Register("BenchmarkSetupFixture", []() { return std::make_unique<Agent>(); });
+	AgentRegistry::RegisterOrReplace("BenchmarkSetupFixture", []() { return std::make_unique<Agent>(); });
 	ModelBenchmarkModel model;
 	model.agentName = "BenchmarkSetupFixture";
 	model.displayName = "Setup fixture";
@@ -62,12 +77,10 @@ TEST(ModelBenchmark, AgentSetupLoadsCurrentSavedAndCapturedSettings)
 	expected.maxTeamSize = 3;
 	expected.useBallPrediction = true;
 	expected.addLayerNorm = false;
-	expected.optimType = GGL::ModelOptimType::ADAMW;
-	expected.activationType = GGL::ModelActivationType::TANH;
+	expected.activationType = RocketForge::ModelActivationType::TANH;
 	for (auto* config : {&expected.sharedHead, &expected.policy, &expected.critic}) {
 		config->layerSizes = {128, 64};
-		config->activationType = GGL::ModelActivationType::LEAKY_RELU;
-		config->optimType = GGL::ModelOptimType::RMSPROP;
+		config->activationType = RocketForge::ModelActivationType::LEAKY_RELU;
 		config->addLayerNorm = false;
 		config->addOutputLayer = false;
 	}
@@ -76,7 +89,7 @@ TEST(ModelBenchmark, AgentSetupLoadsCurrentSavedAndCapturedSettings)
 	model.trainingSetupPath = root / "training_setup.json";
 	RocketForge::TrainingSetupSnapshot saved;
 	saved.agentSetup = expected;
-	BENCHMARK_CHECK_TRUE(GGL::JsonSaveToFile(saved, model.trainingSetupPath));
+	BENCHMARK_CHECK_TRUE(RocketForge::JsonSaveToFile(saved, model.trainingSetupPath));
 	model.agentSetupSource = ModelBenchmarkAgentSetupSource::SavedSegment;
 	BENCHMARK_CHECK_TRUE(RocketForge::SameAgentSetupSnapshot(expected,
 		RocketForge::CaptureAgentSetupSnapshot(*CreateBenchmarkAgent(model))));
@@ -85,9 +98,49 @@ TEST(ModelBenchmark, AgentSetupLoadsCurrentSavedAndCapturedSettings)
 	model.agentSetupJson = RocketForge::AgentSetupSnapshotToJson(expected).dump();
 	saved.agentSetup->carConfig = RocketSim::CAR_CONFIG_OCTANE;
 	saved.agentSetup->tickSkip = 8;
-	BENCHMARK_CHECK_TRUE(GGL::JsonSaveToFile(saved, model.trainingSetupPath));
+	BENCHMARK_CHECK_TRUE(RocketForge::JsonSaveToFile(saved, model.trainingSetupPath));
 	const std::unique_ptr<Agent> captured = CreateBenchmarkAgent(model);
 	BENCHMARK_CHECK_TRUE(RocketForge::SameAgentSetupSnapshot(expected, RocketForge::CaptureAgentSetupSnapshot(*captured)));
+}
+
+TEST(ModelBenchmark, RefusesAModelTrainedForAnotherGameMode) {
+	using RocketSim::GameMode;
+
+	// The agent's code says Soccar, but this model trained on Hoops through a stage's override.
+	AgentRegistry::RegisterOrReplace("BenchmarkGameModeFixture", []() { return std::make_unique<Agent>(); });
+	Agent trained;
+	trained.gameMode = GameMode::HOOPS;
+
+	RocketForge::TrainingSetupSnapshot saved;
+	saved.agentSetup = RocketForge::CaptureAgentSetupSnapshot(trained);
+	const std::filesystem::path setupPath = RocketForgeTests::TestTempDir("benchmark-game-mode") / "training_setup.json";
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(saved, setupPath));
+
+	EXPECT_EQ(ResolveModelGameMode("BenchmarkGameModeFixture", setupPath), GameMode::HOOPS);
+	EXPECT_EQ(ResolveModelGameMode("BenchmarkGameModeFixture", {}), GameMode::SOCCAR);
+	EXPECT_THROW(ResolveModelGameMode("NoSuchBenchmarkAgent", {}), std::runtime_error);
+
+	ModelBenchmarkConfig config;
+	config.run2v2 = config.run3v3 = false;
+
+	for (const char* name : {"A", "B"}) {
+		ModelBenchmarkModel& model = config.models.emplace_back();
+		model.agentName = "BenchmarkGameModeFixture";
+		model.displayName = name;
+		model.trainingSetupPath = setupPath;
+		model.agentSetupSource = ModelBenchmarkAgentSetupSource::SavedSegment;
+	}
+
+	config.gameMode = GameMode::SOCCAR;
+	EXPECT_THROW(PrepareModelBenchmarkPrediction(config), std::runtime_error);
+	EXPECT_THROW(AnalyzeModelBenchmarkEligibility(config), std::runtime_error);
+
+	config.gameMode = GameMode::HOOPS;
+	EXPECT_NO_THROW(PrepareModelBenchmarkPrediction(config));
+	EXPECT_EQ(AnalyzeModelBenchmarkEligibility(config).eligiblePairModes.size(), size_t(1));
+
+	config.gameMode = GameMode::THE_VOID;
+	EXPECT_THROW(RunModelBenchmark(config), std::runtime_error);
 }
 
 TEST(ModelBenchmark, CurrentPredictionHonorsAgentAndCapturedRunsStayFrozen)
@@ -100,7 +153,7 @@ TEST(ModelBenchmark, CurrentPredictionHonorsAgentAndCapturedRunsStayFrozen)
 	definition.ballPredictionEngineVersion = 3;
 	definition.useBallPrediction = false;
 	const RocketForge::AgentSetupSnapshot currentSetup = RocketForge::CaptureAgentSetupSnapshot(definition);
-	AgentRegistry::Register(definition.agentName, [currentSetup] {
+	AgentRegistry::RegisterOrReplace(definition.agentName, [currentSetup] {
 		std::unique_ptr<Agent> agent = std::make_unique<Agent>();
 		RocketForge::ApplyAgentSetupSnapshot(*agent, currentSetup);
 		return agent;
@@ -117,7 +170,7 @@ TEST(ModelBenchmark, CurrentPredictionHonorsAgentAndCapturedRunsStayFrozen)
 	model.checkpointPath = root / "checkpoints" / "100";
 	fs::create_directories(model.checkpointPath);
 	model.trainingSetupPath = root / RocketForge::TrainingSetupSnapshot::FILE_NAME;
-	ASSERT_TRUE(GGL::JsonSaveToFile(saved, model.trainingSetupPath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(saved, model.trainingSetupPath));
 	model.agentSetupSource = ModelBenchmarkAgentSetupSource::SavedSegment;
 	EXPECT_TRUE(RocketForge::SameAgentSetupSnapshot(trainedSetup, RocketForge::CaptureAgentSetupSnapshot(*CreateBenchmarkAgent(model))));
 
@@ -128,6 +181,7 @@ TEST(ModelBenchmark, CurrentPredictionHonorsAgentAndCapturedRunsStayFrozen)
 	EXPECT_TRUE(RocketForge::SameAgentSetupSnapshot(currentSetup, RocketForge::CaptureAgentSetupSnapshot(*CreateBenchmarkAgent(model))));
 	model.checkpointPath = root / "imported";
 	fs::create_directories(model.checkpointPath);
+	RocketForge::WriteSaveFormatMarker(model.checkpointPath);
 	{
 		std::ofstream out(model.checkpointPath / "agent_setup.json");
 		out << RocketForge::AgentSetupSnapshotToJson(trainedSetup);
@@ -144,6 +198,144 @@ TEST(ModelBenchmark, CurrentPredictionHonorsAgentAndCapturedRunsStayFrozen)
 	EXPECT_TRUE(RocketForge::SameAgentSetupSnapshot(trainedSetup,
 		RocketForge::CaptureAgentSetupSnapshot(*CreateBenchmarkAgent(prepared.models[1]))));
 	EXPECT_EQ(PrepareModelBenchmarkPrediction(prepared).modelPredictionEngines, prepared.modelPredictionEngines);
+}
+
+TEST(ModelBenchmark, OneRosterPlaysDenseAndAttentionFromTheirSavedSetups)
+{
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	const auto root = RocketForgeTests::TestTempDir("mixed_architectures");
+	ModelBenchmarkSettings settings;
+	for (const std::string version : {"dense", "cross", "self"}) {
+		const bool attention = version != "dense";
+		ModelBenchmarkSelectedModelSettings entry;
+		entry.agentName = "example-agent";
+		entry.versionId = version;
+		entry.checkpointPath = attention ? root / "imported" / version : root / "segment" / "checkpoints" / "50";
+		RocketForge::WriteSaveFormatMarker(entry.checkpointPath);
+		auto agent = AgentRegistry::Create(entry.agentName);
+		using namespace RocketForge::Entity;
+
+		// ExampleBot names its builder, which would win over the dense helper's preference.
+		if (!attention) {
+			agent->obsBuilderName.clear();
+			agent->ConfigureDenseNetwork();
+		} else if (version == "self") {
+			agent->ConfigureEntityEncoder(
+				{.width = 64, .layers = {SelfAttention{Tokens::All, 4}, Repeat(2, {FeedForward{Tokens::All, 80}})}}
+			);
+		} else {
+			agent->ConfigureEntityEncoder(
+				{.width = 64, .layers = {CrossAttention{Tokens::Self, Tokens::Field, 4}, Repeat(2, {FeedForward{Tokens::Self, 80}})}}
+			);
+		}
+
+		agent->policy.layerSizes = attention ? std::vector<int>{32} : std::vector<int>{48, 32};
+		const auto snapshot = RocketForge::CaptureAgentSetupSnapshot(*agent);
+		if (attention) {
+			ASSERT_TRUE(RocketForge::JsonSaveToFile(snapshot, entry.checkpointPath / "agent_setup.json"));
+		} else {
+			RocketForge::TrainingSetupSnapshot segment;
+			segment.engineVersion = agent->trainingEngineVersion;
+			segment.agentSetup = snapshot;
+			const auto setupPath = root / "segment" / "training_setup.json";
+			ASSERT_TRUE(RocketForge::JsonSaveToFile(segment, setupPath));
+			EXPECT_TRUE(std::filesystem::equivalent(RocketForge::FindModelSetupFile(entry.checkpointPath / "."), setupPath));
+			EXPECT_TRUE(std::filesystem::equivalent(RocketForge::FindModelSetupFile(entry.checkpointPath / ""), setupPath));
+		}
+
+		auto models = agent->MakeInferenceNetworks(agent->GetObsSize(), 90, torch::kCPU);
+		models->Save(entry.checkpointPath);
+		settings.selectedModels.push_back(entry);
+	}
+
+	auto roster = ResolveModelBenchmarkRoster(settings, true);
+	ASSERT_TRUE(roster.errors.empty()) << roster.errors.front();
+	ASSERT_EQ(roster.config.models.size(), 3u);
+	EXPECT_EQ(roster.config.models[0].agentSetupSource, ModelBenchmarkAgentSetupSource::SavedSegment);
+	EXPECT_EQ(roster.config.models[1].agentSetupSource, ModelBenchmarkAgentSetupSource::SavedSegment);
+	EXPECT_EQ(CreateBenchmarkAgent(roster.config.models[0])->ObsBuilderName(), "AdvancedObsPadded");
+	EXPECT_EQ(CreateBenchmarkAgent(roster.config.models[1])->policy.encoder->width, 64);
+	EXPECT_EQ(
+		CreateBenchmarkAgent(roster.config.models[2])->policy.encoder->layers.steps.front().kind,
+		RocketForge::Entity::Layer::Kind::SelfAttention
+	);
+	roster.config.run2v2 = roster.config.run3v3 = false;
+	roster.config.numArenas = roster.config.maxGamesPerMode = 1;
+	roster.config.noGoalTimeoutSeconds = 1.f;
+	for (const int opponent : {0, 2}) {
+		auto match = roster.config;
+		match.models = {roster.config.models[1], roster.config.models[opponent]};
+		const auto result = RunModelBenchmark(match);
+		EXPECT_EQ(result.benchmarkStrategy, "Heterogeneous");
+		EXPECT_EQ(result.noResultGames + result.scoredGames, 1);
+	}
+}
+
+namespace {
+	/** Observations that every game mode can build. */
+	class AnyGameModeObs final : public RLGC::ObsBuilder {
+	public:
+		RLGC::FList BuildObs(const RLGC::Player& player, const RLGC::GameState& state) override {
+			return {player.pos.x, player.pos.y, state.ball.pos.x, state.ball.pos.y};
+		}
+	};
+
+	struct AnyGameModeAgent final : Agent {
+		RLGC::ObsBuilder* MakeObsBuilder() const override { return new AnyGameModeObs; }
+	};
+}
+
+TEST(ModelBenchmark, PlaysEveryOtherGameModeFromSavedSetups) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+
+	AgentRegistry::RegisterOrReplace("AnyGameModeFixture", [] { return std::make_unique<AnyGameModeAgent>(); });
+
+	for (const RocketSim::GameMode gameMode : MODEL_BENCHMARK_GAME_MODES) {
+		if (gameMode == RocketSim::GameMode::SOCCAR)
+			continue;
+
+		const std::string modeName = RocketForge::FormatGameModeName(gameMode);
+		SCOPED_TRACE(modeName);
+
+		const std::filesystem::path root = RocketForgeTests::TestTempDir("game_mode_run_" + modeName);
+		ModelBenchmarkSettings settings;
+		settings.gameMode = gameMode;
+
+		for (const char* version : {"first", "second"}) {
+			ModelBenchmarkSelectedModelSettings& entry = settings.selectedModels.emplace_back();
+			entry.agentName = "AnyGameModeFixture";
+			entry.versionId = version;
+			entry.checkpointPath = root / "imported" / version;
+			RocketForge::WriteSaveFormatMarker(entry.checkpointPath);
+
+			// The agent itself plays Soccar; the saved setup holds the mode a stage's override trained it on.
+			const std::unique_ptr<Agent> agent = AgentRegistry::Create(entry.agentName);
+			agent->gameMode = gameMode;
+			agent->policy.layerSizes = {32};
+			ASSERT_TRUE(
+				RocketForge::JsonSaveToFile(RocketForge::CaptureAgentSetupSnapshot(*agent), entry.checkpointPath / "agent_setup.json")
+			);
+
+			const int actionCount = 90;
+			agent->MakeInferenceNetworks(agent->GetObsSize(), actionCount, torch::kCPU)->Save(entry.checkpointPath);
+		}
+
+		const bool allPrimary = true;
+		ModelBenchmarkRoster roster = ResolveModelBenchmarkRoster(settings, allPrimary);
+		ASSERT_TRUE(roster.errors.empty()) << roster.errors.front();
+		roster.config.run2v2 = roster.config.run3v3 = false;
+		roster.config.numArenas = 4;
+		roster.config.maxGamesPerMode = 8;
+		roster.config.noGoalTimeoutSeconds = 1.0f;
+
+		const ModelBenchmarkResult result = RunModelBenchmark(roster.config);
+		EXPECT_EQ(result.gameMode, gameMode);
+		EXPECT_EQ(result.scoredGames + result.noResultGames, 8);
+		EXPECT_EQ(nlohmann::json::parse(result.evaluationIdentity).at("gameMode").get<std::string>(), modeName);
+
+		roster.config.gameMode = RocketSim::GameMode::SOCCAR;
+		EXPECT_THROW(RunModelBenchmark(roster.config), std::runtime_error);
+	}
 }
 
 TEST(ModelBenchmark, ExplicitBudgetsSetEachPairsGameTarget)
@@ -216,8 +408,7 @@ namespace {
 		BENCHMARK_CHECK_EQ(actual.isDemoed, expected.isDemoed);
 	}
 
-	void AssertSnapshotsEquivalent(const GGL::PolicyMatchSnapshot& actual, const GGL::PolicyMatchSnapshot& expected)
-	{
+	void AssertSnapshotsEquivalent(const RocketForge::PolicyMatchSnapshot& actual, const RocketForge::PolicyMatchSnapshot& expected) {
 		AssertVecNear(actual.ball.pos, expected.ball.pos);
 		AssertVecNear(actual.ball.vel, expected.ball.vel);
 		AssertVecNear(actual.ball.angVel, expected.ball.angVel);
@@ -228,8 +419,7 @@ namespace {
 		}
 	}
 
-	bool SnapshotPositionsDiffer(const GGL::PolicyMatchSnapshot& a, const GGL::PolicyMatchSnapshot& b)
-	{
+	bool SnapshotPositionsDiffer(const RocketForge::PolicyMatchSnapshot& a, const RocketForge::PolicyMatchSnapshot& b) {
 		for (int axis = 0; axis < 3; axis++)
 			if (std::abs(a.ball.pos[axis] - b.ball.pos[axis]) > SnapshotTolerance)
 				return true;
@@ -272,6 +462,30 @@ namespace {
 		}
 	};
 
+	/** Every random draw that each arena's observations made, in order. */
+	struct ObservationDraws {
+		std::mutex mutex;
+		std::map<const RocketSim::Arena*, std::vector<float>> byArena;
+	};
+
+	/** Draws a random number for each reset and observation, as a builder that shuffles car slots does. */
+	struct RandomDrawObsBuilder : RLGC::ObsBuilder {
+		ObservationDraws& draws;
+
+		explicit RandomDrawObsBuilder(ObservationDraws& draws) : draws(draws) {}
+
+		void Reset(const RLGC::GameState& initialState) override { Draw(initialState); }
+
+		RLGC::FList BuildObs(const RLGC::Player&, const RLGC::GameState& state) override { return {Draw(state)}; }
+
+		float Draw(const RLGC::GameState& state) {
+			const float value = RocketSim::Math::RandFloat();
+			const std::lock_guard lock(draws.mutex);
+			draws.byArena[state.lastArena].push_back(value);
+			return value;
+		}
+	};
+
 	struct KickoffActionCounts {
 		bool touched = false;
 		std::array<int, 2> sampledAlternatives = {};
@@ -303,24 +517,172 @@ namespace {
 			out = { true, true, false };
 		}
 	};
-
-	struct BenchmarkModelSetOwner {
-		GGL::ModelSet models;
-
-		~BenchmarkModelSetOwner()
-		{
-			models.Free();
-		}
-	};
 }
 
 TEST(ModelBenchmark, EloFromWinProbability_IsSymmetric)
 {
 	double favored = ModelBenchmarkMath::EloFromWinProbability(0.75);
 	double underdog = ModelBenchmarkMath::EloFromWinProbability(0.25);
-	BENCHMARK_CHECK_TRUE(favored > 0.0);
+	EXPECT_NEAR(favored, 190.8485, 0.001);
 	BENCHMARK_CHECK_TRUE(underdog < 0.0);
 	BENCHMARK_CHECK_TRUE(std::abs(favored + underdog) < 0.001);
+}
+
+TEST(ModelBenchmark, MmrMatchesTheLocalEloSlopeAndUsesGaussianTails) {
+	const RocketForge::SkillTrackerConfig config;
+	const double winAtTen = RocketForge::GetExpectedWinProbability({10, 0}, {0, 0}, config);
+	ASSERT_NEAR(winAtTen, 1.0 / (1.0 + std::pow(10.0, -10.0 / 400.0)), 0.00001);
+	ASSERT_NEAR(ModelBenchmarkMath::MmrFromWinProbability(winAtTen), 10.0, 0.001);
+	ASSERT_NEAR(RocketForge::GetExpectedWinProbability({400, 0}, {0, 0}, config), 0.92548, 0.00001);
+}
+
+TEST(ModelBenchmark, NearTieOrderingIsTransitive) {
+	MmrFit fit;
+	fit.mmr = {0.0, 0.75e-6, 1.6e-6, 0.8e-6};
+	const std::vector<int> expected = {2, 1, 3, 0};
+	EXPECT_EQ(BuildRankOrderFromFit(4, fit, {"A", "B", "C", "D"}), expected);
+}
+
+TEST(ModelBenchmark, ExactSkillsWithZeroPerformanceVariance) {
+	RocketForge::SkillTrackerConfig config;
+	config.beta = 0;
+	ASSERT_FLOAT_EQ(RocketForge::GetExpectedWinProbability({10, 0}, {10, 0}, config), 0.5f);
+	ASSERT_FLOAT_EQ(RocketForge::GetExpectedWinProbability({11, 0}, {10, 0}, config), 1.0f);
+	ASSERT_FLOAT_EQ(RocketForge::GetExpectedWinProbability({9, 0}, {10, 0}, config), 0.0f);
+}
+
+TEST(ModelBenchmark, RelativeSkillFitUsesSkillTrackerScaleAndUncertainty) {
+	const std::map<std::pair<int, int>, double> games = {{{0, 1}, 75}, {{1, 0}, 25}};
+	RocketForge::SkillTrackerConfig config;
+
+	const auto fit = RocketForge::FitRelativeSkillRatings(2, games, config);
+	const double gap = fit.means[0] - fit.means[1];
+	EXPECT_NEAR(gap, ModelBenchmarkMath::MmrFromWinProbability(0.75), 3.0);
+
+	const double probability = RocketForge::GetExpectedWinProbability({float(gap), 0}, {0, 0}, config);
+	EXPECT_NEAR(probability, 0.75, 0.01);
+
+	RocketForge::SkillTrackerConfig original;
+	original.beta = 150;
+	original.initialSigma = 300;
+	const auto old = RocketForge::FitRelativeSkillRatings(2, games, original);
+
+	const double scale = RocketForge::LEGACY_MMR_MULTIPLIER;
+	ASSERT_NEAR(gap, (old.means[0] - old.means[1]) * scale, 1e-4);
+	ASSERT_NEAR(fit.covariance[0][0], old.covariance[0][0] * scale * scale, 1e-4);
+
+	ASSERT_EQ(ModelBenchmarkConfig::DEFAULT_MAX_MMR_RANGE, 50.0f);
+
+	config.beta *= 2;
+	config.initialSigma *= 2;
+	const auto scaled = RocketForge::FitRelativeSkillRatings(2, games, config);
+	EXPECT_NEAR(scaled.means[0] - scaled.means[1], 2 * gap, 1e-6);
+	EXPECT_NEAR(scaled.covariance[0][0], 4 * fit.covariance[0][0], 1e-6);
+}
+
+namespace {
+	using WeightedWins = std::map<std::pair<int, int>, double>;
+
+	/**
+	 * The fit is the posterior mode, so its log-posterior gradient vanishes for every model:
+	 * the prior's pull toward zero balances each matchup's evidence, slope = φ(g) / Φ(g) for the winner-minus-loser gap g.
+	 * Ratings are in units of the per-game performance deviation here.
+	 */
+	void ExpectPosteriorMode(
+		const RocketForge::RelativeSkillRatings& fit,
+		const WeightedWins& wins,
+		const RocketForge::SkillTrackerConfig& config
+	) {
+		const double performanceDeviation = std::sqrt(RocketForge::MatchPerformanceVariance(config));
+		const double priorPrecision = RocketForge::MatchPerformanceVariance(config) / (double(config.initialSigma) * config.initialSigma);
+		const int modelCount = static_cast<int>(fit.means.size());
+
+		std::vector<double> gradient(modelCount);
+		for (int i = 0; i < modelCount; ++i)
+			gradient[i] = -priorPrecision * fit.means[i] / performanceDeviation;
+
+		for (const auto& [pair, weight] : wins) {
+			const double gap = (fit.means[pair.first] - fit.means[pair.second]) / performanceDeviation;
+			const double slope = std::exp(-0.5 * gap * gap) / std::sqrt(2.0 * std::numbers::pi) / (0.5 * std::erfc(-gap / std::sqrt(2.0)));
+			gradient[pair.first] += weight * slope;
+			gradient[pair.second] -= weight * slope;
+		}
+
+		double meanSum = 0.0;
+
+		for (int i = 0; i < modelCount; ++i) {
+			SCOPED_TRACE(i);
+			ASSERT_NEAR(gradient[i], 0.0, 1e-4);
+			meanSum += fit.means[i];
+
+			// Centered ratings: each covariance row sums to zero, and the matrix is symmetric.
+			double rowSum = 0.0;
+
+			for (int j = 0; j < modelCount; ++j) {
+				rowSum += fit.covariance[i][j];
+				ASSERT_NEAR(fit.covariance[i][j], fit.covariance[j][i], 1e-6);
+			}
+
+			ASSERT_NEAR(rowSum, 0.0, 1e-6);
+		}
+
+		ASSERT_NEAR(meanSum, 0.0, 1e-6);
+	}
+
+	double GapVariance(const RocketForge::RelativeSkillRatings& fit, int a, int b) {
+		return fit.covariance[a][a] + fit.covariance[b][b] - 2.0 * fit.covariance[a][b];
+	}
+}
+
+TEST(ModelBenchmark, RelativeSkillFitIsThePosteriorModeForLargerFractionalRosters) {
+	const RocketForge::SkillTrackerConfig config;
+
+	struct Case {
+		const char* label;
+		int modelCount;
+		WeightedWins wins;
+	};
+
+	const Case cases[] = {
+		{"three models, whole games", 3, {{{0, 1}, 6}, {{1, 0}, 2}, {{1, 2}, 5}, {{2, 1}, 3}, {{0, 2}, 4}}},
+		{"four models, fractional weights", 4, {{{0, 1}, 2.5}, {{1, 0}, 0.75}, {{1, 2}, 1.25}, {{2, 3}, 3.5}, {{3, 0}, 0.4}}},
+		{"one-sided records", 3, {{{0, 1}, 1000}, {{1, 2}, 100}}},
+	};
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testCase.label);
+		ExpectPosteriorMode(RocketForge::FitRelativeSkillRatings(testCase.modelCount, testCase.wins, config), testCase.wins, config);
+	}
+}
+
+TEST(ModelBenchmark, RelativeSkillFitBoundsOneSidedRecordsWithThePrior) {
+	const RocketForge::SkillTrackerConfig config;
+
+	// A record without a loss says one model is far stronger, not how far; the prior levels the gap off.
+	const std::pair<double, double> records[] = {{100.0, 787.13}, {1000.0, 970.07}};
+
+	for (const auto& [wins, expectedGap] : records) {
+		SCOPED_TRACE(wins);
+		const auto fit = RocketForge::FitRelativeSkillRatings(2, {{{0, 1}, wins}}, config);
+		ASSERT_NEAR(fit.means[0] - fit.means[1], expectedGap, 0.01);
+	}
+}
+
+TEST(ModelBenchmark, RelativeSkillFitKeepsUnconnectedRostersApart) {
+	const RocketForge::SkillTrackerConfig config;
+	const WeightedWins pairGames = {{{0, 1}, 7}, {{1, 0}, 3}};
+	const WeightedWins splitGames = {{{0, 1}, 7}, {{1, 0}, 3}, {{2, 3}, 7}, {{3, 2}, 3}};
+
+	const auto pair = RocketForge::FitRelativeSkillRatings(2, pairGames, config);
+	const auto split = RocketForge::FitRelativeSkillRatings(4, splitGames, config);
+	ExpectPosteriorMode(split, splitGames, config);
+
+	// Each component fits as if alone, and nothing ties one component's level to the other's.
+	ASSERT_NEAR(split.means[0] - split.means[1], pair.means[0] - pair.means[1], 1e-6);
+	ASSERT_NEAR(split.means[2] - split.means[3], pair.means[0] - pair.means[1], 1e-6);
+	ASSERT_NEAR(split.means[0], split.means[2], 1e-6);
+	ASSERT_NEAR(GapVariance(split, 0, 1), GapVariance(pair, 0, 1), 1e-6);
+	ASSERT_GT(GapVariance(split, 0, 2), GapVariance(split, 0, 1));
 }
 
 TEST(ModelBenchmark, ConfidenceToZ_UsesTwoSidedRange)
@@ -332,13 +694,14 @@ TEST(ModelBenchmark, ConfidenceToZ_UsesTwoSidedRange)
 
 TEST(ModelBenchmark, NoRatedOutcomesRemainUncertain)
 {
-	EloFit fit = FitElo(2, {});
+	MmrFit fit = FitMmr(2, {});
 
-	BENCHMARK_CHECK_EQ(fit.elo.size(), size_t(2));
+	BENCHMARK_CHECK_EQ(fit.mmr.size(), size_t(2));
 	BENCHMARK_CHECK_EQ(fit.covariance.size(), size_t(2));
-	BENCHMARK_CHECK_TRUE(fit.covariance[0][0] > 1e6);
-	BENCHMARK_CHECK_TRUE(fit.covariance[1][1] > 1e6);
-	BENCHMARK_CHECK_TRUE(DifferenceVariance(fit.covariance, 0, 1) > 1e6);
+	const double sigma = RocketForge::SkillTrackerConfig{}.initialSigma;
+	EXPECT_NEAR(fit.covariance[0][0], sigma * sigma / 2, 1e-6);
+	EXPECT_NEAR(fit.covariance[1][1], sigma * sigma / 2, 1e-6);
+	EXPECT_NEAR(DifferenceVariance(fit.covariance, 0, 1), 2 * sigma * sigma, 1e-6);
 	BENCHMARK_CHECK_FALSE(AllRangesSmallEnough(fit, 0.95, 50.0));
 	AssertNear((float)ConfidenceBetter(fit, 0, 1), 0.5f);
 }
@@ -594,11 +957,8 @@ TEST(ModelBenchmark, StatsSplitAirTimeFieldThirdsAndTrackBumps)
 
 TEST(ModelBenchmark, StatsCountOpponentHalfBigBoostAsSteal)
 {
-	std::unique_ptr<RocketSim::Arena> arena = GGL::MakePolicyMatchArena(
-		1,
-		RocketSim::CAR_CONFIG_OCTANE,
-		RocketSim::CAR_CONFIG_OCTANE,
-		RocketSim::EngineId::V2);
+	std::unique_ptr<RocketSim::Arena> arena =
+		RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2);
 	RLGC::GameState previous(arena.get());
 	RLGC::GameState current = previous;
 
@@ -791,10 +1151,10 @@ TEST(ModelBenchmark, AggregatedOutcomeWeightsMatchRepeatedResults)
 		{ 1, 0, 1, ModelBenchmarkGoalTiming::Kickoff, 3.0 }
 	};
 
-	const EloFit repeatedFit = FitElo(2, repeated);
-	const EloFit aggregatedFit = FitElo(2, aggregated);
+	const MmrFit repeatedFit = FitMmr(2, repeated);
+	const MmrFit aggregatedFit = FitMmr(2, aggregated);
 	for (int model = 0; model < 2; model++) {
-		AssertNear((float)aggregatedFit.elo[model], (float)repeatedFit.elo[model]);
+		AssertNear((float)aggregatedFit.mmr[model], (float)repeatedFit.mmr[model]);
 		for (int other = 0; other < 2; other++) {
 			AssertNear(
 				(float)aggregatedFit.covariance[model][other],
@@ -812,13 +1172,13 @@ TEST(ModelBenchmark, LiveEstimateSharesFitWithoutChangingRankOrSummary)
 		{ 1, 2, 1, ModelBenchmarkGoalTiming::PostKickoff, 1.0 },
 		{ 2, 0, 3, ModelBenchmarkGoalTiming::PostKickoff, 1.0 }
 	};
-	const LiveEloEstimate estimate = BuildLiveEloEstimate(3, outcomes, names);
+	const LiveMmrEstimate estimate = BuildLiveMmrEstimate(3, outcomes, names);
 	BENCHMARK_CHECK_TRUE(estimate.hasEvidence);
 	BENCHMARK_CHECK_TRUE(estimate.connected);
 	BENCHMARK_CHECK_EQ(estimate.order, BuildRankOrder(3, outcomes, names));
 	BENCHMARK_CHECK_EQ(FormatLiveEstimateSummary(estimate, names, 0.95), FormatLiveEstimateSummary(3, outcomes, names, 0.95));
 
-	const LiveEloEstimate disconnected = BuildLiveEloEstimate(3, { { 0, 1, 1, ModelBenchmarkGoalTiming::PostKickoff, 1.0 } }, names);
+	const LiveMmrEstimate disconnected = BuildLiveMmrEstimate(3, {{0, 1, 1, ModelBenchmarkGoalTiming::PostKickoff, 1.0}}, names);
 	BENCHMARK_CHECK_TRUE(disconnected.hasEvidence);
 	BENCHMARK_CHECK_FALSE(disconnected.connected);
 	BENCHMARK_CHECK_EQ(disconnected.order, BuildRankOrder(3, { { 0, 1, 1, ModelBenchmarkGoalTiming::PostKickoff, 1.0 } }, names));
@@ -827,8 +1187,8 @@ TEST(ModelBenchmark, LiveEstimateSharesFitWithoutChangingRankOrSummary)
 
 TEST(ModelBenchmark, BetterThanSummaryShowsActualPairwiseConfidence)
 {
-	EloFit fit = {};
-	fit.elo = { 10.0, 0.0 };
+	MmrFit fit = {};
+	fit.mmr = {10.0, 0.0};
 	fit.covariance = {
 		{ 100.0, 0.0 },
 		{ 0.0, 100.0 }
@@ -837,10 +1197,9 @@ TEST(ModelBenchmark, BetterThanSummaryShowsActualPairwiseConfidence)
 	BENCHMARK_CHECK_EQ(FormatConfidenceList(fit, { "Model A", "Model B" }, 0), std::string("Model B (76.0%)"));
 }
 
-TEST(ModelBenchmark, BetterThanSummaryListsHighestEloOpponentFirst)
-{
-	EloFit fit = {};
-	fit.elo = { 0.0, 30.0, 20.0, 10.0 };
+TEST(ModelBenchmark, BetterThanSummaryListsHighestMmrOpponentFirst) {
+	MmrFit fit = {};
+	fit.mmr = {0.0, 30.0, 20.0, 10.0};
 	fit.covariance = {
 		{ 100.0, 0.0, 0.0, 0.0 },
 		{ 0.0, 100.0, 0.0, 0.0 },
@@ -855,7 +1214,7 @@ TEST(ModelBenchmark, BetterThanSummaryListsHighestEloOpponentFirst)
 
 TEST(ModelBenchmark, FullRankingKnown_RequiresAdjacentConfidence)
 {
-	std::vector<double> elo = { 100.0, 0.0, -100.0 };
+	std::vector<double> mmr = {100.0, 0.0, -100.0};
 	std::vector<std::vector<double>> tight = {
 		{ 25.0, 0.0, 0.0 },
 		{ 0.0, 25.0, 0.0 },
@@ -866,8 +1225,8 @@ TEST(ModelBenchmark, FullRankingKnown_RequiresAdjacentConfidence)
 		{ 0.0, 10000.0, 0.0 },
 		{ 0.0, 0.0, 10000.0 }
 	};
-	BENCHMARK_CHECK_TRUE(ModelBenchmarkMath::IsFullRankingKnown(elo, tight, 0.95));
-	BENCHMARK_CHECK_FALSE(ModelBenchmarkMath::IsFullRankingKnown(elo, loose, 0.95));
+	BENCHMARK_CHECK_TRUE(ModelBenchmarkMath::IsFullRankingKnown(mmr, tight, 0.95));
+	BENCHMARK_CHECK_FALSE(ModelBenchmarkMath::IsFullRankingKnown(mmr, loose, 0.95));
 }
 
 TEST(ModelBenchmark, SelectStrategyUsesSlotPathForSameRuntime)
@@ -969,22 +1328,18 @@ TEST(ModelBenchmark, GoalTimingUsesSimulatedSecondsAndIncludesBoundary)
 	BENCHMARK_CHECK_EQ(ClassifyGoalTiming(true, 10.001, 10.0), ModelBenchmarkGoalTiming::PostKickoff);
 }
 
-TEST(ModelBenchmark, TimingEloRequiresConnectedComparisonGraph)
-{
+TEST(ModelBenchmark, TimingMmrRequiresConnectedComparisonGraph) {
 	std::vector<BenchmarkOutcome> outcomes = {
 		{ 0, 1, 1, ModelBenchmarkGoalTiming::Kickoff, 1.0 }
 	};
 	BENCHMARK_CHECK_TRUE(HasConnectedOutcomeGraph(2, outcomes));
 	BENCHMARK_CHECK_FALSE(HasConnectedOutcomeGraph(3, outcomes));
-	BENCHMARK_CHECK_EQ(CountModelOutcomes(outcomes, 0), 1);
-	BENCHMARK_CHECK_EQ(CountModelOutcomes(outcomes, 2), 0);
 
 	outcomes.push_back({ 1, 2, 1, ModelBenchmarkGoalTiming::Kickoff, 1.0 });
 	BENCHMARK_CHECK_TRUE(HasConnectedOutcomeGraph(3, outcomes));
 }
 
-TEST(ModelBenchmark, OverallEloUsesIndirectOpponentBridge)
-{
+TEST(ModelBenchmark, OverallMmrUsesIndirectOpponentBridge) {
 	std::vector<BenchmarkOutcome> outcomes;
 	for (int i = 0; i < 20; i++) {
 		outcomes.push_back({ 1, 0, 1, ModelBenchmarkGoalTiming::PostKickoff, 1.0 });
@@ -992,9 +1347,9 @@ TEST(ModelBenchmark, OverallEloUsesIndirectOpponentBridge)
 	}
 
 	BENCHMARK_CHECK_TRUE(HasConnectedOutcomeGraph(3, outcomes));
-	EloFit fit = FitElo(3, outcomes);
-	BENCHMARK_CHECK_TRUE(fit.elo[1] > fit.elo[0]);
-	BENCHMARK_CHECK_TRUE(fit.elo[0] > fit.elo[2]);
+	MmrFit fit = FitMmr(3, outcomes);
+	BENCHMARK_CHECK_TRUE(fit.mmr[1] > fit.mmr[0]);
+	BENCHMARK_CHECK_TRUE(fit.mmr[0] > fit.mmr[2]);
 }
 
 TEST(ModelBenchmark, EligiblePairModesPreserveBridgingGraph)
@@ -1018,8 +1373,9 @@ TEST(ModelBenchmark, EligiblePairModesPreserveBridgingGraph)
 	BENCHMARK_CHECK_EQ(CountEligiblePairsForMode(pairModes, 1), 2);
 	BENCHMARK_CHECK_EQ(CountEligiblePairsForMode(pairModes, 2), 1);
 	BENCHMARK_CHECK_EQ(CountEligiblePairsForMode(pairModes, 3), 0);
-	AssertNear((float)OverallOutcomeWeightForPair(pairModes, 0, 1), 1.0f);
-	AssertNear((float)OverallOutcomeWeightForPair(pairModes, 0, 2), 0.5f);
+	const auto weights = BuildOverallOutcomeWeights(pairModes);
+	AssertNear((float)weights.at({0, 1}), 1.0f);
+	AssertNear((float)weights.at({0, 2}), 0.5f);
 }
 
 TEST(ModelBenchmark, EligibilityExcludesOnlyZeroGameModels)
@@ -1121,9 +1477,10 @@ TEST(ModelBenchmark, RectangularPairModesKeepLegacyOutcomeWeight)
 		{ 3, 3, 3 },
 		{ 1, 2, 3 });
 
-	AssertNear((float)OverallOutcomeWeightForPair(pairModes, 0, 1), 1.0f);
-	AssertNear((float)OverallOutcomeWeightForPair(pairModes, 0, 2), 1.0f);
-	AssertNear((float)OverallOutcomeWeightForPair(pairModes, 1, 2), 1.0f);
+	const auto weights = BuildOverallOutcomeWeights(pairModes);
+	AssertNear((float)weights.at({0, 1}), 1.0f);
+	AssertNear((float)weights.at({0, 2}), 1.0f);
+	AssertNear((float)weights.at({1, 2}), 1.0f);
 }
 
 TEST(ModelBenchmark, PairModeGraphRejectsDisconnectedModels)
@@ -1134,27 +1491,24 @@ TEST(ModelBenchmark, PairModeGraphRejectsDisconnectedModels)
 	BENCHMARK_CHECK_FALSE(HasConnectedPairModeGraph(3, pairModes));
 }
 
-TEST(ModelBenchmark, TimingEloUsesOverallFloor)
-{
-	EloFit overallFit = {};
-	overallFit.elo = { -50.0, 0.0, 50.0 };
-	EloFit kickoffFit = {};
-	kickoffFit.elo = { -75.0, 25.0, 50.0 };
-	EloFit postKickoffFit = {};
-	postKickoffFit.elo = { -25.0, -10.0, 35.0 };
+TEST(ModelBenchmark, TimingMmrUsesOverallFloor) {
+	MmrFit overallFit = {};
+	overallFit.mmr = {-50.0, 0.0, 50.0};
+	MmrFit kickoffFit = {};
+	kickoffFit.mmr = {-75.0, 25.0, 50.0};
+	MmrFit postKickoffFit = {};
+	postKickoffFit.mmr = {-25.0, -10.0, 35.0};
 
 	AnchorFitsToOverallFloor(overallFit, kickoffFit, postKickoffFit);
 
-	AssertNear((float)overallFit.elo[0], 0.0f);
-	AssertNear((float)overallFit.elo[1], 50.0f);
-	AssertNear((float)overallFit.elo[2], 100.0f);
-	AssertNear((float)kickoffFit.elo[0], -25.0f);
-	AssertNear((float)kickoffFit.elo[1], 75.0f);
-	AssertNear((float)postKickoffFit.elo[0], 25.0f);
-	AssertNear((float)postKickoffFit.elo[1], 40.0f);
-	AssertNear(
-		(float)(kickoffFit.elo[1] - postKickoffFit.elo[1]),
-		35.0f);
+	AssertNear((float)overallFit.mmr[0], 0.0f);
+	AssertNear((float)overallFit.mmr[1], 50.0f);
+	AssertNear((float)overallFit.mmr[2], 100.0f);
+	AssertNear((float)kickoffFit.mmr[0], -25.0f);
+	AssertNear((float)kickoffFit.mmr[1], 75.0f);
+	AssertNear((float)postKickoffFit.mmr[0], 25.0f);
+	AssertNear((float)postKickoffFit.mmr[1], 40.0f);
+	AssertNear((float)(kickoffFit.mmr[1] - postKickoffFit.mmr[1]), 35.0f);
 }
 
 TEST(ModelBenchmark, FixedRunProgressUsesScheduledWork)
@@ -1194,19 +1548,94 @@ TEST(ModelBenchmark, RejectsInvalidKickoffTemperatureBeforeLoadingModels)
 	}
 }
 
+TEST(ModelBenchmark, RandomDrawsOfAGameRepeatWhicheverThreadRunsIt) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	const int numGames = 16;
+	const uint64_t startSeed = 12345;
+
+	RocketForge::PartialModelConfig policy;
+	policy.layerSizes = {4};
+	RocketForge::NetworkSet models({.policy = policy, .addLayerNorm = false}, {1, 1}, torch::kCPU);
+
+	auto playEveryGame = [&](bool variableTiming) {
+		ObservationDraws draws;
+		RocketForge::PolicyMatchRuntime runtime;
+		runtime.models = &models;
+		runtime.obsSize = 1;
+		runtime.numActions = 1;
+		runtime.tickSkip = 8;
+		runtime.makeRuntimeComponents = [&draws] {
+			return RocketForge::PolicyMatchRuntimeComponents{
+				std::make_unique<RandomDrawObsBuilder>(draws),
+				std::make_unique<BenchmarkTinyActionParser>()
+			};
+		};
+
+		int scheduled = 0;
+		RocketForge::PolicyMatchRunnerParams params;
+		params.runtimes = {runtime};
+		params.device = torch::kCPU;
+		params.numSlots = numGames / 2;
+		params.tickSkip = runtime.tickSkip;
+		params.noGoalSteps = 10;
+		params.noGoalTicks = params.noGoalSteps * params.tickSkip;
+		params.makeArena = [](const RocketForge::PolicyMatchTask&) {
+			return RocketForge::PolicyMatchArena{
+				RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2)
+			};
+		};
+		params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
+			for (; scheduled < numGames; scheduled++) {
+				RocketForge::PolicyMatchTask& task = pending.emplace_back();
+				task.blueModel = 0;
+				task.orangeModel = 0;
+				task.gameId = scheduled;
+				task.snapshot = RocketForge::SamplePolicyMatchStartState(
+					RocketForge::PolicyMatchStartType::Kickoff,
+					task.teamSize,
+					RocketSim::CAR_CONFIG_OCTANE,
+					startSeed,
+					RocketSim::EngineId::V2
+				);
+			}
+		};
+		params.isSchedulingComplete = [&] { return scheduled == numGames; };
+
+		std::map<uint64_t, std::vector<float>> drawsByGame;
+		params.onFinished = [&](const RocketForge::PolicyMatchFinish& finish) {
+			drawsByGame[finish.task.gameId] = std::exchange(draws.byArena[finish.state.lastArena], {});
+			return false;
+		};
+
+		if (variableTiming)
+			RocketForge::RunPolicyMatchVariableTimingSlots(params);
+		else
+			RocketForge::RunPolicyMatchSlots(params);
+		return drawsByGame;
+	};
+
+	for (const bool variableTiming : {false, true}) {
+		SCOPED_TRACE(variableTiming);
+		const auto first = playEveryGame(variableTiming);
+		ASSERT_EQ(first.size(), static_cast<size_t>(numGames));
+		EXPECT_EQ(first, playEveryGame(variableTiming));
+
+		// Games that share a start still draw their own numbers.
+		EXPECT_NE(first.at(0), first.at(1));
+	}
+}
+
 static void CheckStochasticKickoff(RocketSim::EngineId engine)
 {
 	torch::NoGradGuard noGrad;
-	BenchmarkModelSetOwner modelOwner;
-	GGL::PartialModelConfig policy;
+	RocketForge::PartialModelConfig policy;
 	policy.layerSizes = { 4 };
-	policy.addLayerNorm = false;
-	GGL::ModelManager::MakeModels(false, 1, 3, {}, policy, {}, torch::kCPU, modelOwner.models);
-	for (auto* model : modelOwner.models)
+	RocketForge::NetworkSet modelOwner({.policy = policy, .addLayerNorm = false}, {1, 3}, torch::kCPU);
+	for (auto* model : modelOwner.Models())
 		for (auto parameter : model->parameters())
 			parameter.zero_();
 	// Action 1 is preferred; action 2 has the highest logit but is always masked.
-	auto bias = modelOwner.models["policy"]->parameters().back();
+	auto bias = modelOwner.Policy().parameters().back();
 	ASSERT_EQ(bias.numel(), int64_t(3));
 	bias.copy_(torch::tensor({ 0.0f, 2.0f, 50.0f }));
 
@@ -1217,8 +1646,8 @@ static void CheckStochasticKickoff(RocketSim::EngineId engine)
 		for (int scenario = 0; scenario < 3; ++scenario) {
 			std::map<RocketSim::Arena*, KickoffActionCounts> counts;
 			std::vector<KickoffActionCounts> completed;
-			GGL::PolicyMatchRuntime runtime;
-			runtime.models = &modelOwner.models;
+			RocketForge::PolicyMatchRuntime runtime;
+			runtime.models = &modelOwner;
 			runtime.obsSize = 1;
 			runtime.numActions = 3;
 			runtime.usesActionMask = true;
@@ -1230,28 +1659,33 @@ static void CheckStochasticKickoff(RocketSim::EngineId engine)
 			runtime.actionDelay = actionDelay;
 			runtime.actionGenerator = at::detail::createCPUGenerator(1979);
 			runtime.makeRuntimeComponents = [&]() {
-				return GGL::PolicyMatchRuntimeComponents{
+				return RocketForge::PolicyMatchRuntimeComponents{
 					std::make_unique<BenchmarkTinyObsBuilder>(),
 					std::make_unique<KickoffSamplingActionParser>(counts)
 				};
 			};
-			GGL::PolicyMatchRuntime opponent = runtime;
+			RocketForge::PolicyMatchRuntime opponent = runtime;
 			opponent.tickSkip = variableTiming ? 3 : 2;
 			opponent.runtimeGroup = 1;
 
-			std::vector<GGL::PolicyMatchTask> tasks(4);
+			std::vector<RocketForge::PolicyMatchTask> tasks(4);
 			for (int i = 0; i < (int)tasks.size(); ++i) {
 				auto& task = tasks[i];
 				task.blueModel = 0;
 				task.orangeModel = 1;
 				task.gameId = i;
-				task.snapshot = GGL::SamplePolicyMatchStartState(
-					GGL::PolicyMatchStartType::Kickoff, 1, RocketSim::CAR_CONFIG_OCTANE, 12345, engine);
+				task.snapshot = RocketForge::SamplePolicyMatchStartState(
+					RocketForge::PolicyMatchStartType::Kickoff,
+					1,
+					RocketSim::CAR_CONFIG_OCTANE,
+					12345,
+					engine
+				);
 				// Ball motion alone must not disable sampling before contact.
 				task.snapshot.ball.vel.x = 10.0f;
 			}
 			size_t scheduled = 0;
-			GGL::PolicyMatchRunnerParams params;
+			RocketForge::PolicyMatchRunnerParams params;
 			params.runtimes = { runtime, opponent };
 			params.device = torch::kCPU;
 			params.numSlots = 2;
@@ -1259,16 +1693,17 @@ static void CheckStochasticKickoff(RocketSim::EngineId engine)
 			params.actionDelay = actionDelay;
 			params.noGoalSteps = 96;
 			params.noGoalTicks = 192;
-			params.makeArena = [engine](const GGL::PolicyMatchTask&) {
-				return GGL::PolicyMatchArena{ GGL::MakePolicyMatchArena(
-					1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, engine) };
+			params.makeArena = [engine](const RocketForge::PolicyMatchTask&) {
+				return RocketForge::PolicyMatchArena{
+					RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, engine)
+				};
 			};
-			params.fillPendingTasks = [&](std::vector<GGL::PolicyMatchTask>& pending, int, int) {
+			params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
 				while (scheduled < tasks.size())
 					pending.push_back(tasks[scheduled++]);
 			};
 			params.isSchedulingComplete = [&]() { return scheduled == tasks.size(); };
-			params.onStep = [&](const GGL::PolicyMatchStep& step) {
+			params.onStep = [&](const RocketForge::PolicyMatchStep& step) {
 				auto* arena = step.state.lastArena;
 				auto& count = counts[arena];
 				const int touchStep = step.task.gameId % 2 == 0 ? 32 : 64;
@@ -1290,14 +1725,14 @@ static void CheckStochasticKickoff(RocketSim::EngineId engine)
 					arena->ball->SetState(RocketSim::BallState{});
 				}
 			};
-			params.onFinished = [&](const GGL::PolicyMatchFinish& finish) {
+			params.onFinished = [&](const RocketForge::PolicyMatchFinish& finish) {
 				auto& count = counts[finish.state.lastArena];
 				completed.push_back(count);
 				count = {};
 				return false;
 			};
-			const auto result = variableTiming
-				? GGL::RunPolicyMatchVariableTimingSlots(params) : GGL::RunPolicyMatchSlots(params);
+			const auto result =
+				variableTiming ? RocketForge::RunPolicyMatchVariableTimingSlots(params) : RocketForge::RunPolicyMatchSlots(params);
 			ASSERT_FALSE(result.cancelled);
 			ASSERT_EQ(completed.size(), size_t(4));
 			ASSERT_EQ(result.timing.slotArenaCreates, int64_t(2));
@@ -1347,7 +1782,7 @@ TEST(ModelBenchmark, DrawsAppearInOverallAndPairwiseTotals)
 	const ModelBenchmarkResult result = SummarizeModelBenchmarkData(config, games);
 	BENCHMARK_CHECK_EQ(result.noResultGames, 2);
 	BENCHMARK_CHECK_EQ(result.scoredGames, 0);
-	BENCHMARK_CHECK_FALSE(result.overallEloAvailable);
+	BENCHMARK_CHECK_FALSE(result.overallMmrAvailable);
 	BENCHMARK_CHECK_TRUE(result.stochasticKickoff);
 	BENCHMARK_CHECK_EQ(result.kickoffTemperature, 0.65f);
 	BENCHMARK_CHECK_EQ(result.rankings.size(), size_t(2));
@@ -1360,43 +1795,35 @@ TEST(ModelBenchmark, DrawsAppearInOverallAndPairwiseTotals)
 
 TEST(ModelBenchmark, PolicyMatchRunnerReclaimsCompletedLayoutsWithoutDrainingOtherSlots)
 {
-	BenchmarkModelSetOwner modelOwner;
-	GGL::PartialModelConfig policyConfig = {};
+	RocketForge::PartialModelConfig policyConfig = {};
 	policyConfig.layerSizes = { 4 };
-	GGL::ModelManager::MakeModels(
-		false,
-		1,
-		1,
-		{},
-		policyConfig,
-		{},
-		torch::Device(torch::kCPU),
-		modelOwner.models);
+	RocketForge::NetworkSet modelOwner({.policy = policyConfig}, {1, 1}, torch::Device(torch::kCPU));
 
-	GGL::PolicyMatchRuntime runtime = {};
-	runtime.models = &modelOwner.models;
+	RocketForge::PolicyMatchRuntime runtime = {};
+	runtime.models = &modelOwner;
 	runtime.obsSize = 1;
 	runtime.numActions = 1;
 	runtime.tickSkip = 1;
 	runtime.actionDelay = 0;
 	runtime.runtimeGroup = 0;
 	runtime.makeRuntimeComponents = []() {
-		return GGL::PolicyMatchRuntimeComponents{
+		return RocketForge::PolicyMatchRuntimeComponents{
 			std::make_unique<BenchmarkTinyObsBuilder>(),
 			std::make_unique<BenchmarkTinyActionParser>()
 		};
 	};
 
-	const GGL::PolicyMatchSnapshot snapshot = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::Kickoff,
+	const RocketForge::PolicyMatchSnapshot snapshot = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
 		1,
 		RocketSim::CAR_CONFIG_OCTANE,
 		12345,
-		RocketSim::EngineId::V2);
-	std::vector<GGL::PolicyMatchTask> tasks;
+		RocketSim::EngineId::V2
+	);
+	std::vector<RocketForge::PolicyMatchTask> tasks;
 	auto appendLayoutTasks = [&](int layout, int resumeSteps) {
 		for (int i = 0; i < 2; i++) {
-			GGL::PolicyMatchTask task = {};
+			RocketForge::PolicyMatchTask task = {};
 			task.blueModel = 0;
 			task.orangeModel = 0;
 			task.blueArenaKey = layout;
@@ -1420,23 +1847,19 @@ TEST(ModelBenchmark, PolicyMatchRunnerReclaimsCompletedLayoutsWithoutDrainingOth
 	bool reclaimedLayoutRefilledCapacityBeforeMiddleLayoutDrained = false;
 	bool pendingLayoutBeganBeforeSlowLayoutDrained = false;
 
-	GGL::PolicyMatchRunnerParams params = {};
+	RocketForge::PolicyMatchRunnerParams params = {};
 	params.runtimes = { runtime };
 	params.device = torch::Device(torch::kCPU);
 	params.numSlots = 4;
 	params.tickSkip = 1;
 	params.actionDelay = 0;
 	params.noGoalSteps = 3;
-	params.makeArena = [](const GGL::PolicyMatchTask&) {
-		return GGL::PolicyMatchArena{
-			GGL::MakePolicyMatchArena(
-				1,
-				RocketSim::CAR_CONFIG_OCTANE,
-				RocketSim::CAR_CONFIG_OCTANE,
-				RocketSim::EngineId::V2)
+	params.makeArena = [](const RocketForge::PolicyMatchTask&) {
+		return RocketForge::PolicyMatchArena{
+			RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2)
 		};
 	};
-	params.fillPendingTasks = [&](std::vector<GGL::PolicyMatchTask>& pending, int, int) {
+	params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
 		while (nextTask < tasks.size())
 			pending.push_back(tasks[nextTask++]);
 	};
@@ -1448,15 +1871,15 @@ TEST(ModelBenchmark, PolicyMatchRunnerReclaimsCompletedLayoutsWithoutDrainingOth
 			&& blueArenaKey == orangeArenaKey
 			&& BenchmarkArenaLayoutCanBeReclaimed(completedByLayout[blueArenaKey], 2);
 	};
-	params.onStep = [&](const GGL::PolicyMatchStep& step) {
+	params.onStep = [&](const RocketForge::PolicyMatchStep& step) {
 		if (step.task.userValues[0] == 2 && completedByLayout[1] < 2)
 			pendingLayoutBeganBeforeSlowLayoutDrained = true;
 	};
-	params.onFinished = [&](const GGL::PolicyMatchFinish& finish) {
+	params.onFinished = [&](const RocketForge::PolicyMatchFinish& finish) {
 		completedByLayout[finish.task.userValues[0]]++;
 		return false;
 	};
-	params.onStatus = [&](const GGL::PolicyMatchRunnerStatus& status) {
+	params.onStatus = [&](const RocketForge::PolicyMatchRunnerStatus& status) {
 		maxActiveSlots = std::max(maxActiveSlots, status.activeSlots);
 		if (status.slotArenaRebuilds >= 2
 			&& status.activeSlots == params.numSlots
@@ -1465,7 +1888,7 @@ TEST(ModelBenchmark, PolicyMatchRunnerReclaimsCompletedLayoutsWithoutDrainingOth
 		}
 	};
 
-	GGL::PolicyMatchRunnerResult result = GGL::RunPolicyMatchSlots(params);
+	RocketForge::PolicyMatchRunnerResult result = RocketForge::RunPolicyMatchSlots(params);
 
 	BENCHMARK_CHECK_FALSE(result.cancelled);
 	BENCHMARK_CHECK_EQ(completedByLayout[0], 2);
@@ -1477,47 +1900,349 @@ TEST(ModelBenchmark, PolicyMatchRunnerReclaimsCompletedLayoutsWithoutDrainingOth
 	BENCHMARK_CHECK_TRUE(result.timing.slotArenaRebuilds >= 2);
 }
 
+TEST(ModelBenchmark, ZeroTickActionWindowKeepsTheRuntimeOverrideActionInObservations) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	torch::NoGradGuard noGrad;
+	RocketForge::PartialModelConfig policyConfig = {};
+	policyConfig.layerSizes = {4};
+	RocketForge::NetworkSet modelOwner({.policy = policyConfig}, {1, 1}, torch::Device(torch::kCPU));
+
+	struct PerTickOverrideParser : BenchmarkTinyActionParser {
+		RLGC::Action ParseAction(int, const RLGC::Player&, const RLGC::GameState&) override {
+			RLGC::Action action = {};
+			action.steer = 0.5f;
+			return action;
+		}
+
+		bool HasRuntimeActionOverride() const override { return true; }
+
+		bool RequiresPerTickActionOverride(const RLGC::Player&, const RLGC::GameState&) override { return true; }
+
+		RLGC::Action OverrideRuntimeAction(const RLGC::Action& action, const RLGC::Player&, const RLGC::GameState&, int) override {
+			RLGC::Action output = action;
+			output.throttle = 1.0f;
+			return output;
+		}
+	};
+
+	// An action delay equal to the tick skip leaves the policy's action a window of zero ticks.
+	const int tickSkip = 2;
+	const int actionDelay = tickSkip;
+
+	RocketForge::PolicyMatchRuntime runtime = {};
+	runtime.models = &modelOwner;
+	runtime.obsSize = 1;
+	runtime.numActions = 1;
+	runtime.tickSkip = tickSkip;
+	runtime.actionDelay = actionDelay;
+	runtime.makeRuntimeComponents = []() {
+		return RocketForge::PolicyMatchRuntimeComponents{
+			std::make_unique<BenchmarkTinyObsBuilder>(),
+			std::make_unique<PerTickOverrideParser>()
+		};
+	};
+
+	RocketForge::PolicyMatchTask task = {};
+	task.blueModel = 0;
+	task.orangeModel = 0;
+	task.teamSize = 1;
+
+	task.snapshot = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
+		1,
+		RocketSim::CAR_CONFIG_OCTANE,
+		12345,
+		RocketSim::EngineId::V2
+	);
+
+	bool scheduled = false;
+	int checkedSteps = 0;
+
+	RocketForge::PolicyMatchRunnerParams params = {};
+	params.runtimes = {runtime};
+	params.device = torch::Device(torch::kCPU);
+	params.numSlots = 1;
+	params.tickSkip = tickSkip;
+	params.actionDelay = actionDelay;
+	params.noGoalSteps = 4;
+
+	params.makeArena = [](const RocketForge::PolicyMatchTask&) {
+		return RocketForge::PolicyMatchArena{
+			RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2)
+		};
+	};
+	params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
+		if (!scheduled)
+			pending.push_back(task);
+
+		scheduled = true;
+	};
+	params.isSchedulingComplete = [&]() { return scheduled; };
+	params.onStep = [&](const RocketForge::PolicyMatchStep& step) {
+		for (const RLGC::Player& player : step.state.players) {
+			BENCHMARK_CHECK_EQ(player.prevAction.steer, 0.5f);
+			BENCHMARK_CHECK_EQ(player.prevAction.throttle, 1.0f);
+		}
+
+		checkedSteps++;
+	};
+	params.onFinished = [](const RocketForge::PolicyMatchFinish&) { return false; };
+
+	const RocketForge::PolicyMatchRunnerResult result = RocketForge::RunPolicyMatchSlots(params);
+
+	BENCHMARK_CHECK_FALSE(result.cancelled);
+	BENCHMARK_CHECK_GT(checkedSteps, 0);
+}
+
+TEST(ModelBenchmark, OverridesThatEndDuringTheDelayPlayAsTheyDoInTraining) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	ROCKETFORGE_REQUIRE_ENGINE(RocketSim::EngineId::V3);
+	torch::NoGradGuard noGrad;
+
+	/** Drives itself until it reaches a speed, as a scripted kickoff does until it has played out. */
+	struct ScriptedStartParser : BenchmarkTinyActionParser {
+		float endSpeed;
+
+		explicit ScriptedStartParser(float endSpeed) : endSpeed(endSpeed) {}
+
+		bool HasRuntimeActionOverride() const override { return true; }
+
+		bool RequiresPerTickActionOverride(const RLGC::Player& player, const RLGC::GameState&) override {
+			return player.vel.Length() < endSpeed;
+		}
+
+		RLGC::Action OverrideRuntimeAction(
+			const RLGC::Action& action,
+			const RLGC::Player& player,
+			const RLGC::GameState& state,
+			int
+		) override {
+			if (!RequiresPerTickActionOverride(player, state))
+				return action;
+
+			RLGC::Action scripted = {};
+			scripted.throttle = scripted.boost = 1;
+
+			return scripted;
+		}
+	};
+
+	struct SnapshotSetter : RLGC::StateSetter {
+		RocketForge::PolicyMatchSnapshot snapshot;
+
+		void ResetArena(RocketSim::Arena* arena) override { RocketForge::ApplyPolicyMatchSnapshot(arena, snapshot); }
+	};
+
+	const int tickSkip = 8, actionDelay = 4, decisions = 6, teamSize = 1;
+	const uint64_t seed = 12345;
+	const RocketSim::EngineId engine = RocketSim::EngineId::V3;
+	const RocketForge::PolicyMatchSnapshot start = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
+		teamSize,
+		RocketSim::CAR_CONFIG_OCTANE,
+		seed,
+		engine
+	);
+	const auto makeArena = [&]() {
+		return RocketForge::MakePolicyMatchArena(teamSize, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, engine);
+	};
+
+	RocketForge::PartialModelConfig policyConfig = {};
+	policyConfig.layerSizes = {4};
+	RocketForge::NetworkSet models({.policy = policyConfig}, {1, 1}, torch::Device(torch::kCPU));
+
+	// The speeds are reached at different ticks of the delay and of the window after it.
+	for (const float endSpeed : {60.0f, 120.0f, 180.0f, 240.0f, 300.0f, 360.0f}) {
+		SCOPED_TRACE(endSpeed);
+
+		RLGC::EnvSetConfig config = {};
+		config.numArenas = 1;
+		config.tickSkip = tickSkip;
+		config.actionDelay = actionDelay;
+		config.saveRewards = false;
+		config.envCreateCfg = RLGC::EnvCreateConfig(config.numArenas, (uint8_t)RocketSim::GameMode::SOCCAR);
+		config.envCreateFn = [&](int, const RLGC::EnvCreateConfig&) {
+			auto setter = std::make_unique<SnapshotSetter>();
+			setter->snapshot = start;
+
+			RLGC::EnvCreateResult result = {};
+			result.arena = makeArena().release();
+			result.obsBuilder = new BenchmarkTinyObsBuilder();
+			result.actionParser = new ScriptedStartParser(endSpeed);
+			result.stateSetter = setter.release();
+
+			return result;
+		};
+
+		RLGC::EnvSet training(config);
+		training.Reset();
+
+		std::vector<RocketSim::Vec> trained, played;
+		const std::vector<RLGC::ActionParser*> parsers(2 * teamSize, training.actionParsers[0]);
+		const bool async = false;
+
+		for (int i = 0; i < decisions; i++) {
+			training.StepFirstHalf(async, parsers);
+			training.StepSecondHalf(RLGC::IList{0, 0}, parsers, async);
+			trained.push_back(training.state.gameStates[0].players[0].pos);
+		}
+
+		RocketForge::PolicyMatchRuntime runtime = {};
+		runtime.models = &models;
+		runtime.obsSize = 1;
+		runtime.numActions = 1;
+		runtime.tickSkip = tickSkip;
+		runtime.actionDelay = actionDelay;
+		runtime.makeRuntimeComponents = [endSpeed]() {
+			return RocketForge::PolicyMatchRuntimeComponents{
+				std::make_unique<BenchmarkTinyObsBuilder>(),
+				std::make_unique<ScriptedStartParser>(endSpeed)
+			};
+		};
+
+		bool scheduled = false;
+		RocketForge::PolicyMatchRunnerParams params = {};
+		params.runtimes = {runtime};
+		params.device = torch::Device(torch::kCPU);
+		params.numSlots = 1;
+		params.tickSkip = tickSkip;
+		params.actionDelay = actionDelay;
+		params.noGoalSteps = decisions;
+		params.makeArena = [&](const RocketForge::PolicyMatchTask&) { return RocketForge::PolicyMatchArena{makeArena()}; };
+		params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
+			if (!scheduled) {
+				RocketForge::PolicyMatchTask task = {};
+				task.blueModel = task.orangeModel = 0;
+				task.teamSize = teamSize;
+				task.snapshot = start;
+				pending.push_back(std::move(task));
+			}
+
+			scheduled = true;
+		};
+		params.isSchedulingComplete = [&]() { return scheduled; };
+		params.onStep = [&](const RocketForge::PolicyMatchStep& step) { played.push_back(step.state.players[0].pos); };
+		params.onFinished = [](const RocketForge::PolicyMatchFinish&) { return false; };
+		RocketForge::RunPolicyMatchSlots(params);
+
+		ASSERT_EQ(played.size(), trained.size());
+		for (size_t i = 0; i < played.size(); i++)
+			EXPECT_LT(played[i].Dist(trained[i]), 0.01f) << "decision " << i;
+	}
+}
+
+TEST(ModelBenchmark, MatchSlotStatesReceiveArenaBumpEvents) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	torch::NoGradGuard noGrad;
+	RocketForge::PartialModelConfig policyConfig = {};
+	policyConfig.layerSizes = {4};
+	RocketForge::NetworkSet modelOwner({.policy = policyConfig}, {1, 1}, torch::Device(torch::kCPU));
+
+	RocketForge::PolicyMatchRuntime runtime = {};
+	runtime.models = &modelOwner;
+	runtime.obsSize = 1;
+	runtime.numActions = 1;
+	runtime.tickSkip = 8;
+	runtime.makeRuntimeComponents = []() {
+		return RocketForge::PolicyMatchRuntimeComponents{
+			std::make_unique<BenchmarkTinyObsBuilder>(),
+			std::make_unique<BenchmarkTinyActionParser>()
+		};
+	};
+
+	// The two cars roll head-on into each other well away from the ball.
+	RocketForge::PolicyMatchTask task = {};
+	task.blueModel = 0;
+	task.orangeModel = 0;
+	task.teamSize = 1;
+
+	task.snapshot = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
+		1,
+		RocketSim::CAR_CONFIG_OCTANE,
+		12345,
+		RocketSim::EngineId::V2
+	);
+
+	for (RocketForge::PolicyMatchCarSnapshot& car : task.snapshot.cars) {
+		const float direction = car.team == RocketSim::Team::BLUE ? 1.0f : -1.0f;
+		car.state = {};
+		car.state.pos = {-300.0f * direction, 2000.0f, RocketSim::RLConst::CAR_SPAWN_REST_Z};
+		car.state.vel = {1500.0f * direction, 0.0f, 0.0f};
+		car.state.isOnGround = true;
+	}
+
+	bool scheduled = false;
+	std::array<bool, 2> bumpSeen = {};
+	std::array<bool, 2> bumpedSeen = {};
+
+	RocketForge::PolicyMatchRunnerParams params = {};
+	params.runtimes = {runtime};
+	params.device = torch::Device(torch::kCPU);
+	params.numSlots = 1;
+	params.tickSkip = 8;
+	params.noGoalSteps = 15;
+	params.makeArena = [](const RocketForge::PolicyMatchTask&) {
+		return RocketForge::PolicyMatchArena{
+			RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2)
+		};
+	};
+	params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
+		if (!scheduled)
+			pending.push_back(task);
+
+		scheduled = true;
+	};
+	params.isSchedulingComplete = [&]() { return scheduled; };
+	params.onStep = [&](const RocketForge::PolicyMatchStep& step) {
+		for (const RLGC::Player& player : step.state.players) {
+			const int side = player.team == RocketSim::Team::BLUE ? 0 : 1;
+			bumpSeen[side] = bumpSeen[side] || player.eventState.bump;
+			bumpedSeen[side] = bumpedSeen[side] || player.eventState.bumped;
+		}
+	};
+	params.onFinished = [](const RocketForge::PolicyMatchFinish&) { return false; };
+
+	const RocketForge::PolicyMatchRunnerResult result = RocketForge::RunPolicyMatchSlots(params);
+
+	BENCHMARK_CHECK_FALSE(result.cancelled);
+	BENCHMARK_CHECK_TRUE(bumpSeen[0] || bumpSeen[1]);
+	BENCHMARK_CHECK_TRUE(bumpedSeen[0] || bumpedSeen[1]);
+}
+
 TEST(ModelBenchmark, PolicyMatchRunnerStarvationFallbackWaitsForActiveLayoutsToDrain)
 {
-	BenchmarkModelSetOwner modelOwner;
-	GGL::PartialModelConfig policyConfig = {};
+	RocketForge::PartialModelConfig policyConfig = {};
 	policyConfig.layerSizes = { 4 };
-	GGL::ModelManager::MakeModels(
-		false,
-		1,
-		1,
-		{},
-		policyConfig,
-		{},
-		torch::Device(torch::kCPU),
-		modelOwner.models);
+	RocketForge::NetworkSet modelOwner({.policy = policyConfig}, {1, 1}, torch::Device(torch::kCPU));
 
-	GGL::PolicyMatchRuntime runtime = {};
-	runtime.models = &modelOwner.models;
+	RocketForge::PolicyMatchRuntime runtime = {};
+	runtime.models = &modelOwner;
 	runtime.obsSize = 1;
 	runtime.numActions = 1;
 	runtime.tickSkip = 1;
 	runtime.actionDelay = 0;
 	runtime.runtimeGroup = 0;
 	runtime.makeRuntimeComponents = []() {
-		return GGL::PolicyMatchRuntimeComponents{
+		return RocketForge::PolicyMatchRuntimeComponents{
 			std::make_unique<BenchmarkTinyObsBuilder>(),
 			std::make_unique<BenchmarkTinyActionParser>()
 		};
 	};
 
-	const GGL::PolicyMatchSnapshot snapshot = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::Kickoff,
+	const RocketForge::PolicyMatchSnapshot snapshot = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
 		1,
 		RocketSim::CAR_CONFIG_OCTANE,
 		67890,
-		RocketSim::EngineId::V2);
+		RocketSim::EngineId::V2
+	);
 
 	auto runRegression = [&](bool variableTiming) {
-		std::vector<GGL::PolicyMatchTask> tasks;
+		std::vector<RocketForge::PolicyMatchTask> tasks;
 		auto appendLayoutTasks = [&](int layout, int count, int resumeSteps) {
 			for (int i = 0; i < count; i++) {
-				GGL::PolicyMatchTask task = {};
+				RocketForge::PolicyMatchTask task = {};
 				task.blueModel = 0;
 				task.orangeModel = 0;
 				task.blueArenaKey = layout;
@@ -1542,7 +2267,7 @@ TEST(ModelBenchmark, PolicyMatchRunnerStarvationFallbackWaitsForActiveLayoutsToD
 		bool fallbackRanBeforeActiveLayoutsDrained = false;
 		bool fallbackBuiltParallelCapacityAfterDrain = false;
 
-		GGL::PolicyMatchRunnerParams params = {};
+		RocketForge::PolicyMatchRunnerParams params = {};
 		params.runtimes = { runtime };
 		params.device = torch::Device(torch::kCPU);
 		params.numSlots = 4;
@@ -1550,16 +2275,12 @@ TEST(ModelBenchmark, PolicyMatchRunnerStarvationFallbackWaitsForActiveLayoutsToD
 		params.actionDelay = 0;
 		params.noGoalSteps = 3;
 		params.noGoalTicks = 3;
-		params.makeArena = [](const GGL::PolicyMatchTask&) {
-			return GGL::PolicyMatchArena{
-				GGL::MakePolicyMatchArena(
-					1,
-					RocketSim::CAR_CONFIG_OCTANE,
-					RocketSim::CAR_CONFIG_OCTANE,
-					RocketSim::EngineId::V2)
+		params.makeArena = [](const RocketForge::PolicyMatchTask&) {
+			return RocketForge::PolicyMatchArena{
+				RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2)
 			};
 		};
-		params.fillPendingTasks = [&](std::vector<GGL::PolicyMatchTask>& pending, int active, int target) {
+		params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int active, int target) {
 			while (nextTask < tasks.size() && (int)pending.size() + active < target)
 				pending.push_back(tasks[nextTask++]);
 		};
@@ -1569,11 +2290,11 @@ TEST(ModelBenchmark, PolicyMatchRunnerStarvationFallbackWaitsForActiveLayoutsToD
 		params.isArenaLayoutComplete = [](int, int, int) {
 			return false;
 		};
-		params.onFinished = [&](const GGL::PolicyMatchFinish& finish) {
+		params.onFinished = [&](const RocketForge::PolicyMatchFinish& finish) {
 			completedByLayout[finish.task.userValues[0]]++;
 			return false;
 		};
-		params.onStatus = [&](const GGL::PolicyMatchRunnerStatus& status) {
+		params.onStatus = [&](const RocketForge::PolicyMatchRunnerStatus& status) {
 			if (status.slotArenaRebuilds > 0 && completedByLayout[1] < 3)
 				fallbackRanBeforeActiveLayoutsDrained = true;
 			if (status.slotArenaRebuilds == 2
@@ -1582,9 +2303,8 @@ TEST(ModelBenchmark, PolicyMatchRunnerStarvationFallbackWaitsForActiveLayoutsToD
 				fallbackBuiltParallelCapacityAfterDrain = true;
 		};
 
-		GGL::PolicyMatchRunnerResult result = variableTiming
-			? GGL::RunPolicyMatchVariableTimingSlots(params)
-			: GGL::RunPolicyMatchSlots(params);
+		RocketForge::PolicyMatchRunnerResult result =
+			variableTiming ? RocketForge::RunPolicyMatchVariableTimingSlots(params) : RocketForge::RunPolicyMatchSlots(params);
 
 		BENCHMARK_CHECK_FALSE(result.cancelled);
 		BENCHMARK_CHECK_EQ(completedByLayout[0], 1);
@@ -1601,43 +2321,35 @@ TEST(ModelBenchmark, PolicyMatchRunnerStarvationFallbackWaitsForActiveLayoutsToD
 
 TEST(ModelBenchmark, PolicyMatchRunnerRequestsCompatibleWorkBeforeRebuilding)
 {
-	BenchmarkModelSetOwner modelOwner;
-	GGL::PartialModelConfig policyConfig = {};
+	RocketForge::PartialModelConfig policyConfig = {};
 	policyConfig.layerSizes = { 4 };
-	GGL::ModelManager::MakeModels(
-		false,
-		1,
-		1,
-		{},
-		policyConfig,
-		{},
-		torch::Device(torch::kCPU),
-		modelOwner.models);
+	RocketForge::NetworkSet modelOwner({.policy = policyConfig}, {1, 1}, torch::Device(torch::kCPU));
 
-	GGL::PolicyMatchRuntime runtime = {};
-	runtime.models = &modelOwner.models;
+	RocketForge::PolicyMatchRuntime runtime = {};
+	runtime.models = &modelOwner;
 	runtime.obsSize = 1;
 	runtime.numActions = 1;
 	runtime.tickSkip = 1;
 	runtime.actionDelay = 0;
 	runtime.runtimeGroup = 0;
 	runtime.makeRuntimeComponents = []() {
-		return GGL::PolicyMatchRuntimeComponents{
+		return RocketForge::PolicyMatchRuntimeComponents{
 			std::make_unique<BenchmarkTinyObsBuilder>(),
 			std::make_unique<BenchmarkTinyActionParser>()
 		};
 	};
 
-	const GGL::PolicyMatchSnapshot snapshot = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::Kickoff,
+	const RocketForge::PolicyMatchSnapshot snapshot = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
 		1,
 		RocketSim::CAR_CONFIG_OCTANE,
 		24680,
-		RocketSim::EngineId::V2);
+		RocketSim::EngineId::V2
+	);
 
 	auto runRegression = [&](bool variableTiming) {
 		auto makeTask = [&](int layout, int resumeSteps, int sequence) {
-			GGL::PolicyMatchTask task = {};
+			RocketForge::PolicyMatchTask task = {};
 			task.blueModel = 0;
 			task.orangeModel = 0;
 			task.blueArenaKey = layout;
@@ -1658,7 +2370,7 @@ TEST(ModelBenchmark, PolicyMatchRunnerRequestsCompatibleWorkBeforeRebuilding)
 		bool rebuiltNonterminalLayout = false;
 		int demandCallbacks = 0;
 
-		GGL::PolicyMatchRunnerParams params = {};
+		RocketForge::PolicyMatchRunnerParams params = {};
 		params.runtimes = { runtime };
 		params.device = torch::Device(torch::kCPU);
 		params.numSlots = 4;
@@ -1666,16 +2378,12 @@ TEST(ModelBenchmark, PolicyMatchRunnerRequestsCompatibleWorkBeforeRebuilding)
 		params.actionDelay = 0;
 		params.noGoalSteps = 3;
 		params.noGoalTicks = 3;
-		params.makeArena = [](const GGL::PolicyMatchTask&) {
-			return GGL::PolicyMatchArena{
-				GGL::MakePolicyMatchArena(
-					1,
-					RocketSim::CAR_CONFIG_OCTANE,
-					RocketSim::CAR_CONFIG_OCTANE,
-					RocketSim::EngineId::V2)
+		params.makeArena = [](const RocketForge::PolicyMatchTask&) {
+			return RocketForge::PolicyMatchArena{
+				RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2)
 			};
 		};
-		params.fillPendingTasks = [&](std::vector<GGL::PolicyMatchTask>& pending, int, int) {
+		params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
 			if (!initialBatchQueued) {
 				// LIFO assignment puts the fast layout-0 task in the first slot.
 				pending.push_back(makeTask(1, 0, 0));
@@ -1688,14 +2396,11 @@ TEST(ModelBenchmark, PolicyMatchRunnerRequestsCompatibleWorkBeforeRebuilding)
 				incompatibleTaskQueued = true;
 			}
 		};
-		params.fillPendingTasksForArenaLayouts = [&](
-			std::vector<GGL::PolicyMatchTask>& pending,
-			const std::vector<GGL::PolicyMatchArenaLayoutDemand>& demands) {
+		params.fillPendingTasksForArenaLayouts = [&](std::vector<RocketForge::PolicyMatchTask>& pending,
+													 const std::vector<RocketForge::PolicyMatchArenaLayoutDemand>& demands) {
 			demandCallbacks++;
-			const bool layoutZeroRequested = std::any_of(
-				demands.begin(),
-				demands.end(),
-				[](const GGL::PolicyMatchArenaLayoutDemand& demand) {
+			const bool layoutZeroRequested =
+				std::any_of(demands.begin(), demands.end(), [](const RocketForge::PolicyMatchArenaLayoutDemand& demand) {
 					return demand.teamSize == 1
 						&& demand.blueArenaKey == 0
 						&& demand.orangeArenaKey == 0
@@ -1715,25 +2420,24 @@ TEST(ModelBenchmark, PolicyMatchRunnerRequestsCompatibleWorkBeforeRebuilding)
 			const std::array<int, 3> targets = { 2, 3, 1 };
 			return completedByLayout[blueArenaKey] >= targets[blueArenaKey];
 		};
-		params.onStep = [&](const GGL::PolicyMatchStep& step) {
+		params.onStep = [&](const RocketForge::PolicyMatchStep& step) {
 			if (step.task.userValues[0] == 0
 				&& step.task.userValues[1] == 1
 				&& completedByLayout[1] < 3) {
 				compatibleTaskRanBeforeSlowLayoutDrained = true;
 			}
 		};
-		params.onFinished = [&](const GGL::PolicyMatchFinish& finish) {
+		params.onFinished = [&](const RocketForge::PolicyMatchFinish& finish) {
 			completedByLayout[finish.task.userValues[0]]++;
 			return false;
 		};
-		params.onStatus = [&](const GGL::PolicyMatchRunnerStatus& status) {
+		params.onStatus = [&](const RocketForge::PolicyMatchRunnerStatus& status) {
 			if (status.slotArenaRebuilds > 0 && completedByLayout[0] < 2)
 				rebuiltNonterminalLayout = true;
 		};
 
-		GGL::PolicyMatchRunnerResult result = variableTiming
-			? GGL::RunPolicyMatchVariableTimingSlots(params)
-			: GGL::RunPolicyMatchSlots(params);
+		RocketForge::PolicyMatchRunnerResult result =
+			variableTiming ? RocketForge::RunPolicyMatchVariableTimingSlots(params) : RocketForge::RunPolicyMatchSlots(params);
 
 		BENCHMARK_CHECK_FALSE(result.cancelled);
 		BENCHMARK_CHECK_TRUE(demandCallbacks > 0);
@@ -1797,20 +2501,17 @@ TEST(ModelBenchmark, FixedSchedulerUsesDurationWeightedInitialSplitAndDemandRefi
 		[](int) { return false; },
 		[]() { return false; }
 	};
-	params.runPolicyMatchRunner = [&](const GGL::PolicyMatchRunnerParams& runnerParams) {
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
 		runnerCalled = true;
 		BENCHMARK_CHECK_TRUE((bool)runnerParams.fillPendingTasks);
 		BENCHMARK_CHECK_TRUE((bool)runnerParams.fillPendingTasksForArenaLayouts);
-		std::vector<GGL::PolicyMatchTask> pendingTasks;
+		std::vector<RocketForge::PolicyMatchTask> pendingTasks;
 		runnerParams.fillPendingTasks(pendingTasks, 0, 12);
 
 		auto taskCountForMode = [&](int mode) {
-			return (int)std::count_if(
-				pendingTasks.begin(),
-				pendingTasks.end(),
-				[&](const GGL::PolicyMatchTask& task) {
-					return task.teamSize == mode;
-				});
+			return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [&](const RocketForge::PolicyMatchTask& task) {
+				return task.teamSize == mode;
+			});
 		};
 		BENCHMARK_CHECK_EQ(pendingTasks.size(), size_t(12));
 		BENCHMARK_CHECK_EQ(taskCountForMode(1), 2);
@@ -1822,14 +2523,9 @@ TEST(ModelBenchmark, FixedSchedulerUsesDurationWeightedInitialSplitAndDemandRefi
 			{ { 1, 0, 0, 4 } });
 
 		auto compatibleTaskCount = [&]() {
-			return (int)std::count_if(
-				pendingTasks.begin(),
-				pendingTasks.end(),
-				[](const GGL::PolicyMatchTask& task) {
-					return task.teamSize == 1
-						&& task.blueArenaKey == 0
-						&& task.orangeArenaKey == 0;
-				});
+			return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [](const RocketForge::PolicyMatchTask& task) {
+				return task.teamSize == 1 && task.blueArenaKey == 0 && task.orangeArenaKey == 0;
+			});
 		};
 		BENCHMARK_CHECK_EQ(compatibleTaskCount(), 4);
 		BENCHMARK_CHECK_EQ(pendingTasks.size(), size_t(14));
@@ -1840,7 +2536,7 @@ TEST(ModelBenchmark, FixedSchedulerUsesDurationWeightedInitialSplitAndDemandRefi
 			{ { 1, 0, 0, 6 } });
 		BENCHMARK_CHECK_EQ(compatibleTaskCount(), 6);
 		BENCHMARK_CHECK_EQ(pendingTasks.size(), size_t(24));
-		return GGL::PolicyMatchRunnerResult{};
+		return RocketForge::PolicyMatchRunnerResult{};
 	};
 
 	RunSlotBenchmark(params, state);
@@ -1899,8 +2595,8 @@ TEST(ModelBenchmark, SlotStatsTrackOverallAndIndividualModes)
 		[](int) { return false; },
 		[]() { return false; }
 	};
-	params.runPolicyMatchRunner = [&](const GGL::PolicyMatchRunnerParams& runnerParams) {
-		GGL::PolicyMatchTask task = {};
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		RocketForge::PolicyMatchTask task = {};
 		task.blueModel = 0;
 		task.orangeModel = 1;
 		task.teamSize = 2;
@@ -1917,7 +2613,7 @@ TEST(ModelBenchmark, SlotStatsTrackOverallAndIndividualModes)
 		current.players[0].isOnGround = false;
 		current.players[0].boost = 10.0f;
 		runnerParams.onStep({ task, current, previous, 1, 300.0f });
-		return GGL::PolicyMatchRunnerResult{};
+		return RocketForge::PolicyMatchRunnerResult{};
 	};
 
 	RunSlotBenchmark(params, state);
@@ -1983,20 +2679,15 @@ TEST(ModelBenchmark, SchedulerOnlyQueuesEligiblePairModes)
 		[](int) { return false; },
 		[]() { return false; }
 	};
-	params.runPolicyMatchRunner = [&](const GGL::PolicyMatchRunnerParams& runnerParams) {
-		std::vector<GGL::PolicyMatchTask> pendingTasks;
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		std::vector<RocketForge::PolicyMatchTask> pendingTasks;
 		runnerParams.fillPendingTasks(pendingTasks, 0, 8);
 		BENCHMARK_CHECK_EQ(pendingTasks.size(), size_t(4));
 
 		auto taskCount = [&](int modelA, int modelB, int mode) {
-			return (int)std::count_if(
-				pendingTasks.begin(),
-				pendingTasks.end(),
-				[&](const GGL::PolicyMatchTask& task) {
-					return task.userValues[0] == modelA
-						&& task.userValues[1] == modelB
-						&& task.teamSize == mode;
-				});
+			return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [&](const RocketForge::PolicyMatchTask& task) {
+				return task.userValues[0] == modelA && task.userValues[1] == modelB && task.teamSize == mode;
+			});
 		};
 		BENCHMARK_CHECK_EQ(taskCount(0, 1, 1), 2);
 		BENCHMARK_CHECK_EQ(taskCount(0, 2, 2), 2);
@@ -2004,7 +2695,7 @@ TEST(ModelBenchmark, SchedulerOnlyQueuesEligiblePairModes)
 		BENCHMARK_CHECK_EQ(taskCount(0, 2, 1), 0);
 		BENCHMARK_CHECK_EQ(taskCount(1, 2, 1), 0);
 		BENCHMARK_CHECK_EQ(taskCount(1, 2, 2), 0);
-		return GGL::PolicyMatchRunnerResult{};
+		return RocketForge::PolicyMatchRunnerResult{};
 	};
 
 	RunSlotBenchmark(params, state);
@@ -2064,13 +2755,13 @@ TEST(ModelBenchmark, SchedulerUsesIndependentDeficits)
 		[](int) { return false; },
 		[]() { return false; }
 	};
-	params.runPolicyMatchRunner = [&](const GGL::PolicyMatchRunnerParams& runnerParams) {
-		std::vector<GGL::PolicyMatchTask> pendingTasks;
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		std::vector<RocketForge::PolicyMatchTask> pendingTasks;
 		runnerParams.fillPendingTasks(pendingTasks, 0, 8);
 		BENCHMARK_CHECK_EQ(pendingTasks.size(), size_t(4));
 
 		auto taskCount = [&](int modelA, int modelB, int mode) {
-			return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [&](const GGL::PolicyMatchTask& task) {
+			return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [&](const RocketForge::PolicyMatchTask& task) {
 				return task.userValues[0] == modelA && task.userValues[1] == modelB && task.teamSize == mode;
 			});
 		};
@@ -2081,7 +2772,7 @@ TEST(ModelBenchmark, SchedulerUsesIndependentDeficits)
 		BENCHMARK_CHECK_EQ(taskCount(0, 2, 1), 0);
 		BENCHMARK_CHECK_EQ(taskCount(1, 2, 1), 0);
 		BENCHMARK_CHECK_EQ(taskCount(1, 2, 2), 0);
-		return GGL::PolicyMatchRunnerResult{};
+		return RocketForge::PolicyMatchRunnerResult{};
 	};
 
 	RunSlotBenchmark(params, state);
@@ -2135,8 +2826,8 @@ TEST(ModelBenchmark, MirrorGroupOnlyCommitsCompleteScoredPairs)
 	BENCHMARK_CHECK_EQ(completedState.outcomes.size(), size_t(2));
 	AssertNear((float)completedState.outcomes[0].weight, 0.5f);
 	AssertNear((float)completedState.outcomes[1].weight, 0.5f);
-	BENCHMARK_CHECK_EQ(FilterOutcomes(completedState.outcomes, ModelBenchmarkGoalTiming::Kickoff).size(), size_t(1));
-	BENCHMARK_CHECK_EQ(FilterOutcomes(completedState.outcomes, ModelBenchmarkGoalTiming::PostKickoff).size(), size_t(1));
+	BENCHMARK_CHECK_EQ(completedState.outcomes[0].goalTiming, ModelBenchmarkGoalTiming::Kickoff);
+	BENCHMARK_CHECK_EQ(completedState.outcomes[1].goalTiming, ModelBenchmarkGoalTiming::PostKickoff);
 	BENCHMARK_CHECK_FALSE(completedState.records.empty());
 	const ModelBenchmarkRecord& overall = GetRecord(
 		completedState.records,
@@ -2170,22 +2861,14 @@ TEST(ModelBenchmark, MirrorGroupOnlyCommitsCompleteScoredPairs)
 
 TEST(ModelBenchmark, MirrorTasksShareSnapshotAndSwapModelSides)
 {
-	GGL::PolicyMatchSnapshot snapshot = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::Kickoff,
+	RocketForge::PolicyMatchSnapshot snapshot = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
 		2,
 		RocketSim::CAR_CONFIG_OCTANE,
 		12345,
-		RocketSim::EngineId::V2);
-	std::vector<GGL::PolicyMatchTask> tasks = BuildBenchmarkMirrorTasks(
-		3,
-		7,
-		2,
-		30,
-		70,
-		snapshot,
-		99,
-		500,
-		2);
+		RocketSim::EngineId::V2
+	);
+	std::vector<RocketForge::PolicyMatchTask> tasks = BuildBenchmarkMirrorTasks(3, 7, 2, 30, 70, snapshot, 99, 500, 2);
 
 	BENCHMARK_CHECK_EQ(tasks.size(), size_t(2));
 	BENCHMARK_CHECK_EQ(tasks[0].blueModel, 3);
@@ -2208,7 +2891,7 @@ TEST(ModelBenchmark, MirrorTasksShareSnapshotAndSwapModelSides)
 
 TEST(ModelBenchmark, ApplySnapshot_PreservesTeamMappedStartState)
 {
-	GGL::PolicyMatchSnapshot expected = {};
+	RocketForge::PolicyMatchSnapshot expected = {};
 	expected.ball.pos = { 125.0f, -640.0f, 720.0f };
 	expected.ball.vel = { 850.0f, 1200.0f, -90.0f };
 	expected.ball.angVel = { 0.5f, -1.0f, 1.5f };
@@ -2219,104 +2902,150 @@ TEST(ModelBenchmark, ApplySnapshot_PreservesTeamMappedStartState)
 		{ RocketSim::Team::ORANGE, DistinctCarState(1300.0f, 2600.0f, 17.0f, 88.0f) }
 	};
 
-	std::unique_ptr<RocketSim::Arena> arena = GGL::MakePolicyMatchArena(
-		2,
-		RocketSim::CAR_CONFIG_OCTANE,
-		RocketSim::CAR_CONFIG_DOMINUS,
-		RocketSim::EngineId::V2);
-	GGL::ApplyPolicyMatchSnapshot(arena.get(), expected);
+	std::unique_ptr<RocketSim::Arena> arena =
+		RocketForge::MakePolicyMatchArena(2, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_DOMINUS, RocketSim::EngineId::V2);
+	RocketForge::ApplyPolicyMatchSnapshot(arena.get(), expected);
 
-	GGL::PolicyMatchSnapshot actual = GGL::CapturePolicyMatchSnapshot(arena.get());
+	RocketForge::PolicyMatchSnapshot actual = RocketForge::CapturePolicyMatchSnapshot(arena.get());
 	AssertSnapshotsEquivalent(actual, expected);
 }
 
 TEST(ModelBenchmark, SampleKickoffStartStateWithSeedIsReproducible)
 {
 	constexpr uint64_t seed = 0xC0FFEE1234ULL;
-	GGL::PolicyMatchSnapshot first = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::Kickoff,
+	RocketForge::PolicyMatchSnapshot first = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
 		3,
 		RocketSim::CAR_CONFIG_OCTANE,
 		seed,
-		RocketSim::EngineId::V2);
-	GGL::PolicyMatchSnapshot second = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::Kickoff,
+		RocketSim::EngineId::V2
+	);
+	RocketForge::PolicyMatchSnapshot second = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::Kickoff,
 		3,
 		RocketSim::CAR_CONFIG_OCTANE,
 		seed,
-		RocketSim::EngineId::V2);
+		RocketSim::EngineId::V2
+	);
 	AssertSnapshotsEquivalent(first, second);
 }
 
 TEST(ModelBenchmark, SampleRandomStartStateWithSeedIsReproducible)
 {
 	constexpr uint64_t seed = 0xC0FFEE1234ULL;
-	GGL::PolicyMatchSnapshot first = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::RandomState,
+	RocketForge::PolicyMatchSnapshot first = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::RandomState,
 		3,
 		RocketSim::CAR_CONFIG_OCTANE,
 		seed,
-		RocketSim::EngineId::V2);
-	GGL::PolicyMatchSnapshot second = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::RandomState,
+		RocketSim::EngineId::V2
+	);
+	RocketForge::PolicyMatchSnapshot second = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::RandomState,
 		3,
 		RocketSim::CAR_CONFIG_OCTANE,
 		seed,
-		RocketSim::EngineId::V2);
+		RocketSim::EngineId::V2
+	);
 	AssertSnapshotsEquivalent(first, second);
+}
+
+TEST(ModelBenchmark, SampleStartStatesOnThreadPoolMatchOneSampleEach) {
+	const int teamSize = 3;
+	const std::vector<uint64_t> seeds = {11, 0xC0FFEE1234ULL, 11, 987654321, 42, 7, 0xBADC0DEULL, 99};
+	for (RocketForge::PolicyMatchStartType startType :
+		 {RocketForge::PolicyMatchStartType::Kickoff, RocketForge::PolicyMatchStartType::RandomState}) {
+		SCOPED_TRACE((int)startType);
+		const std::vector<RocketForge::PolicyMatchSnapshot> sampled =
+			RocketForge::SamplePolicyMatchStartStates(startType, teamSize, RocketSim::CAR_CONFIG_OCTANE, seeds, RocketSim::EngineId::V2);
+		ASSERT_EQ(sampled.size(), seeds.size());
+
+		for (size_t seedIdx = 0; seedIdx < seeds.size(); seedIdx++) {
+			const RocketForge::PolicyMatchSnapshot expected = RocketForge::SamplePolicyMatchStartState(
+				startType,
+				teamSize,
+				RocketSim::CAR_CONFIG_OCTANE,
+				seeds[seedIdx],
+				RocketSim::EngineId::V2
+			);
+			AssertSnapshotsEquivalent(sampled[seedIdx], expected);
+		}
+	}
 }
 
 TEST(ModelBenchmark, SampleStartState_WithSeedRestoresGlobalRandomEngine)
 {
 	std::default_random_engine& engine = RocketSim::Math::GetRandEngine();
-	auto assertPreservesEngine = [&](GGL::PolicyMatchStartType startType, uint64_t seed) {
+	auto assertPreservesEngine = [&](RocketForge::PolicyMatchStartType startType, uint64_t seed) {
 		std::default_random_engine expected = engine;
-		(void)GGL::SamplePolicyMatchStartState(
-			startType,
-			3,
-			RocketSim::CAR_CONFIG_OCTANE,
-			seed,
-			RocketSim::EngineId::V2);
+		(void)RocketForge::SamplePolicyMatchStartState(startType, 3, RocketSim::CAR_CONFIG_OCTANE, seed, RocketSim::EngineId::V2);
 		std::default_random_engine actual = engine;
 		for (int draw = 0; draw < 8; draw++)
 			BENCHMARK_CHECK_EQ(actual(), expected());
 	};
 
-	assertPreservesEngine(GGL::PolicyMatchStartType::Kickoff, 12345);
-	assertPreservesEngine(GGL::PolicyMatchStartType::RandomState, 67890);
+	assertPreservesEngine(RocketForge::PolicyMatchStartType::Kickoff, 12345);
+	assertPreservesEngine(RocketForge::PolicyMatchStartType::RandomState, 67890);
 }
 
 TEST(ModelBenchmark, SampleStartState_DifferentSeedsProduceDifferentRandomStates)
 {
-	GGL::PolicyMatchSnapshot first = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::RandomState,
+	RocketForge::PolicyMatchSnapshot first = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::RandomState,
 		3,
 		RocketSim::CAR_CONFIG_OCTANE,
 		12345,
-		RocketSim::EngineId::V2);
-	GGL::PolicyMatchSnapshot second = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::RandomState,
+		RocketSim::EngineId::V2
+	);
+	RocketForge::PolicyMatchSnapshot second = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::RandomState,
 		3,
 		RocketSim::CAR_CONFIG_OCTANE,
 		67890,
-		RocketSim::EngineId::V2);
+		RocketSim::EngineId::V2
+	);
 
 	BENCHMARK_CHECK_TRUE(SnapshotPositionsDiffer(first, second));
 }
 
+TEST(ModelBenchmark, RandomStartsFlagOnlyGroundedCarsAsOnTheGround) {
+	const int teamSize = 3;
+	const std::vector<uint64_t> seeds = {1, 2, 3, 4};
+	const auto snapshots = RocketForge::SamplePolicyMatchStartStates(
+		RocketForge::PolicyMatchStartType::RandomState,
+		teamSize,
+		RocketSim::CAR_CONFIG_OCTANE,
+		seeds,
+		RocketSim::EngineId::V2
+	);
+
+	// The lowest an airborne start can be is 150.
+	const float groundedHeight = 100;
+	int airborne = 0;
+
+	for (const RocketForge::PolicyMatchSnapshot& snapshot : snapshots) {
+		for (const auto& car : snapshot.cars) {
+			const bool onGround = car.state.pos.z < groundedHeight;
+			airborne += !onGround;
+			EXPECT_EQ(car.state.isOnGround, onGround);
+			EXPECT_EQ(car.state.obsOnGround, onGround);
+		}
+	}
+
+	EXPECT_GT(airborne, 0);
+}
+
 TEST(ModelBenchmark, ApplySnapshot_ClearsControlsFromPreviousEpisode)
 {
-	GGL::PolicyMatchSnapshot snapshot = GGL::SamplePolicyMatchStartState(
-		GGL::PolicyMatchStartType::RandomState,
+	RocketForge::PolicyMatchSnapshot snapshot = RocketForge::SamplePolicyMatchStartState(
+		RocketForge::PolicyMatchStartType::RandomState,
 		1,
 		RocketSim::CAR_CONFIG_OCTANE,
 		12345,
-		RocketSim::EngineId::V2);
-	std::unique_ptr<RocketSim::Arena> arena = GGL::MakePolicyMatchArena(
-		1,
-		RocketSim::CAR_CONFIG_OCTANE,
-		RocketSim::CAR_CONFIG_OCTANE,
-		RocketSim::EngineId::V2);
+		RocketSim::EngineId::V2
+	);
+	std::unique_ptr<RocketSim::Arena> arena =
+		RocketForge::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2);
 
 	for (RocketSim::Car* car : arena->_cars) {
 		car->controls.throttle = 1.0f;
@@ -2329,7 +3058,7 @@ TEST(ModelBenchmark, ApplySnapshot_ClearsControlsFromPreviousEpisode)
 		car->controls.handbrake = true;
 	}
 
-	GGL::ApplyPolicyMatchSnapshot(arena.get(), snapshot);
+	RocketForge::ApplyPolicyMatchSnapshot(arena.get(), snapshot);
 
 	for (RocketSim::Car* car : arena->_cars) {
 		AssertNear(car->controls.throttle, 0.0f);
@@ -2348,7 +3077,7 @@ TEST(ModelBenchmark, CudaOomRecovery_RetriesOnceWithoutGraph)
 #ifndef RG_CUDA_SUPPORT
 	return;
 #else
-	using namespace GGL::PolicyMatchRunnerInternal;
+	using namespace RocketForge::PolicyMatchRunnerInternal;
 	CudaOomRecoveryState state = {};
 	std::vector<bool> graphFlags;
 	int cleanupCalls = 0;
@@ -2367,7 +3096,6 @@ TEST(ModelBenchmark, CudaOomRecovery_RetriesOnceWithoutGraph)
 					"synthetic CUDA allocation failure");
 			}
 		},
-		IsCudaOutOfMemory,
 		[&]() noexcept { cleanupCalls++; });
 
 	BENCHMARK_CHECK_TRUE(recovered);
@@ -2383,7 +3111,7 @@ TEST(ModelBenchmark, CudaOomRecovery_RetriesOnceWithoutGraph)
 
 TEST(ModelBenchmark, CudaOomRecovery_NonMemoryErrorPropagates)
 {
-	using namespace GGL::PolicyMatchRunnerInternal;
+	using namespace RocketForge::PolicyMatchRunnerInternal;
 	CudaOomRecoveryState state = {};
 	int attemptCalls = 0;
 	int cleanupCalls = 0;
@@ -2398,7 +3126,6 @@ TEST(ModelBenchmark, CudaOomRecovery_NonMemoryErrorPropagates)
 				attemptCalls++;
 				TORCH_CHECK(false, "synthetic non-memory failure");
 			},
-			IsCudaOutOfMemory,
 			[&]() noexcept { cleanupCalls++; });
 	} catch (const c10::Error&) {
 		threw = true;
@@ -2416,7 +3143,7 @@ TEST(ModelBenchmark, CudaOomRecovery_SecondOomPropagates)
 #ifndef RG_CUDA_SUPPORT
 	return;
 #else
-	using namespace GGL::PolicyMatchRunnerInternal;
+	using namespace RocketForge::PolicyMatchRunnerInternal;
 	CudaOomRecoveryState state = {};
 	std::vector<bool> graphFlags;
 	int cleanupCalls = 0;
@@ -2431,7 +3158,6 @@ TEST(ModelBenchmark, CudaOomRecovery_SecondOomPropagates)
 				graphFlags.push_back(useCudaGraph);
 				C10_THROW_ERROR(OutOfMemoryError, "synthetic repeated OOM");
 			},
-			IsCudaOutOfMemory,
 			[&]() noexcept { cleanupCalls++; });
 	} catch (const c10::OutOfMemoryError&) {
 		threw = true;
@@ -2449,7 +3175,7 @@ TEST(ModelBenchmark, CudaOomRecovery_SecondOomPropagates)
 
 TEST(ModelBenchmark, CudaOomRecovery_CpuOomDoesNotRetry)
 {
-	using namespace GGL::PolicyMatchRunnerInternal;
+	using namespace RocketForge::PolicyMatchRunnerInternal;
 	CudaOomRecoveryState state = {};
 	int attemptCalls = 0;
 	int cleanupCalls = 0;
@@ -2464,7 +3190,6 @@ TEST(ModelBenchmark, CudaOomRecovery_CpuOomDoesNotRetry)
 				attemptCalls++;
 				C10_THROW_ERROR(OutOfMemoryError, "synthetic CPU OOM");
 			},
-			IsCudaOutOfMemory,
 			[&]() noexcept { cleanupCalls++; });
 	} catch (const c10::OutOfMemoryError&) {
 		threw = true;
@@ -2505,6 +3230,13 @@ TEST(ModelBenchmark, EnvironmentIdentityUsesModelKeys)
 
 	RecordModelBenchmarkEnvironment(result, config, "RocketSim-v3", "other-physics-pin", "insertion-order", predictorRevisions);
 	BENCHMARK_CHECK_FALSE(result.evaluationIdentity == identity);
+
+	// Soccar leaves the mode out, so games saved before it was recorded still match.
+	BENCHMARK_CHECK_FALSE(nlohmann::json::parse(identity).contains("gameMode"));
+	config.gameMode = RocketSim::GameMode::HOOPS;
+	RecordModelBenchmarkEnvironment(result, config, "RocketSim-v3", "physics-pin", "insertion-order", predictorRevisions);
+	BENCHMARK_CHECK_EQ(nlohmann::json::parse(result.evaluationIdentity).at("gameMode").get<std::string>(), "Hoops");
+	BENCHMARK_CHECK_TRUE(result.gameMode == RocketSim::GameMode::HOOPS);
 }
 
 TEST(ModelBenchmark, CudaBatchesKeepActionsWithTheirModelsAcrossSlotReuse)
@@ -2513,18 +3245,16 @@ TEST(ModelBenchmark, CudaBatchesKeepActionsWithTheirModelsAcrossSlotReuse)
 		return;
 
 	torch::NoGradGuard noGrad;
-	std::array<BenchmarkModelSetOwner, 3> owners;
-	GGL::PartialModelConfig policy;
+	std::array<RocketForge::NetworkSet, 3> owners;
+	RocketForge::PartialModelConfig policy;
 	policy.layerSizes = { 4 };
-	policy.addLayerNorm = false;
-	const bool makeCritic = false;
 	for (int model = 0; model < 3; ++model) {
-		GGL::ModelManager::MakeModels(makeCritic, 1, 4, {}, policy, {}, torch::kCUDA, owners[model].models);
-		for (auto* network : owners[model].models)
+		owners[model] = RocketForge::NetworkSet({.policy = policy, .addLayerNorm = false}, {1, 4}, torch::kCUDA);
+		for (auto* network : owners[model].Models())
 			for (torch::Tensor parameter : network->parameters())
 				parameter.zero_();
 
-		torch::Tensor bias = owners[model].models["policy"]->parameters().back();
+		torch::Tensor bias = owners[model].Policy().parameters().back();
 		bias.select(0, model).fill_(10.f);
 
 		// The highest logit must remain masked.
@@ -2562,7 +3292,7 @@ TEST(ModelBenchmark, CudaBatchesKeepActionsWithTheirModelsAcrossSlotReuse)
 	for (bool graph : { false, true }) {
 		for (bool variableTiming : { false, true }) {
 			std::array<int, 3> actionCounts = {};
-			GGL::PolicyMatchRunnerParams params;
+			RocketForge::PolicyMatchRunnerParams params;
 			params.device = torch::kCUDA;
 			params.numSlots = 4;
 			params.independentSlotTiming = variableTiming;
@@ -2571,8 +3301,8 @@ TEST(ModelBenchmark, CudaBatchesKeepActionsWithTheirModelsAcrossSlotReuse)
 			params.noGoalSteps = 24;
 			params.noGoalTicks = 96;
 			for (int model = 0; model < 3; ++model) {
-				GGL::PolicyMatchRuntime runtime;
-				runtime.models = &owners[model].models;
+				RocketForge::PolicyMatchRuntime runtime;
+				runtime.models = &owners[model];
 				runtime.obsSize = 1;
 				runtime.numActions = 4;
 				runtime.usesActionMask = true;
@@ -2580,42 +3310,52 @@ TEST(ModelBenchmark, CudaBatchesKeepActionsWithTheirModelsAcrossSlotReuse)
 				runtime.tickSkip = variableTiming ? model + 2 : 4;
 				runtime.runtimeGroup = model;
 				runtime.makeRuntimeComponents = [&, model]() {
-					return GGL::PolicyMatchRuntimeComponents{
+					return RocketForge::PolicyMatchRuntimeComponents{
 						std::make_unique<BenchmarkTinyObsBuilder>(),
-						std::make_unique<CheckAction>(model, actionCounts[model]) };
+						std::make_unique<CheckAction>(model, actionCounts[model])
+					};
 				};
 				params.runtimes.push_back(runtime);
 			}
 
-			std::vector<GGL::PolicyMatchTask> tasks(9);
+			std::vector<RocketForge::PolicyMatchTask> tasks(9);
 			for (int i = 0; i < (int)tasks.size(); ++i) {
-				GGL::PolicyMatchTask& task = tasks[i];
+				RocketForge::PolicyMatchTask& task = tasks[i];
 				task.blueModel = i % 3;
 				task.orangeModel = (i + 1) % 3;
 				task.teamSize = i % 3 + 1;
 				task.gameId = i;
-				task.snapshot = GGL::SamplePolicyMatchStartState(
-					GGL::PolicyMatchStartType::Kickoff, task.teamSize, RocketSim::CAR_CONFIG_OCTANE, 12345 + i, RocketSim::EngineId::V2);
+				task.snapshot = RocketForge::SamplePolicyMatchStartState(
+					RocketForge::PolicyMatchStartType::Kickoff,
+					task.teamSize,
+					RocketSim::CAR_CONFIG_OCTANE,
+					12345 + i,
+					RocketSim::EngineId::V2
+				);
 			}
 
 			size_t scheduled = 0;
 			int finished = 0;
-			params.makeArena = [](const GGL::PolicyMatchTask& task) {
-				return GGL::PolicyMatchArena{ GGL::MakePolicyMatchArena(
-					task.teamSize, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2) };
+			params.makeArena = [](const RocketForge::PolicyMatchTask& task) {
+				return RocketForge::PolicyMatchArena{RocketForge::MakePolicyMatchArena(
+					task.teamSize,
+					RocketSim::CAR_CONFIG_OCTANE,
+					RocketSim::CAR_CONFIG_OCTANE,
+					RocketSim::EngineId::V2
+				)};
 			};
-			params.fillPendingTasks = [&](std::vector<GGL::PolicyMatchTask>& pending, int, int) {
+			params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
 				while (scheduled < tasks.size())
 					pending.push_back(tasks[scheduled++]);
 			};
 			params.isSchedulingComplete = [&]() { return scheduled == tasks.size(); };
-			params.onFinished = [&](const GGL::PolicyMatchFinish&) {
+			params.onFinished = [&](const RocketForge::PolicyMatchFinish&) {
 				++finished;
 				return false;
 			};
 
-			const GGL::PolicyMatchRunnerResult result = variableTiming ? GGL::RunPolicyMatchVariableTimingSlots(params)
-				: GGL::RunPolicyMatchSlots(params);
+			const RocketForge::PolicyMatchRunnerResult result =
+				variableTiming ? RocketForge::RunPolicyMatchVariableTimingSlots(params) : RocketForge::RunPolicyMatchSlots(params);
 			BENCHMARK_CHECK_FALSE(result.cancelled);
 			BENCHMARK_CHECK_EQ(finished, int(tasks.size()));
 			for (int count : actionCounts)
@@ -2633,23 +3373,19 @@ TEST(ModelBenchmark, CudaValidRowsRetainsCommonShrinkingBatchSizes)
 		return;
 
 	torch::NoGradGuard noGrad;
-	BenchmarkModelSetOwner owner;
-	GGL::PartialModelConfig policy;
+	RocketForge::PartialModelConfig policy;
 	policy.layerSizes = { 4 };
-	policy.addLayerNorm = false;
-	const bool makeCritic = false;
-	GGL::ModelManager::MakeModels(makeCritic, 1, 4, {}, policy, {}, torch::kCUDA, owner.models);
-	for (auto* network : owner.models)
+	RocketForge::NetworkSet owner({.policy = policy, .addLayerNorm = false}, {1, 4}, torch::kCUDA);
+	for (auto* network : owner.Models())
 		for (torch::Tensor parameter : network->parameters())
 			parameter.zero_();
 
-	owner.models["policy"]->parameters().back().select(0, 2).fill_(10.f);
-	GGL::ModelManager::ClearCudaGraphCache();
-	GGL::ModelManager::ResetCudaGraphStats();
+	owner.Policy().parameters().back().select(0, 2).fill_(10.f);
+	RocketForge::ModelManager::ClearCudaGraphCache();
+	RocketForge::ModelManager::ResetCudaGraphStats();
 
 	const bool deterministic = true;
 	const float temperature = 1.f;
-	const bool halfPrecision = false;
 	const float minActionProbability = 0.f;
 	const bool useCudaGraph = true;
 	const bool persistentStorage = false;
@@ -2658,30 +3394,30 @@ TEST(ModelBenchmark, CudaValidRowsRetainsCommonShrinkingBatchSizes)
 			torch::Tensor obs = torch::zeros({ rows, 1 }, torch::TensorOptions().device(torch::kCUDA));
 			torch::Tensor masks = torch::ones({ rows, 4 }, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kUInt8));
 			torch::Tensor actions;
-			GGL::ModelManager::InferActionsFromModelsValidRows(
-				owner.models,
+			RocketForge::ModelManager::InferActionsFromModelsValidRows(
+				owner,
 				obs,
 				masks,
 				deterministic,
 				temperature,
-				halfPrecision,
 				&actions,
 				nullptr,
 				minActionProbability,
 				useCudaGraph,
-				GGL::CudaGraphBatchPolicy::PowerOfTwo,
+				RocketForge::CudaGraphBatchPolicy::PowerOfTwo,
 				persistentStorage,
-				rows);
+				rows
+			);
 			BENCHMARK_CHECK_EQ(actions.numel(), rows);
 			BENCHMARK_CHECK_TRUE(actions.eq(2).all().item<bool>());
 		}
 	}
 
-	const GGL::CudaGraphStats stats = GGL::ModelManager::GetCudaGraphStats();
+	const RocketForge::CudaGraphStats stats = RocketForge::ModelManager::GetCudaGraphStats();
 	BENCHMARK_CHECK_EQ(stats.captures, 10);
 	BENCHMARK_CHECK_EQ(stats.replays, 20);
 	BENCHMARK_CHECK_EQ(stats.variantLimitFallbacks, 0);
-	GGL::ModelManager::ClearCudaGraphCache();
+	RocketForge::ModelManager::ClearCudaGraphCache();
 }
 
 TEST(ModelBenchmark, LiveDeltasPreserveSnapshotsAndRejectMissingGames)
@@ -2730,16 +3466,13 @@ TEST(ModelBenchmark, LiveDeltasPreserveSnapshotsAndRejectMissingGames)
 TEST(ModelBenchmark, IndependentTimingPreservesPerTickPhysicsAndDelays)
 {
 	torch::NoGradGuard noGrad;
-	BenchmarkModelSetOwner owner;
-	GGL::PartialModelConfig policy;
+	RocketForge::PartialModelConfig policy;
 	policy.layerSizes = { 4 };
-	policy.addLayerNorm = false;
-	const bool makeCritic = false;
-	GGL::ModelManager::MakeModels(makeCritic, 1, 1, {}, policy, {}, torch::kCPU, owner.models);
+	RocketForge::NetworkSet owner({.policy = policy, .addLayerNorm = false}, {1, 1}, torch::kCPU);
 
 	struct DrivingAction : BenchmarkTinyActionParser {
 		RLGC::Action ParseAction(int, const RLGC::Player&, const RLGC::GameState&) override {
-			RLGC::Action action;
+			RLGC::Action action = {};
 			action.throttle = 1.f;
 			action.steer = 0.2f;
 			return action;
@@ -2751,7 +3484,7 @@ TEST(ModelBenchmark, IndependentTimingPreservesPerTickPhysicsAndDelays)
 		std::array<Frames, 2> traces;
 		std::array<int, 2> callbacks = {};
 		for (int independent = 0; independent < 2; ++independent) {
-			GGL::PolicyMatchRunnerParams params;
+			RocketForge::PolicyMatchRunnerParams params;
 			params.device = torch::kCPU;
 			params.numSlots = 3;
 			params.noGoalTicks = 96;
@@ -2759,8 +3492,8 @@ TEST(ModelBenchmark, IndependentTimingPreservesPerTickPhysicsAndDelays)
 			const int skips[] = { 8, 6, 4 };
 			const int delays[] = { 7, 0, 2 };
 			for (int model = 0; model < 3; ++model) {
-				GGL::PolicyMatchRuntime runtime;
-				runtime.models = &owner.models;
+				RocketForge::PolicyMatchRuntime runtime;
+				runtime.models = &owner;
 				runtime.obsSize = 1;
 				runtime.numActions = 1;
 				runtime.tickSkip = skips[model];
@@ -2768,39 +3501,50 @@ TEST(ModelBenchmark, IndependentTimingPreservesPerTickPhysicsAndDelays)
 				runtime.runtimeGroup = model;
 
 				runtime.makeRuntimeComponents = []() {
-					return GGL::PolicyMatchRuntimeComponents{
-						std::make_unique<BenchmarkTinyObsBuilder>(), std::make_unique<DrivingAction>() };
+					return RocketForge::PolicyMatchRuntimeComponents{
+						std::make_unique<BenchmarkTinyObsBuilder>(),
+						std::make_unique<DrivingAction>()
+					};
 				};
 				params.runtimes.push_back(runtime);
 			}
 
-			std::vector<GGL::PolicyMatchTask> tasks(6);
+			std::vector<RocketForge::PolicyMatchTask> tasks(6);
 			for (int i = 0; i < 6; ++i) {
-				GGL::PolicyMatchTask& task = tasks[i];
+				RocketForge::PolicyMatchTask& task = tasks[i];
 				task.gameId = i;
 				task.snapshotId = i + 1;
 				task.blueModel = i % 3;
 				task.orangeModel = (i + 1) % 3;
-				task.snapshot = GGL::SamplePolicyMatchStartState(
-					GGL::PolicyMatchStartType::Kickoff, 1, RocketSim::CAR_CONFIG_OCTANE, 7919 + i, RocketSim::EngineId::V2);
+				task.snapshot = RocketForge::SamplePolicyMatchStartState(
+					RocketForge::PolicyMatchStartType::Kickoff,
+					1,
+					RocketSim::CAR_CONFIG_OCTANE,
+					7919 + i,
+					RocketSim::EngineId::V2
+				);
 			}
 
 			size_t scheduled = 0;
 			int finished = 0;
 			std::array<int, 6> serialTicks = {};
 			std::array<int, 6> parallelTicks = {};
-			params.makeArena = [](const GGL::PolicyMatchTask&) {
-				return GGL::PolicyMatchArena{
-					GGL::MakePolicyMatchArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2) };
+			params.makeArena = [](const RocketForge::PolicyMatchTask&) {
+				return RocketForge::PolicyMatchArena{RocketForge::MakePolicyMatchArena(
+					1,
+					RocketSim::CAR_CONFIG_OCTANE,
+					RocketSim::CAR_CONFIG_OCTANE,
+					RocketSim::EngineId::V2
+				)};
 			};
-			params.fillPendingTasks = [&](std::vector<GGL::PolicyMatchTask>& pending, int, int) {
+			params.fillPendingTasks = [&](std::vector<RocketForge::PolicyMatchTask>& pending, int, int) {
 				while (scheduled < tasks.size())
 					pending.push_back(tasks[scheduled++]);
 			};
 			params.isSchedulingComplete = [&]() { return scheduled == tasks.size(); };
 			params.maxPhysicsStepTicks = maxStep;
 
-			auto recordFrame = [&](const GGL::PolicyMatchStep& step) {
+			auto recordFrame = [&](const RocketForge::PolicyMatchStep& step) {
 				std::vector<float>& frames = traces[independent][step.task.gameId];
 				frames.push_back((float)step.steps);
 
@@ -2818,23 +3562,23 @@ TEST(ModelBenchmark, IndependentTimingPreservesPerTickPhysicsAndDelays)
 						frames.push_back(x);
 				}
 			};
-			params.onStepParallel = [&](const GGL::PolicyMatchStep& step) {
+			params.onStepParallel = [&](const RocketForge::PolicyMatchStep& step) {
 				BENCHMARK_CHECK_TRUE(step.slotIndex >= 0 && step.slotIndex < 3);
 				parallelTicks[step.task.gameId] += (int)std::lround(step.deltaSeconds * 120);
 			};
-			params.onStep = [&](const GGL::PolicyMatchStep& step) {
+			params.onStep = [&](const RocketForge::PolicyMatchStep& step) {
 				if (maxStep == 1 || step.steps == 96)
 					recordFrame(step);
 
 				callbacks[independent]++;
 				serialTicks[step.task.gameId] += (int)std::lround(step.deltaSeconds * 120);
 			};
-			params.onFinished = [&](const GGL::PolicyMatchFinish&) {
+			params.onFinished = [&](const RocketForge::PolicyMatchFinish&) {
 				++finished;
 				return false;
 			};
 
-			const GGL::PolicyMatchRunnerResult result = GGL::RunPolicyMatchVariableTimingSlots(params);
+			const RocketForge::PolicyMatchRunnerResult result = RocketForge::RunPolicyMatchVariableTimingSlots(params);
 			BENCHMARK_CHECK_FALSE(result.cancelled);
 			BENCHMARK_CHECK_EQ(finished, 6);
 			for (int i = 0; i < 6; ++i) {
@@ -2936,8 +3680,8 @@ TEST(ModelBenchmark, ParallelStatsFlushOnCancellationWithoutDoubleCounting)
 		[](int) { return false; },
 		[]() { return false; }
 	};
-	params.runPolicyMatchRunner = [&](const GGL::PolicyMatchRunnerParams& runnerParams) {
-		GGL::PolicyMatchTask task = {};
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		RocketForge::PolicyMatchTask task = {};
 		task.blueModel = 0;
 		task.orangeModel = 1;
 		task.teamSize = 2;
@@ -2953,11 +3697,11 @@ TEST(ModelBenchmark, ParallelStatsFlushOnCancellationWithoutDoubleCounting)
 		current.players[0].eventState.goal = true;
 		current.players[0].isOnGround = false;
 		current.players[0].boost = 10.0f;
-		GGL::PolicyMatchStep step{ task, current, previous, 1, 300.0f, 0 };
+		RocketForge::PolicyMatchStep step{task, current, previous, 1, 300.0f, 0};
 		BENCHMARK_CHECK_TRUE(bool(runnerParams.onStepParallel));
 		runnerParams.onStepParallel(step);
 		runnerParams.onStep(step);
-		GGL::PolicyMatchRunnerResult result;
+		RocketForge::PolicyMatchRunnerResult result;
 		result.cancelled = true;
 		return result;
 	};
@@ -2981,23 +3725,19 @@ TEST(ModelBenchmark, CudaActionGraphPreservesMasksTiesAndValidRows)
 		return;
 
 	torch::NoGradGuard noGrad;
-	BenchmarkModelSetOwner owner;
-	GGL::PartialModelConfig policy;
+	RocketForge::PartialModelConfig policy;
 	policy.layerSizes = { 4 };
-	policy.addLayerNorm = false;
-	const bool makeCritic = false;
-	GGL::ModelManager::MakeModels(makeCritic, 1, 4, {}, policy, {}, torch::kCUDA, owner.models);
-	for (auto* network : owner.models)
+	RocketForge::NetworkSet owner({.policy = policy, .addLayerNorm = false}, {1, 4}, torch::kCUDA);
+	for (auto* network : owner.Models())
 		for (torch::Tensor parameter : network->parameters())
 			parameter.zero_();
 
-	GGL::ModelManager::ClearCudaGraphCache();
+	RocketForge::ModelManager::ClearCudaGraphCache();
 	torch::Tensor obs = torch::zeros({16, 1}, torch::TensorOptions().device(torch::kCUDA));
 	torch::Tensor masks = torch::ones({16, 4}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kUInt8));
 
 	const bool deterministic = true;
 	const float temperature = 1.f;
-	const bool halfPrecision = false;
 	const float minActionProbability = 0.f;
 	const bool persistentStorage = true;
 	const bool withoutCudaGraph = false;
@@ -3008,34 +3748,34 @@ TEST(ModelBenchmark, CudaActionGraphPreservesMasksTiesAndValidRows)
 		for (int valid : {1, 7, 16}) {
 			torch::Tensor eager;
 			torch::Tensor captured;
-			GGL::ModelManager::InferActionsFromModelsValidRows(
-				owner.models,
+			RocketForge::ModelManager::InferActionsFromModelsValidRows(
+				owner,
 				obs,
 				masks,
 				deterministic,
 				temperature,
-				halfPrecision,
 				&eager,
 				nullptr,
 				minActionProbability,
 				withoutCudaGraph,
-				GGL::CudaGraphBatchPolicy::Exact,
+				RocketForge::CudaGraphBatchPolicy::Exact,
 				persistentStorage,
-				valid);
-			GGL::ModelManager::InferActionsFromModelsValidRows(
-				owner.models,
+				valid
+			);
+			RocketForge::ModelManager::InferActionsFromModelsValidRows(
+				owner,
 				obs,
 				masks,
 				deterministic,
 				temperature,
-				halfPrecision,
 				&captured,
 				nullptr,
 				minActionProbability,
 				withCudaGraph,
-				GGL::CudaGraphBatchPolicy::Exact,
+				RocketForge::CudaGraphBatchPolicy::Exact,
 				persistentStorage,
-				valid);
+				valid
+			);
 
 			BENCHMARK_CHECK_EQ(captured.numel(), valid);
 			BENCHMARK_CHECK_TRUE(captured.eq(eager).all().item<bool>());
@@ -3043,7 +3783,7 @@ TEST(ModelBenchmark, CudaActionGraphPreservesMasksTiesAndValidRows)
 		}
 	}
 
-	GGL::ModelManager::ClearCudaGraphCache();
+	RocketForge::ModelManager::ClearCudaGraphCache();
 }
 
 TEST(ModelBenchmark, SampleStartStateWithSeedIsReproducible)
@@ -3052,11 +3792,12 @@ TEST(ModelBenchmark, SampleStartStateWithSeedIsReproducible)
 
 	constexpr uint64_t seed = 0xC0FFEE1234ULL;
 
-	for (GGL::PolicyMatchStartType startType : { GGL::PolicyMatchStartType::Kickoff, GGL::PolicyMatchStartType::RandomState }) {
-		GGL::PolicyMatchSnapshot first = GGL::SamplePolicyMatchStartState(
-			startType, 3, RocketSim::CAR_CONFIG_OCTANE, seed, RocketSim::EngineId::V2);
-		GGL::PolicyMatchSnapshot second = GGL::SamplePolicyMatchStartState(
-			startType, 3, RocketSim::CAR_CONFIG_OCTANE, seed, RocketSim::EngineId::V2);
+	for (RocketForge::PolicyMatchStartType startType :
+		 {RocketForge::PolicyMatchStartType::Kickoff, RocketForge::PolicyMatchStartType::RandomState}) {
+		RocketForge::PolicyMatchSnapshot first =
+			RocketForge::SamplePolicyMatchStartState(startType, 3, RocketSim::CAR_CONFIG_OCTANE, seed, RocketSim::EngineId::V2);
+		RocketForge::PolicyMatchSnapshot second =
+			RocketForge::SamplePolicyMatchStartState(startType, 3, RocketSim::CAR_CONFIG_OCTANE, seed, RocketSim::EngineId::V2);
 		AssertSnapshotsEquivalent(first, second);
 	}
 }
@@ -3114,17 +3855,17 @@ TEST(ModelBenchmark, SchedulerHonorsUnequalBudgetsAndAdvancesSnapshots)
 		[]() { return false; }
 	};
 
-	auto checkRunnerParams = [&](const GGL::PolicyMatchRunnerParams& runnerParams) {
-		std::vector<GGL::PolicyMatchTask> pendingTasks;
+	auto checkRunnerParams = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		std::vector<RocketForge::PolicyMatchTask> pendingTasks;
 		runnerParams.fillPendingTasks(pendingTasks, 0, 8);
 		BENCHMARK_CHECK_EQ(pendingTasks.size(), size_t(4));
 		runnerParams.fillPendingTasks(pendingTasks, 0, 8);
 		BENCHMARK_CHECK_EQ(pendingTasks.size(), size_t(4));
-		for (const GGL::PolicyMatchTask& task : pendingTasks)
+		for (const RocketForge::PolicyMatchTask& task : pendingTasks)
 			BENCHMARK_CHECK_GT(task.snapshotId, 100u);
 
 		auto taskCount = [&](int modelA, int modelB, int mode) {
-			return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [&](const GGL::PolicyMatchTask& task) {
+			return (int)std::count_if(pendingTasks.begin(), pendingTasks.end(), [&](const RocketForge::PolicyMatchTask& task) {
 				return task.userValues[0] == modelA && task.userValues[1] == modelB && task.teamSize == mode;
 			});
 		};
@@ -3136,9 +3877,9 @@ TEST(ModelBenchmark, SchedulerHonorsUnequalBudgetsAndAdvancesSnapshots)
 		BENCHMARK_CHECK_EQ(taskCount(1, 2, 1), 0);
 		BENCHMARK_CHECK_EQ(taskCount(1, 2, 2), 0);
 	};
-	params.runPolicyMatchRunner = [&](const GGL::PolicyMatchRunnerParams& runnerParams) {
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
 		checkRunnerParams(runnerParams);
-		return GGL::PolicyMatchRunnerResult{};
+		return RocketForge::PolicyMatchRunnerResult{};
 	};
 
 	RunSlotBenchmark(params, state);
@@ -3195,7 +3936,7 @@ TEST(ModelBenchmark, PortableStartingStatesRoundTripAndRejectWrongIdentity) {
 		std::ifstream input(file.path());
 		const std::string bytes((std::istreambuf_iterator<char>(input)), {});
 		const nlohmann::json json = nlohmann::json::parse(bytes);
-		const GGL::PolicyMatchSnapshot loaded =
+		const RocketForge::PolicyMatchSnapshot loaded =
 			ReadBenchmarkStartingState(config.startingStateDirectory, json.at("mode"), json.at("snapshotSeed"));
 		EXPECT_EQ(loaded.cars.size(), size_t(json.at("mode").get<int>() * 2));
 		originals[file.path()] = bytes;
@@ -3217,19 +3958,20 @@ TEST(ModelBenchmark, PortableStartingStatesRoundTripAndRejectWrongIdentity) {
 	EXPECT_THROW(PrepareBenchmarkStartingStates(config), std::runtime_error);
 }
 
-TEST(ModelBenchmark, SimulatorSelectionsRoundTripAndLegacyDefaultsToV2) {
-    ModelBenchmarkSettings benchmark;
-    EXPECT_EQ(benchmark.engineVersion, 2);
-    benchmark.engineVersion = 3;
-    benchmark.includeOtherSimulatorResults = true;
-    nlohmann::json saved;
-    GGL::JsonSave(benchmark, saved);
-    ModelBenchmarkSettings restoredBenchmark;
-    EXPECT_TRUE(GGL::JsonLoad(saved, restoredBenchmark).empty());
-    EXPECT_EQ(restoredBenchmark.engineVersion, 3);
-    EXPECT_TRUE(restoredBenchmark.includeOtherSimulatorResults);
+TEST(ModelBenchmark, SimulatorSelectionsRoundTripAndConfigDefaultsToV2) {
+	ModelBenchmarkSettings benchmark;
+	benchmark.engineVersion = 2;
+	benchmark.reuseSelectedEngine = false;
+	benchmark.reuseEngineVersions = {2, 3};
+	nlohmann::json saved;
+	RocketForge::JsonSave(benchmark, saved);
+	ModelBenchmarkSettings restoredBenchmark;
+	EXPECT_TRUE(RocketForge::JsonLoad(saved, restoredBenchmark).empty());
+	EXPECT_EQ(restoredBenchmark.engineVersion, 2);
+	EXPECT_FALSE(restoredBenchmark.reuseSelectedEngine);
+	EXPECT_EQ(restoredBenchmark.reuseEngineVersions, (std::vector<int>{2, 3}));
 
-    EXPECT_EQ(ModelBenchmarkConfig{}.engine, RocketSim::EngineId::V2);
+	EXPECT_EQ(ModelBenchmarkConfig{}.engine, RocketSim::EngineId::V2);
 }
 
 TEST(ModelBenchmark, EnvironmentDescribesTheConfiguredMatchEngine) {
@@ -3249,21 +3991,21 @@ TEST(ModelBenchmark, EnvironmentDescribesTheConfiguredMatchEngine) {
 }
 
 namespace {
-    /** Registers an agent that trains on v2 but predicts the ball with v3, and two benchmark models of it. **/
+    /** Registers an agent that trains on v2 but predicts the ball with v3, and two benchmark models of it. */
     ModelBenchmarkConfig MakeCrossEnginePredictionConfig(const std::filesystem::path& root) {
         Agent definition;
         definition.agentName = "BenchmarkCrossEnginePredictionFixture";
         definition.trainingEngineVersion = 2;
         definition.ballPredictionEngineVersion = 3;
         const auto setup = RocketForge::CaptureAgentSetupSnapshot(definition);
-        AgentRegistry::Register(definition.agentName, [setup] {
-            auto agent = std::make_unique<Agent>();
-            RocketForge::ApplyAgentSetupSnapshot(*agent, setup);
+		AgentRegistry::RegisterOrReplace(definition.agentName, [setup] {
+			auto agent = std::make_unique<Agent>();
+			RocketForge::ApplyAgentSetupSnapshot(*agent, setup);
             return agent;
-        });
+		});
 
-        ModelBenchmarkConfig config;
-        config.engine = RocketSim::EngineId::V2;
+		ModelBenchmarkConfig config;
+		config.engine = RocketSim::EngineId::V2;
         for (int index = 0; index < 2; ++index) {
             ModelBenchmarkModel model;
             model.agentName = definition.agentName;
@@ -3309,24 +4051,34 @@ TEST(ModelBenchmark, UnavailablePredictionEngineFailsBeforeLoadingModels) {
 TEST(ModelBenchmark, SamplingUsesValidRowsAndIndependentGenerators)
 {
 	torch::NoGradGuard noGrad;
-	BenchmarkModelSetOwner owner;
-	GGL::PartialModelConfig policy;
+	RocketForge::PartialModelConfig policy;
 	policy.layerSizes = {4};
-	policy.addLayerNorm = false;
-	GGL::ModelManager::MakeModels(false, 1, 3, {}, policy, {}, torch::kCPU, owner.models);
-	for (auto* model : owner.models)
+	RocketForge::NetworkSet owner({.policy = policy, .addLayerNorm = false}, {1, 3}, torch::kCPU);
+	for (auto* model : owner.Models())
 		for (auto parameter : model->parameters())
 			parameter.zero_();
-	owner.models["policy"]->parameters().back().copy_(torch::tensor({0.0f, 2.0f, 50.0f}));
+	owner.Policy().parameters().back().copy_(torch::tensor({0.0f, 2.0f, 50.0f}));
 
 	const auto obs = torch::zeros({128, 1});
 	const auto masks = torch::tensor({1, 1, 0}, torch::kUInt8).repeat({128, 1});
 	const auto globalState = at::detail::getDefaultCPUGenerator().get_state();
 	auto sample = [&](int rows, float temperature, at::Generator generator) {
 		torch::Tensor actions;
-		GGL::ModelManager::InferActionsFromModelsValidRows(owner.models, obs, masks,
-			false, temperature, false, &actions, nullptr, 0.0f, false,
-			GGL::CudaGraphBatchPolicy::PowerOfTwo, false, rows, generator);
+		RocketForge::ModelManager::InferActionsFromModelsValidRows(
+			owner,
+			obs,
+			masks,
+			false,
+			temperature,
+			&actions,
+			nullptr,
+			0.0f,
+			false,
+			RocketForge::CudaGraphBatchPolicy::PowerOfTwo,
+			false,
+			rows,
+			generator
+		);
 		return actions;
 	};
 
@@ -3339,9 +4091,20 @@ TEST(ModelBenchmark, SamplingUsesValidRowsAndIndependentGenerators)
 	// A padded input must consume exactly the RNG draws of its active rows.
 	auto referenceGenerator = at::detail::createCPUGenerator(1979);
 	torch::Tensor reference;
-	GGL::ModelManager::InferActionsFromModels(owner.models, obs.narrow(0, 0, 96), masks.narrow(0, 0, 96),
-		false, 10.0f, false, &reference, nullptr, 0.0f, false,
-		GGL::CudaGraphBatchPolicy::PowerOfTwo, false, referenceGenerator);
+	RocketForge::ModelManager::InferActionsFromModels(
+		owner,
+		obs.narrow(0, 0, 96),
+		masks.narrow(0, 0, 96),
+		false,
+		10.0f,
+		&reference,
+		nullptr,
+		0.0f,
+		false,
+		RocketForge::CudaGraphBatchPolicy::PowerOfTwo,
+		false,
+		referenceGenerator
+	);
 	EXPECT_TRUE(torch::equal(first, reference));
 	EXPECT_TRUE(torch::equal(generator.get_state(), referenceGenerator.get_state()));
 	EXPECT_TRUE(torch::equal(sample(32, 10.0f, generator), sample(32, 10.0f, repeat)));
@@ -3371,6 +4134,349 @@ TEST(ModelBenchmark, SamplingProvenancePreservesDeterministicIdentity)
 	EXPECT_EQ(DescribeModelBenchmarkEnvironment(config).evaluationIdentity, deterministic.evaluationIdentity);
 }
 
+TEST(ModelBenchmark, StartLibraryAndSampledActionsChangeTheIdentity) {
+	ModelBenchmarkConfig config;
+	const std::string kickoffIdentity = DescribeModelBenchmarkEnvironment(config).evaluationIdentity;
+
+	StartLibrary library;
+	library.states.resize(1);
+	library.states[0].cars.resize(2);
+	library.states[0].cars[1].team = RocketSim::Team::ORANGE;
+	const std::filesystem::path libraryPath = RocketForgeTests::TestTempDir("benchmark-identity") / "starts.json";
+	WriteStartLibrary(libraryPath, library);
+
+	config.startLibraryPath = libraryPath;
+	const nlohmann::json libraryIdentity = nlohmann::json::parse(DescribeModelBenchmarkEnvironment(config).evaluationIdentity);
+	EXPECT_EQ(libraryIdentity.at("startingProtocol").get<std::string>(), "start-library-v1");
+	EXPECT_EQ(libraryIdentity.at("startLibrary").get<std::string>(), StartLibraryHash(library));
+	EXPECT_FALSE(libraryIdentity.contains("actionSampling"));
+
+	config.startLibraryPath.clear();
+	config.sampleActions = true;
+	const nlohmann::json sampledIdentity = nlohmann::json::parse(DescribeModelBenchmarkEnvironment(config).evaluationIdentity);
+	EXPECT_EQ(sampledIdentity.at("actionSampling").get<std::string>(), "policy");
+
+	config.sampleActions = false;
+	EXPECT_EQ(DescribeModelBenchmarkEnvironment(config).evaluationIdentity, kickoffIdentity);
+}
+
+TEST(ModelBenchmark, RejectsConflictingStartAndSamplingOptions) {
+	ModelBenchmarkConfig base;
+
+	for (const char* name : {"a", "b"}) {
+		ModelBenchmarkModel model;
+		model.displayName = name;
+		model.agentName = "agent";
+		model.versionId = name;
+		base.models.push_back(model);
+	}
+
+	ModelBenchmarkConfig bothSamplings = base;
+	bothSamplings.sampleActions = true;
+	bothSamplings.stochasticKickoff = true;
+
+	ModelBenchmarkConfig bothStarts = base;
+	bothStarts.startLibraryPath = "starts.json";
+	bothStarts.startingStateDirectory = "frozen";
+
+	ModelBenchmarkConfig invertedWindow = base;
+	invertedWindow.startCapture.minSeconds = 5.0f;
+	invertedWindow.startCapture.maxSeconds = 2.0f;
+	invertedWindow.startCapture.onCapture = [](uint64_t, const RocketForge::PolicyMatchSnapshot&) {};
+
+	const std::vector<std::pair<std::string, ModelBenchmarkConfig>> cases = {
+		{"stochastic kickoff", bothSamplings},
+		{"frozen kickoff starts", bothStarts},
+		{"capture window", invertedWindow},
+	};
+
+	for (const auto& [expectedText, config] : cases) {
+		SCOPED_TRACE(expectedText);
+
+		try {
+			RunModelBenchmark(config);
+			FAIL() << "the conflicting options ran";
+		} catch (const std::runtime_error& error) {
+			EXPECT_NE(std::string(error.what()).find(expectedText), std::string::npos) << error.what();
+		}
+	}
+}
+
+namespace {
+	/** A one-mode slot benchmark between the matchups' models, whose runner the test replaces. */
+	struct LibrarySlotFixture {
+		ModelBenchmarkConfig config = {};
+		ModelBenchmarkCancelCallback cancelCallback = {};
+		std::vector<LoadedModel> loadedModels;
+		std::vector<int> modes = {1};
+		std::vector<std::pair<int, int>> matchups;
+		std::vector<std::string> modelNames;
+		BenchmarkRunState state = {};
+		StartLibrary library;
+
+		explicit LibrarySlotFixture(int targetGames, std::vector<std::pair<int, int>> fixtureMatchups = {{0, 1}}) :
+				matchups(std::move(fixtureMatchups)) {
+			int modelCount = 0;
+			for (const auto& [modelA, modelB] : matchups)
+				modelCount = std::max({modelCount, modelA + 1, modelB + 1});
+
+			loadedModels.resize(modelCount);
+			for (int modelIdx = 0; modelIdx < modelCount; modelIdx++)
+				modelNames.push_back("model " + std::to_string(modelIdx));
+
+			config.runUntilMaxGames = true;
+			config.collectOptionalStats = false;
+			for (LoadedModel& model : loadedModels)
+				model.carConfig = RocketSim::CAR_CONFIG_OCTANE;
+
+			const int mode = modes.front();
+			state.stats.resize(modelCount);
+			state.targetGamesPerPairMode = targetGames;
+			state.gamesByMode[mode] = 0;
+			state.scheduledGamesByMode[mode] = 0;
+			state.stepsByMode[mode] = 0;
+			for (const auto& [modelA, modelB] : matchups)
+				state.scheduledByPairMode[{std::min(modelA, modelB), std::max(modelA, modelB), mode}] = 0;
+
+			for (int i = 0; i < 3; i++) {
+				RocketForge::PolicyMatchSnapshot start;
+				start.ball.pos = {100.0f * i, 0.0f, 93.0f};
+				start.cars.resize(2);
+				start.cars[1].team = RocketSim::Team::ORANGE;
+				library.states.push_back(start);
+			}
+		}
+
+		SlotBenchmarkParams Params() {
+			const int numModels = (int)loadedModels.size();
+			const int numArenas = 8;
+			const int tickSkip = 8;
+			const int actionDelay = 0;
+			const int noGoalSteps = 1000;
+			const int noGoalTicks = 8000;
+			const bool useVariableTiming = false;
+			const uint64_t runSeed = 4242;
+			SlotBenchmarkParams params = {
+				config,
+				cancelCallback,
+				loadedModels,
+				modes,
+				matchups,
+				modelNames,
+				ModelBenchmarkStrategy::SameRuntimeSlot,
+				"Benchmarking",
+				"test slot path",
+				numModels,
+				numArenas,
+				tickSkip,
+				actionDelay,
+				noGoalSteps,
+				noGoalTicks,
+				useVariableTiming,
+				runSeed,
+				[](const std::string&, const std::string&, const std::string&) {},
+				[](int) { return false; },
+				[]() { return false; }
+			};
+			params.startLibrary = &library;
+			return params;
+		}
+	};
+}
+
+TEST(ModelBenchmark, LibraryStartsGiveEachPairTheNextStateAndSampleActions) {
+	LibrarySlotFixture fixture(8);
+	fixture.config.sampleActions = true;
+	SlotBenchmarkParams params = fixture.Params();
+
+	bool runnerCalled = false;
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		runnerCalled = true;
+
+		for (const RocketForge::PolicyMatchRuntime& runtime : runnerParams.runtimes) {
+			EXPECT_FALSE(runtime.deterministic);
+			EXPECT_FALSE(runtime.stochasticKickoff);
+			EXPECT_TRUE(runtime.actionGenerator.has_value());
+		}
+
+		std::vector<RocketForge::PolicyMatchTask> pendingTasks;
+		runnerParams.fillPendingTasks(pendingTasks, 0, 8);
+		EXPECT_EQ(pendingTasks.size(), size_t(8));
+
+		for (const RocketForge::PolicyMatchTask& task : pendingTasks) {
+			const RocketForge::PolicyMatchSnapshot& expected = SelectLibraryStart(fixture.library, params.runSeed, task.snapshotId);
+			EXPECT_EQ(task.snapshot.ball.pos.x, expected.ball.pos.x) << "game " << task.gameId;
+			EXPECT_EQ(task.mirrorGameCount, 2);
+		}
+
+		return RocketForge::PolicyMatchRunnerResult{};
+	};
+
+	RunSlotBenchmark(params, fixture.state);
+	EXPECT_TRUE(runnerCalled);
+}
+
+TEST(ModelBenchmark, LibraryPairsShareAStartAcrossMatchupsAndSwapCars) {
+	// Two anchors and one subject, as evaluate-snapshots schedules them.
+	const int subject = 2;
+	const int targetGames = 4;
+	LibrarySlotFixture fixture(targetGames, {{0, subject}, {1, subject}});
+	SlotBenchmarkParams params = fixture.Params();
+
+	std::vector<RocketForge::PolicyMatchTask> scheduled;
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		const int activeSlots = 0;
+		const int queueSize = 8;
+		runnerParams.fillPendingTasks(scheduled, activeSlots, queueSize);
+		return RocketForge::PolicyMatchRunnerResult{};
+	};
+
+	RunSlotBenchmark(params, fixture.state);
+	ASSERT_EQ(scheduled.size(), size_t(8));
+
+	std::map<uint64_t, std::vector<const RocketForge::PolicyMatchTask*>> tasksByStart;
+	for (const RocketForge::PolicyMatchTask& task : scheduled)
+		tasksByStart[task.snapshotId].push_back(&task);
+
+	ASSERT_EQ(tasksByStart.size(), size_t(targetGames / 2));
+
+	for (const auto& [snapshotId, tasks] : tasksByStart) {
+		SCOPED_TRACE(snapshotId);
+		ASSERT_EQ(tasks.size(), size_t(4));
+
+		std::map<int, std::vector<const RocketForge::PolicyMatchTask*>> tasksByAnchor;
+
+		for (const RocketForge::PolicyMatchTask* task : tasks) {
+			const int anchor = task->blueModel == subject ? task->orangeModel : task->blueModel;
+			tasksByAnchor[anchor].push_back(task);
+			EXPECT_EQ(task->snapshot.ball.pos.x, tasks.front()->snapshot.ball.pos.x);
+		}
+
+		ASSERT_EQ(tasksByAnchor.size(), size_t(2));
+
+		for (const auto& [anchor, pair] : tasksByAnchor) {
+			SCOPED_TRACE(anchor);
+			ASSERT_EQ(pair.size(), size_t(2));
+			EXPECT_EQ(pair[0]->blueModel, pair[1]->orangeModel);
+			EXPECT_EQ(pair[0]->orangeModel, pair[1]->blueModel);
+		}
+	}
+}
+
+TEST(ModelBenchmark, DropshotMatchupsPlayEveryFloorEquallyOftenFromBothSides) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+
+	const int targetGames = 16;
+	const int secondTeamSize = 2;
+	LibrarySlotFixture fixture(targetGames, {{0, 1}, {0, 2}});
+	fixture.config.gameMode = RocketSim::GameMode::DROPSHOT;
+	fixture.modes.push_back(secondTeamSize);
+	fixture.state.gamesByMode[secondTeamSize] = 0;
+	fixture.state.scheduledGamesByMode[secondTeamSize] = 0;
+	fixture.state.stepsByMode[secondTeamSize] = 0;
+
+	for (const auto& [modelA, modelB] : fixture.matchups)
+		fixture.state.scheduledByPairMode[{modelA, modelB, secondTeamSize}] = 0;
+
+	SlotBenchmarkParams params = fixture.Params();
+	params.startLibrary = nullptr;
+
+	std::vector<RocketForge::PolicyMatchTask> scheduled;
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		const int activeSlots = 0;
+		const int queueSize = 8;
+
+		while (!runnerParams.isSchedulingComplete()) {
+			std::vector<RocketForge::PolicyMatchTask> pending;
+			runnerParams.fillPendingTasks(pending, activeSlots, queueSize);
+			std::move(pending.begin(), pending.end(), std::back_inserter(scheduled));
+		}
+
+		return RocketForge::PolicyMatchRunnerResult{};
+	};
+
+	RunSlotBenchmark(params, fixture.state);
+	ASSERT_EQ(scheduled.size(), fixture.modes.size() * fixture.matchups.size() * targetGames);
+
+	// Holes per side, for each blue model, orange model and number of cars.
+	std::map<std::tuple<int, int, size_t>, std::map<int, int>> floorsBySides;
+
+	for (const RocketForge::PolicyMatchTask& task : scheduled) {
+		ASSERT_TRUE(task.snapshot.dropshotTiles);
+		floorsBySides[{task.blueModel, task.orangeModel, task.snapshot.cars.size()}]
+					 [RocketForge::DropshotSkillFloors::BrokenTilesPerSide(task.snapshot)]++;
+	}
+
+	ASSERT_EQ(floorsBySides.size(), size_t(8));
+	const std::map<int, int> balanced = {{0, 2}, {5, 2}, {10, 2}, {20, 2}};
+
+	for (const auto& [sides, floors] : floorsBySides)
+		EXPECT_EQ(floors, balanced) << std::get<0>(sides) << " against " << std::get<1>(sides) << " with " << std::get<2>(sides) << " cars";
+}
+
+TEST(ModelBenchmark, StartCaptureTakesOneStatePerGameInsideItsWindow) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	LibrarySlotFixture fixture(4);
+	std::map<uint64_t, std::vector<RocketForge::PolicyMatchSnapshot>> capturedByGame;
+	fixture.config.startCapture.minSeconds = 1.0f;
+	fixture.config.startCapture.maxSeconds = 3.0f;
+	fixture.config.startCapture.onCapture = [&](uint64_t gameId, const RocketForge::PolicyMatchSnapshot& state) {
+		capturedByGame[gameId].push_back(state);
+	};
+	SlotBenchmarkParams params = fixture.Params();
+
+	std::map<uint64_t, double> captureSecondsByGame;
+	params.runPolicyMatchRunner = [&](const RocketForge::PolicyMatchRunnerParams& runnerParams) {
+		std::vector<RocketForge::PolicyMatchTask> pendingTasks;
+		runnerParams.fillPendingTasks(pendingTasks, 0, 4);
+
+		std::unique_ptr<RocketSim::Arena> arena =
+			MakeArena(1, RocketSim::CAR_CONFIG_OCTANE, RocketSim::CAR_CONFIG_OCTANE, RocketSim::EngineId::V2, RocketSim::GameMode::SOCCAR);
+		RLGC::GameState gameState;
+		gameState.lastArena = arena.get();
+
+		const float stepSeconds = 0.25f;
+		const int stepsPastTheWindow = 20;
+
+		for (const RocketForge::PolicyMatchTask& task : pendingTasks) {
+			// The last game scores before its window opens, so it captures nothing.
+			const bool endsEarly = task.gameId == pendingTasks.back().gameId;
+			gameState.goalScored = false;
+
+			for (int step = 1; step <= stepsPastTheWindow; step++) {
+				gameState.goalScored = endsEarly && step * stepSeconds >= 0.5f;
+				const RocketForge::PolicyMatchStep payload = {task, gameState, gameState, step, stepSeconds, -1};
+				const size_t capturedBefore = capturedByGame[task.gameId].size();
+				runnerParams.onStep(payload);
+				if (capturedByGame[task.gameId].size() > capturedBefore)
+					captureSecondsByGame[task.gameId] = step * stepSeconds;
+			}
+		}
+
+		return RocketForge::PolicyMatchRunnerResult{};
+	};
+
+	RunSlotBenchmark(params, fixture.state);
+
+	ASSERT_EQ(capturedByGame.size(), size_t(4));
+	int capturingGames = 0;
+
+	for (const auto& [gameId, states] : capturedByGame) {
+		SCOPED_TRACE(gameId);
+		if (states.empty())
+			continue;
+
+		capturingGames++;
+		ASSERT_EQ(states.size(), size_t(1));
+		EXPECT_EQ(states[0].cars.size(), size_t(2));
+		EXPECT_GE(captureSecondsByGame.at(gameId), 1.0);
+		EXPECT_LE(captureSecondsByGame.at(gameId), 3.0 + 0.25);
+	}
+
+	EXPECT_EQ(capturingGames, 3);
+}
+
 TEST(ModelBenchmark, CudaSamplingUsesRunLocalRngOutsideGraphReplay)
 {
 #ifndef RG_CUDA_SUPPORT
@@ -3378,18 +4484,17 @@ TEST(ModelBenchmark, CudaSamplingUsesRunLocalRngOutsideGraphReplay)
 #else
 	ROCKETFORGE_REQUIRE_CUDA();
 	torch::NoGradGuard noGrad;
-	BenchmarkModelSetOwner owner;
-	GGL::PartialModelConfig policy;
+	RocketForge::NetworkSet owner;
+	RocketForge::PartialModelConfig policy;
 	policy.layerSizes = {4};
-	policy.addLayerNorm = false;
 	const torch::Device device(torch::kCUDA, 0);
-	GGL::ModelManager::MakeModels(false, 1, 3, {}, policy, {}, device, owner.models);
-	for (auto* model : owner.models)
+	owner = RocketForge::NetworkSet({.policy = policy, .addLayerNorm = false}, {1, 3}, device);
+	for (auto* model : owner.Models())
 		for (auto parameter : model->parameters())
 			parameter.zero_();
-	owner.models["policy"]->parameters().back().copy_(torch::tensor({0.0f, 2.0f, 50.0f}, device));
-	GGL::ModelManager::ClearCudaGraphCache();
-	GGL::ModelManager::ResetCudaGraphStats();
+	owner.Policy().parameters().back().copy_(torch::tensor({0.0f, 2.0f, 50.0f}, device));
+	RocketForge::ModelManager::ClearCudaGraphCache();
+	RocketForge::ModelManager::ResetCudaGraphStats();
 
 	const auto obs = torch::zeros({128, 1}, device);
 	const auto masks = torch::tensor({1, 1, 0}, torch::kUInt8).repeat({128, 1}).to(device);
@@ -3397,9 +4502,21 @@ TEST(ModelBenchmark, CudaSamplingUsesRunLocalRngOutsideGraphReplay)
 		auto generator = at::cuda::detail::createCUDAGenerator(0);
 		generator.set_current_seed(seed);
 		torch::Tensor actions;
-		GGL::ModelManager::InferActionsFromModelsValidRows(owner.models, obs, masks,
-			deterministic, temperature, false, &actions, nullptr, 0.0f, true,
-			GGL::CudaGraphBatchPolicy::PowerOfTwo, false, 96, generator);
+		RocketForge::ModelManager::InferActionsFromModelsValidRows(
+			owner,
+			obs,
+			masks,
+			deterministic,
+			temperature,
+			&actions,
+			nullptr,
+			0.0f,
+			true,
+			RocketForge::CudaGraphBatchPolicy::PowerOfTwo,
+			false,
+			96,
+			generator
+		);
 		return actions.cpu();
 	};
 
@@ -3412,6 +4529,6 @@ TEST(ModelBenchmark, CudaSamplingUsesRunLocalRngOutsideGraphReplay)
 	EXPECT_FALSE((first == 2).any().item<bool>());
 	EXPECT_TRUE((sample(0.01f, false, 1979) == 1).all().item<bool>());
 	EXPECT_TRUE((sample(1.0f, true, 1979) == 1).all().item<bool>());
-	EXPECT_GT(GGL::ModelManager::GetCudaGraphStats().replays, 0u);
+	EXPECT_GT(RocketForge::ModelManager::GetCudaGraphStats().replays, 0u);
 #endif
 }

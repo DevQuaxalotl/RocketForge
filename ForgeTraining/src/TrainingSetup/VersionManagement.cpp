@@ -1,13 +1,21 @@
 #include "VersionManagement.h"
 #include "AgentModelPaths.h"
+#include "StageQueue/UnusedPolicies.h"
 #include "Storage/BuildStorage.h"
+#include "Storage/TrainingBuildLock.h"
+#include "TrainingSetup/SegmentVersioning.h"
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 #include "TrainingSetup/SubmittalExport/SubmittalExportInternal.h"
 #include "TrainingStage.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnCPP/TrainingStorage.h>
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
+#include <RocketForgeInference/Networks/ModelNames.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
+#include <RocketForgeLearner/Ratings/StoredSkillRatings.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -22,7 +30,6 @@
 #include <stdexcept>
 #include <system_error>
 
-using namespace GGL;
 using namespace RocketForge;
 
 static constexpr const char* RLBOT_AGENT_SETUP_FILE_NAME = "agent_setup.json";
@@ -30,7 +37,7 @@ static constexpr const char* RLBOT_MODEL_SNAPSHOT_FOLDER_NAME = "model_snapshot"
 
 static std::optional<double> ReadCheckpointSkillRating(const std::filesystem::path& checkpointFolder)
 {
-    std::filesystem::path statsPath = checkpointFolder / "RUNNING_STATS.json";
+    std::filesystem::path statsPath = checkpointFolder / RUNNING_STATS_FILE_NAME;
     if (!std::filesystem::exists(statsPath))
         return std::nullopt;
 
@@ -41,39 +48,7 @@ static std::optional<double> ReadCheckpointSkillRating(const std::filesystem::pa
             return std::nullopt;
 
         nlohmann::json j = nlohmann::json::parse(fIn, nullptr, false);
-        if (!j.is_object() || !j.contains("skill_ratings"))
-            return std::nullopt;
-
-        const nlohmann::json& ratings = j["skill_ratings"];
-        if (!ratings.is_object())
-            return std::nullopt;
-
-        GGL::SkillTrackerConfig defaultSkillConfig = {};
-        double total = 0.0;
-        int count = 0;
-
-        for (auto& pair : ratings.items()) {
-            if (pair.value().is_object()) {
-                const double mu = pair.value().value("mu", (double)defaultSkillConfig.initialMu);
-                const double sigma = pair.value().value("sigma", (double)defaultSkillConfig.initialSigma);
-                const bool looksUntrained =
-                    std::abs(mu - defaultSkillConfig.initialMu) < 0.001 &&
-                    std::abs(sigma - defaultSkillConfig.initialSigma) < 0.001;
-                if (looksUntrained)
-                    continue;
-
-                total += mu;
-                count++;
-            } else if (pair.value().is_number()) {
-                total += pair.value().get<double>();
-                count++;
-            }
-        }
-
-        if (count == 0)
-            return std::nullopt;
-
-        return total / count;
+        return RocketForge::AverageCheckpointSkillRating(j, statsPath.string());
     }
     catch (...)
     {
@@ -379,7 +354,7 @@ static void CopyRLBotTemplateFiles(
     UpdateExportedBotToml(exportRoot / "bot.toml", stage, buildName, versionId, timesteps);
 }
 
-// The segment's saved agent setup; segments saved without one keep `current`'s network but train on their recorded engine.
+// The segment's saved agent setup at the timing it trained at; segments saved without one keep `current`'s network but use their recorded engine.
 static RocketForge::AgentSetupSnapshot LoadSegmentAgentSetup(
     const RocketForgeTraining::BuildStorage& buildStorage,
     const RocketForgeTraining::TrainingSegmentMetadata& segment,
@@ -389,7 +364,7 @@ static RocketForge::AgentSetupSnapshot LoadSegmentAgentSetup(
         buildStorage.SegmentRoot(segment.folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME;
     const std::optional<RocketForge::TrainingSetupSnapshot> snapshot = RocketForge::LoadExistingTrainingSetupSnapshot(trainingSetupPath);
 
-    return RocketForge::ResolveSavedAgentSetup(snapshot, RocketForge::CaptureAgentSetupSnapshot(current));
+    return RocketForge::ResolvePlayingAgentSetup(snapshot, RocketForge::CaptureAgentSetupSnapshot(current));
 }
 
 class StoredSegmentExportStage final : public RocketForge::TrainingStage
@@ -432,6 +407,9 @@ static void WriteRLBotAgentSetupFile(const std::filesystem::path& exportRoot, co
         RG_ERR_CLOSE("WriteRLBotAgentSetupFile: Failed to write " << setupPath);
 
     fOut << RocketForge::AgentSetupSnapshotToJson(agentSetup).dump(4);
+
+    // The export carries its own format, so the folder still loads after it is copied out of the Models folder.
+    RocketForge::WriteSaveFormatMarker(exportRoot);
 }
 
 static bool IsRLBotInferenceFile(const std::filesystem::path& file)
@@ -443,10 +421,27 @@ static bool IsRLBotInferenceFile(const std::filesystem::path& file)
     return !isOptimizerState && !isCritic;
 }
 
-static void RemoveRLBotModelSnapshot(const std::filesystem::path& exportRoot)
-{
+// Called once run.bat names the new model, so an interrupted export never points at a deleted one.
+static void RemoveOldRLBotModelSnapshots(const std::filesystem::path& exportRoot, const std::filesystem::path& currentModel) {
+    namespace fs = std::filesystem;
+
+    const fs::path snapshotRoot = exportRoot / RLBOT_MODEL_SNAPSHOT_FOLDER_NAME;
     std::error_code error = {};
-    std::filesystem::remove_all(exportRoot / RLBOT_MODEL_SNAPSHOT_FOLDER_NAME, error);
+
+    if (currentModel.parent_path() != snapshotRoot) {
+        fs::remove_all(snapshotRoot, error);
+        return;
+    }
+
+    std::vector<fs::path> oldSnapshots;
+
+    for (const fs::directory_entry& entry : fs::directory_iterator(snapshotRoot, error)) {
+        if (entry.path() != currentModel)
+            oldSnapshots.push_back(entry.path());
+    }
+
+    for (const fs::path& snapshot : oldSnapshots)
+        fs::remove_all(snapshot, error);
 }
 
 // Autosaves are transient, pruned as training continues and wiped when a stage completes,
@@ -457,8 +452,6 @@ static std::filesystem::path SnapshotAutosaveForRLBot(
     const std::filesystem::path& exportRoot)
 {
     namespace fs = std::filesystem;
-
-    RemoveRLBotModelSnapshot(exportRoot);
 
     const fs::path snapshotFolder = exportRoot / RLBOT_MODEL_SNAPSHOT_FOLDER_NAME / std::to_string(timesteps);
     std::error_code error = {};
@@ -553,7 +546,7 @@ static void UpdateRLBotRunBatModelRoot(const std::filesystem::path& runBatPath, 
 static std::vector<RocketForgeTraining::BuildSummary> BuildListForAgent(const std::string& agentName)
 {
     std::filesystem::path agentModelsFolder = RocketForgeTraining::ResolveAgentModelsFolder(agentName);
-    RocketForgeTraining::BuildStorage registryProbe(agentModelsFolder, GGL::DEFAULT_BUILD_NAME);
+    RocketForgeTraining::BuildStorage registryProbe(agentModelsFolder, RocketForge::DEFAULT_BUILD_NAME);
     std::vector<RocketForgeTraining::BuildSummary> builds = registryProbe.ListBuilds();
     std::set<std::string> knownFolders = {};
 
@@ -561,7 +554,7 @@ static std::vector<RocketForgeTraining::BuildSummary> BuildListForAgent(const st
         std::remove_if(builds.begin(), builds.end(), [&](const RocketForgeTraining::BuildSummary& build) {
             const std::string buildName = build.buildName.empty() ? build.folderName : build.buildName;
             RocketForgeTraining::BuildStorage storage(agentModelsFolder, buildName);
-            if (!std::filesystem::exists(storage.BuildMetadataPath()))
+            if (!std::filesystem::is_directory(storage.BuildRoot()))
                 return true;
 
             const std::string folderName = build.folderName.empty()
@@ -630,16 +623,17 @@ static std::vector<RocketForgeTraining::BuildSummary> FilterBuilds(const std::st
     return { summary };
 }
 
-static GGL::SegmentVersionSummary MakeSegmentSummary(
+static RocketForge::SegmentVersionSummary MakeSegmentSummary(
     const RocketForgeTraining::BuildStorage& buildStorage,
-    const RocketForgeTraining::TrainingSegmentMetadata& segment)
-{
-    GGL::SegmentVersionSummary summary = {};
+    const RocketForgeTraining::TrainingSegmentMetadata& segment
+) {
+    RocketForge::SegmentVersionSummary summary = {};
     summary.id = segment.segmentId;
     summary.type = segment.status;
 
-    GGL::SegmentVersionNumber parsed = {};
-    if (GGL::TryParseSegmentVersionId(segment.segmentId, parsed)) {
+    RocketForge::SegmentVersionNumber parsed = {};
+
+    if (RocketForge::TryParseSegmentVersionId(segment.segmentId, parsed)) {
         summary.major = parsed.major;
         summary.minor = parsed.minor;
     }
@@ -666,7 +660,7 @@ static GGL::SegmentVersionSummary MakeSegmentSummary(
     summary.totalTrainingSeconds = segment.totalTrainingSeconds;
 
     const std::filesystem::path checkpointRoot = buildStorage.SegmentCheckpointsRoot(segment.folderName);
-    std::set<int64_t> modelFolders = GGL::TrainingStorage::FindNumberedDirs(checkpointRoot);
+    std::set<int64_t> modelFolders = RocketForge::CheckpointFolders::FindCheckpointDirs(checkpointRoot);
     summary.modelCount = modelFolders.size();
 
     const std::optional<RocketForgeTraining::ResolvedCheckpoint> latest = buildStorage.LatestSegmentCheckpoint(segment.folderName);
@@ -768,7 +762,6 @@ static void SetSegmentRLBotExport(
             { "build_name", lookup.buildName },
             { "segment_id", lookup.segment.segmentId },
             { "stage_name", lookup.segment.stageName },
-            { "segment_revision", lookup.segment.segmentId },
             { "latest_timesteps", latestTimesteps.value_or(lookup.segment.endTimestep) },
             { "segment_path", buildStorage.MakeRelativeToBuild(buildStorage.SegmentRoot(lookup.segment.folderName)) },
             { "rlbot_path", buildStorage.MakeRelativeToBuild(exportRoot) },
@@ -799,22 +792,9 @@ LoadAgentSegments(const std::string& agentName, const std::string& buildName)
         return { { buildName, BuildStorage(root, buildName).ListSegments() } };
 
     std::map<std::string, std::vector<TrainingSegmentMetadata>> segments;
-    BuildStorage(root, GGL::DEFAULT_BUILD_NAME).ListBuilds(&segments);
+    BuildStorage(root, RocketForge::DEFAULT_BUILD_NAME).ListBuilds(&segments);
 
     return segments;
-}
-
-std::vector<std::string> RocketForgeTraining::ListBuildTrainingStages(const std::string& agentName, const std::string& buildName)
-{
-    std::set<std::string> stages = {};
-    for (const auto& [name, segments] : LoadAgentSegments(agentName, buildName)) {
-        for (const TrainingSegmentMetadata& segment : segments) {
-            if (segment.status != "inactive" && !segment.stageName.empty())
-                stages.insert(segment.stageName);
-        }
-    }
-
-    return { stages.begin(), stages.end() };
 }
 
 std::vector<std::string> RocketForgeTraining::ListBuildBranches(
@@ -838,10 +818,10 @@ std::vector<std::string> RocketForgeTraining::ListBuildBranches(
     return { branches.begin(), branches.end() };
 }
 
-std::optional<GGL::SegmentVersionSummary> RocketForgeTraining::LatestBuildVersion(
+std::optional<RocketForge::SegmentVersionSummary> RocketForgeTraining::LatestBuildVersion(
     const std::string& agentName,
-    const std::string& buildName)
-{
+    const std::string& buildName
+) {
     if (agentName.empty() || buildName.empty())
         return std::nullopt;
 
@@ -857,13 +837,13 @@ std::optional<GGL::SegmentVersionSummary> RocketForgeTraining::LatestBuildVersio
     return MakeSegmentSummary(buildStorage, segment.value());
 }
 
-std::vector<GGL::SegmentVersionSummary> RocketForgeTraining::ListBuildVersions(
+std::vector<RocketForge::SegmentVersionSummary> RocketForgeTraining::ListBuildVersions(
     const std::string& agentName,
     const std::string& buildName,
     const std::string& stageFilter,
-    bool includeInactive)
-{
-    std::vector<GGL::SegmentVersionSummary> versions = {};
+    bool includeInactive
+) {
+    std::vector<RocketForge::SegmentVersionSummary> versions = {};
 
     for (const auto& [name, segments] : LoadAgentSegments(agentName, buildName)) {
         BuildStorage buildStorage(ResolveAgentModelsFolder(agentName), name);
@@ -880,8 +860,7 @@ std::vector<GGL::SegmentVersionSummary> RocketForgeTraining::ListBuildVersions(
     return versions;
 }
 
-std::vector<GGL::SegmentVersionSummary> RocketForgeTraining::ListVersions(const TrainingStage* stage, bool includeInactive)
-{
+std::vector<RocketForge::SegmentVersionSummary> RocketForgeTraining::ListVersions(const TrainingStage* stage, bool includeInactive) {
     if (!stage)
         return {};
 
@@ -981,14 +960,13 @@ void RocketForgeTraining::ExportVersionToRLBot(const TrainingStage* stage, const
     fs::path latestCheckpoint = latest->folder;
     if (latest->isAutosave)
         latestCheckpoint = SnapshotAutosaveForRLBot(latest->folder, latestTimesteps, exportRoot);
-    else
-        RemoveRLBotModelSnapshot(exportRoot);
 
     const RocketForge::AgentSetupSnapshot agentSetup = LoadSegmentAgentSetup(buildStorage, lookup->segment, *stage->agent);
 
     CopyRLBotTemplateFiles(stage, lookup->buildName, versionId, latestTimesteps, exportRoot);
     WriteRLBotAgentSetupFile(exportRoot, agentSetup);
     WriteRLBotRunBat(stage, exportRoot, latestCheckpoint);
+    RemoveOldRLBotModelSnapshots(exportRoot, latestCheckpoint);
     WriteRLBotDiscoveryBotToml(stage, lookup->buildName, versionId, latestTimesteps, exportRoot);
 
     buildStorage.RefreshSegmentCheckpoints(lookup->segment);
@@ -1038,9 +1016,12 @@ void RocketForgeTraining::RefreshRLBotExportAfterCheckpoint(
     if (!fs::exists(exportRoot))
         return;
 
+    const bool isAutosave = latestCheckpoint.parent_path().filename() == BuildStorage::TEMP_CHECKPOINTS_FOLDER_NAME;
+    const fs::path exportedModel = isAutosave ? SnapshotAutosaveForRLBot(latestCheckpoint, latestTimesteps, exportRoot) : latestCheckpoint;
+
     UpdateExportedBotToml(exportRoot / "bot.toml", stage, lookup->buildName, versionId, latestTimesteps);
-    UpdateRLBotRunBatModelRoot(exportRoot / "run.bat", latestCheckpoint);
-    RemoveRLBotModelSnapshot(exportRoot);
+    UpdateRLBotRunBatModelRoot(exportRoot / "run.bat", exportedModel);
+    RemoveOldRLBotModelSnapshots(exportRoot, exportedModel);
     WriteRLBotDiscoveryBotToml(stage, lookup->buildName, versionId, latestTimesteps, exportRoot);
 
     const bool exported = true;
@@ -1078,6 +1059,509 @@ void RocketForgeTraining::RemoveVersionFromRLBot(const std::string& agentName, c
     RemoveVersionFromRLBot(stage.get(), versionId);
 }
 
+namespace {
+    struct MultiModeExportMeta {
+        std::string exportName;
+        std::string botName;
+        RocketForgeTraining::MultiModeExportSpec spec;
+
+        void Serialize(RocketForge::JsonArchive& ar) {
+            ar.Field("export_name", exportName);
+            ar.Field("bot_name", botName);
+            ar.Field("spec", spec);
+        }
+    };
+
+    void UpdateBotTomlForDisplayName(const std::filesystem::path& botTomlPath, const std::string& botName) {
+        const std::string agentId = "RocketForge/" + SanitizeRLBotIdPart(botName);
+
+        if (!std::filesystem::exists(botTomlPath)) {
+            std::ofstream fOut(botTomlPath);
+            if (!fOut.good())
+                RG_ERR_CLOSE("UpdateBotTomlForDisplayName: Failed to write " << botTomlPath);
+
+            fOut << "[settings]\n"
+                    "hivemind = true\n"
+                    "agent_id = \""
+                 << EscapeTomlString(agentId)
+                 << "\"\n"
+                    "name = \""
+                 << EscapeTomlString(botName) << "\"\n";
+            return;
+        }
+
+        std::ifstream fIn(botTomlPath);
+        if (!fIn.good())
+            RG_ERR_CLOSE("UpdateBotTomlForDisplayName: Failed to open " << botTomlPath);
+
+        std::stringstream buffer;
+        buffer << fIn.rdbuf();
+        const std::string contents = buffer.str();
+
+        const bool hivemind = RLBotHivemindEnabled(botTomlPath);
+        bool inSettings = false;
+        bool foundSettings = false;
+        bool replacedAgentId = false;
+        bool replacedName = false;
+        std::stringstream input(contents);
+        std::ostringstream output;
+        std::string line = {};
+
+        auto writeMissingKeys = [&]() {
+            if (!replacedAgentId)
+                output << "agent_id = \"" << EscapeTomlString(agentId) << "\"\n";
+            if (!replacedName)
+                output << "name = \"" << EscapeTomlString(botName) << "\"\n";
+        };
+
+        while (std::getline(input, line)) {
+            const std::string trimmed = RocketForgeTraining::SubmittalExportInternal::Trim(line);
+            const bool isSectionHeader = trimmed.starts_with("[") && trimmed.ends_with("]");
+
+            if (isSectionHeader) {
+                if (inSettings)
+                    writeMissingKeys();
+
+                inSettings = trimmed == "[settings]";
+                foundSettings = foundSettings || inSettings;
+                output << line << '\n';
+                if (inSettings)
+                    output << "hivemind = " << (hivemind ? "true" : "false") << '\n';
+                continue;
+            }
+
+            if (inSettings) {
+                const size_t eqPos = trimmed.find('=');
+
+                if (eqPos != std::string::npos) {
+                    const std::string key = RocketForgeTraining::SubmittalExportInternal::Trim(trimmed.substr(0, eqPos));
+                    if (key == "hivemind")
+                        continue;
+
+                    if (key == "agent_id") {
+                        line = "agent_id = \"" + EscapeTomlString(agentId) + "\"";
+                        replacedAgentId = true;
+                    } else if (key == "name") {
+                        line = "name = \"" + EscapeTomlString(botName) + "\"";
+                        replacedName = true;
+                    }
+                }
+            }
+
+            output << line << '\n';
+        }
+
+        if (inSettings)
+            writeMissingKeys();
+
+        if (!foundSettings) {
+            output << "\n[settings]\n"
+                   << "hivemind = " << (hivemind ? "true" : "false") << "\n";
+            writeMissingKeys();
+        }
+
+        std::ofstream fOut(botTomlPath);
+        if (!fOut.good())
+            RG_ERR_CLOSE("UpdateBotTomlForDisplayName: Failed to write " << botTomlPath);
+
+        fOut << output.str();
+    }
+
+    void WriteMultiModeDiscoveryBotToml(
+        const std::filesystem::path& discoveryConfig,
+        const std::string& botName,
+        const std::filesystem::path& exportRoot
+    ) {
+        namespace fs = std::filesystem;
+
+        const fs::path discoveryRoot = discoveryConfig.parent_path();
+        const std::string agentId = "RocketForge/" + SanitizeRLBotIdPart(botName);
+
+        fs::create_directories(discoveryRoot);
+        const std::string rootDir = MakeRLBotConfigPathString(exportRoot, discoveryRoot);
+        const std::string loadoutFile = MakeRLBotConfigPathString(exportRoot / "loadout.toml", discoveryRoot);
+
+        std::ofstream fOut(discoveryConfig);
+        if (!fOut.good())
+            RG_ERR_CLOSE("WriteMultiModeDiscoveryBotToml: Failed to write " << discoveryConfig);
+
+        fOut << "[settings]\n"
+                "hivemind = "
+             << (RLBotHivemindEnabled(exportRoot / "bot.toml") ? "true" : "false")
+             << "\n"
+                "agent_id = \""
+             << EscapeTomlString(agentId)
+             << "\"\n"
+                "name = \""
+             << EscapeTomlString(botName)
+             << "\"\n"
+                "loadout_file = \""
+             << EscapeTomlString(loadoutFile)
+             << "\"\n"
+                "root_dir = \""
+             << EscapeTomlString(rootDir)
+             << "\"\n"
+                "run_command = \"cmd /C run.bat\"\n"
+                "\n"
+                "[details]\n"
+                "description = \"\"\n"
+                "developer = \"\"\n"
+                "language = \"C++\"\n"
+                "tags = []\n";
+    }
+
+    void WriteMultiModeRunBat(const std::string& agentName, const std::filesystem::path& exportRoot) {
+        const char* hivemind = RLBotHivemindEnabled(exportRoot / "bot.toml") ? "on" : "off";
+        if (!std::filesystem::exists(exportRoot / "device.txt"))
+            RocketForgeTraining::SubmittalExportInternal::WriteTextFile(exportRoot / "device.txt", "gpu\n");
+
+        std::ofstream runBat(exportRoot / "run.bat");
+        if (!runBat.good())
+            RG_ERR_CLOSE("WriteMultiModeRunBat: Failed to write " << (exportRoot / "run.bat"));
+
+        runBat << "@echo off\n"
+                  "setlocal\n"
+                  "set \"RLBOT_EXE=%~dp0RLBot.exe\"\n"
+                  "set \"MODEL_ROUTING=%~dp0"
+               << RocketForge::RLBOT_MODEL_ROUTING_FILE_NAME
+               << "\"\n"
+                  "set \"TORCH_LIB=%LOCALAPPDATA%\\libtorch\\lib\"\n"
+                  "set \"PATH=%~dp0;%TORCH_LIB%;%PATH%\"\n"
+                  "cd /d \"%~dp0\"\n"
+                  "set \"RLBOT_DEVICE=gpu\"\n"
+                  "if exist \"%~dp0device.txt\" set /p \"RLBOT_DEVICE=\" < \"%~dp0device.txt\"\n"
+                  "\"%RLBOT_EXE%\" \""
+               << agentName << "\" --model-routing \"%MODEL_ROUTING%\" --hivemind " << hivemind << " --device \"%RLBOT_DEVICE%\" %*\n";
+    }
+
+    std::string MakeUniqueLocalModelId(const RocketForgeTraining::ExportSegmentRef& ref, std::set<std::string>& usedIds) {
+        const std::string base = RocketForgeTraining::BuildStorage::SanitizeFolderPart(ref.buildName + "_" + ref.versionId);
+        std::string candidate = base;
+        int suffix = 2;
+
+        while (!usedIds.insert(candidate).second)
+            candidate = base + "_" + std::to_string(suffix++);
+
+        return candidate;
+    }
+
+    bool HasAlphaNumeric(const std::string& text) {
+        return std::any_of(text.begin(), text.end(), [](unsigned char ch) { return std::isalnum(ch) != 0; });
+    }
+
+    std::string RelativeGenericPath(const std::filesystem::path& target, const std::filesystem::path& baseDir) {
+        std::error_code error = {};
+        const std::filesystem::path relative = std::filesystem::relative(target, baseDir, error);
+        if (!error && !relative.empty())
+            return relative.generic_string();
+
+        return std::filesystem::absolute(target).lexically_normal().generic_string();
+    }
+}
+
+RocketForgeTraining::LocalMultiModeRLBotExportInfo RocketForgeTraining::ExportMultiModeToRLBot(
+    const std::string& agentName,
+    const std::string& exportName,
+    const MultiModeExportSpec& spec
+) {
+    namespace fs = std::filesystem;
+
+    if (agentName.empty())
+        throw std::runtime_error("Agent is required for multi-mode RLBot export.");
+    if (spec.defaultSegment.IsEmpty())
+        throw std::runtime_error("Choose a default segment for multi-mode RLBot export.");
+
+    std::unique_ptr<Agent> baseAgent = AgentRegistry::Create(agentName);
+    if (!baseAgent)
+        throw std::runtime_error("RLBot export agent is not registered: " + agentName);
+
+    const std::string trimmedName = RocketForgeTraining::SubmittalExportInternal::Trim(exportName);
+    const std::string effectiveName = trimmedName.empty() ? (agentName + " Multi-Mode") : trimmedName;
+    if (!HasAlphaNumeric(effectiveName))
+        throw std::runtime_error("Multi-mode RLBot export name must contain at least one letter or digit.");
+
+    const std::string folderName = BuildStorage::SanitizeFolderPart(effectiveName);
+
+    const fs::path modelsRoot = ResolveAgentModelsFolder(baseAgent.get());
+    const fs::path sourceRLBot = modelsRoot.parent_path() / "rlbot";
+
+    if (!fs::exists(sourceRLBot / "RLBot.exe")) {
+        throw std::runtime_error(
+            "RLBot export executable is missing for " + agentName +
+            ". Build the build-rlbot-all-agents preset (target RLBotPackageAllAgents) before exporting: " +
+            (sourceRLBot / "RLBot.exe").string()
+        );
+    }
+
+    std::vector<ExportSegmentRef> orderedRefs;
+    std::map<std::pair<std::string, std::string>, std::string> segmentToModelId;
+    auto registerRef = [&](const ExportSegmentRef& ref) {
+        if (ref.IsEmpty())
+            throw std::runtime_error("Every multi-mode route must select a build and segment.");
+
+        const std::pair<std::string, std::string> key{ref.buildName, ref.versionId};
+        if (segmentToModelId.find(key) != segmentToModelId.end())
+            return;
+
+        orderedRefs.push_back(ref);
+        segmentToModelId[key] = {};
+    };
+
+    registerRef(spec.defaultSegment);
+    for (const MultiModeExportRoute& route : spec.routes)
+        registerRef(route.segment);
+
+    // Lock referenced builds in sorted order while reading checkpoints and snapshotting transient autosaves.
+    std::set<std::string> buildNames;
+    for (const ExportSegmentRef& ref : orderedRefs)
+        buildNames.insert(ref.buildName);
+
+    std::vector<std::unique_ptr<TrainingBuildLock>> buildLocks;
+    buildLocks.reserve(buildNames.size());
+
+    for (const std::string& buildName : buildNames) {
+        const BuildStorage lockStorage(modelsRoot, buildName);
+        if (fs::is_directory(lockStorage.BuildRoot()))
+            buildLocks.push_back(std::make_unique<TrainingBuildLock>(lockStorage.BuildRoot()));
+    }
+
+    struct ResolvedLocalSegment {
+        std::string modelId;
+        ExportSegmentRef ref;
+        TrainingSegmentMetadata segment;
+        ResolvedCheckpoint latest;
+        RocketForge::AgentSetupSnapshot agentSetup;
+    };
+
+    std::set<std::string> usedIds;
+    std::vector<ResolvedLocalSegment> resolvedSegments;
+    resolvedSegments.reserve(orderedRefs.size());
+
+    for (const ExportSegmentRef& ref : orderedRefs) {
+        BuildStorage storage(modelsRoot, ref.buildName);
+        const std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(ref.versionId);
+        if (!segment.has_value())
+            throw std::runtime_error("RLBot export segment was not found: " + agentName + "/" + ref.buildName + "/" + ref.versionId);
+
+        const std::optional<ResolvedCheckpoint> latest = storage.LatestSegmentCheckpoint(segment->folderName);
+        if (!latest.has_value())
+            throw std::runtime_error("Segment '" + ref.buildName + "/" + ref.versionId + "' has no checkpoints to export.");
+
+        const RocketForge::AgentSetupSnapshot agentSetup = LoadSegmentAgentSetup(storage, segment.value(), *baseAgent);
+        const std::string modelId = MakeUniqueLocalModelId(ref, usedIds);
+        segmentToModelId[{ref.buildName, ref.versionId}] = modelId;
+
+        resolvedSegments.push_back(ResolvedLocalSegment{
+            modelId,
+            ref,
+            segment.value(),
+            latest.value(),
+            agentSetup,
+        });
+    }
+
+    for (const MultiModeExportRoute& route : spec.routes) {
+        if (route.ownTeamSize < 0 || route.otherTeamSize < 0)
+            throw std::runtime_error("Multi-mode route team sizes must be non-negative.");
+
+        const std::string& modelId = segmentToModelId.at({route.segment.buildName, route.segment.versionId});
+
+        for (const ResolvedLocalSegment& item : resolvedSegments) {
+            if (item.modelId != modelId)
+                continue;
+
+            const int requiredMax = std::max(route.ownTeamSize, route.otherTeamSize);
+
+            if (requiredMax > 0 && requiredMax > item.agentSetup.maxTeamSize) {
+                const RocketForge::RLBotTeamSizePattern pattern{route.ownTeamSize, route.otherTeamSize};
+                throw std::runtime_error(
+                    "Route " + pattern.Format() + " targets " + route.segment.buildName + "/" + route.segment.versionId +
+                    ", whose saved max_team_size is " + std::to_string(item.agentSetup.maxTeamSize) + "."
+                );
+            }
+
+            break;
+        }
+    }
+
+    const fs::path multiRoot = modelsRoot / RLBOT_MULTI_MODE_FOLDER_NAME;
+    fs::create_directories(multiRoot);
+    const fs::path exportRoot = multiRoot / folderName;
+    const fs::path stagingRoot = RocketForgeTraining::SubmittalExportInternal::MakeScratchRoot(multiRoot, ".rlbot-");
+
+    try {
+        fs::create_directories(stagingRoot);
+
+        if (fs::exists(sourceRLBot / "bot.toml"))
+            fs::copy_file(sourceRLBot / "bot.toml", stagingRoot / "bot.toml", fs::copy_options::overwrite_existing);
+        if (fs::exists(sourceRLBot / "device.txt"))
+            fs::copy_file(sourceRLBot / "device.txt", stagingRoot / "device.txt", fs::copy_options::overwrite_existing);
+        if (fs::exists(sourceRLBot / "loadout.toml"))
+            fs::copy_file(sourceRLBot / "loadout.toml", stagingRoot / "loadout.toml", fs::copy_options::overwrite_existing);
+        if (fs::exists(sourceRLBot / "logo.png"))
+            fs::copy_file(sourceRLBot / "logo.png", stagingRoot / "logo.png", fs::copy_options::overwrite_existing);
+        fs::copy_file(sourceRLBot / "RLBot.exe", stagingRoot / "RLBot.exe", fs::copy_options::overwrite_existing);
+
+        UpdateBotTomlForDisplayName(stagingRoot / "bot.toml", effectiveName);
+
+        RocketForge::RLBotModelRoutingConfig routing = {};
+        routing.defaultModelId = segmentToModelId.at({spec.defaultSegment.buildName, spec.defaultSegment.versionId});
+
+        for (const ResolvedLocalSegment& item : resolvedSegments) {
+            const fs::path modelSubdir = stagingRoot / "models" / item.modelId;
+            fs::create_directories(modelSubdir);
+            WriteRLBotAgentSetupFile(modelSubdir, item.agentSetup);
+
+            std::string modelDirRelative;
+
+            if (item.latest.isAutosave) {
+                const fs::path snapshotFolder = SnapshotAutosaveForRLBot(item.latest.folder, item.latest.timesteps, modelSubdir);
+                modelDirRelative = RelativeGenericPath(snapshotFolder, stagingRoot);
+            } else {
+                modelDirRelative = RelativeGenericPath(item.latest.folder, exportRoot);
+            }
+
+            RocketForge::RLBotModelEntry entry = {};
+            entry.id = item.modelId;
+            entry.label = item.ref.buildName + " / " + item.ref.versionId +
+                (item.segment.stageName.empty() ? "" : " (" + item.segment.stageName + ")");
+            entry.agentName = agentName;
+            entry.modelDir = modelDirRelative;
+            entry.agentSetupPath = "models/" + item.modelId + "/" + RLBOT_AGENT_SETUP_FILE_NAME;
+            routing.models.push_back(std::move(entry));
+        }
+
+        for (const MultiModeExportRoute& route : spec.routes) {
+            RocketForge::RLBotModelRoute wire = {};
+            wire.gameMode = route.gameMode;
+            wire.ownTeamSize = route.ownTeamSize;
+            wire.otherTeamSize = route.otherTeamSize;
+            wire.modelId = segmentToModelId.at({route.segment.buildName, route.segment.versionId});
+            routing.routes.push_back(std::move(wire));
+        }
+
+        RocketForge::SaveRLBotModelRouting(routing, stagingRoot / RocketForge::RLBOT_MODEL_ROUTING_FILE_NAME);
+        RocketForge::WriteSaveFormatMarker(stagingRoot);
+        WriteMultiModeRunBat(agentName, stagingRoot);
+
+        MultiModeExportMeta meta = {effectiveName, effectiveName, spec};
+        std::string metaError;
+        if (!RocketForge::JsonSaveToFile(meta, stagingRoot / RLBOT_MULTI_MODE_META_FILE_NAME, &metaError))
+            RG_ERR_CLOSE("ExportMultiModeToRLBot: Failed to save metadata: " << metaError);
+
+        const bool overwriteExisting = true;
+        RocketForgeTraining::SubmittalExportInternal::CommitPackage(stagingRoot, exportRoot, overwriteExisting);
+    } catch (...) {
+        std::error_code cleanupError = {};
+        fs::remove_all(stagingRoot, cleanupError);
+        throw;
+    }
+
+    const fs::path discoveryConfig = modelsRoot.parent_path() / "rlbot_exports" / (SanitizeRLBotIdPart(effectiveName) + ".bot.toml");
+    WriteMultiModeDiscoveryBotToml(discoveryConfig, effectiveName, exportRoot);
+
+    return LocalMultiModeRLBotExportInfo{
+        effectiveName,
+        folderName,
+        effectiveName,
+        exportRoot,
+        discoveryConfig,
+        spec,
+    };
+}
+
+std::vector<RocketForgeTraining::LocalMultiModeRLBotExportInfo> RocketForgeTraining::ListMultiModeRLBotExports(const std::string& agentName
+) {
+    namespace fs = std::filesystem;
+
+    std::vector<LocalMultiModeRLBotExportInfo> results;
+    if (agentName.empty())
+        return results;
+
+    const fs::path modelsRoot = ResolveAgentModelsFolder(agentName);
+    const fs::path multiRoot = modelsRoot / RLBOT_MULTI_MODE_FOLDER_NAME;
+    if (!fs::exists(multiRoot) || !fs::is_directory(multiRoot))
+        return results;
+
+    for (const fs::directory_entry& entry : fs::directory_iterator(multiRoot)) {
+        if (!entry.is_directory())
+            continue;
+
+        const fs::path metaPath = entry.path() / RLBOT_MULTI_MODE_META_FILE_NAME;
+        if (!fs::is_regular_file(metaPath))
+            continue;
+
+        MultiModeExportMeta meta = {};
+        std::vector<RocketForge::JsonError> errors;
+        if (!RocketForge::JsonLoadFromFile(metaPath, meta, errors) || !errors.empty())
+            continue;
+
+        const std::string exportName = meta.exportName.empty() ? entry.path().filename().string() : meta.exportName;
+        const std::string botName = meta.botName.empty() ? exportName : meta.botName;
+        const fs::path discoveryConfig = modelsRoot.parent_path() / "rlbot_exports" / (SanitizeRLBotIdPart(botName) + ".bot.toml");
+
+        results.push_back(LocalMultiModeRLBotExportInfo{
+            exportName,
+            entry.path().filename().string(),
+            botName,
+            entry.path(),
+            discoveryConfig,
+            std::move(meta.spec),
+        });
+    }
+
+    std::sort(results.begin(), results.end(), [](const auto& a, const auto& b) { return a.exportName < b.exportName; });
+
+    return results;
+}
+
+bool RocketForgeTraining::RemoveMultiModeRLBotExport(const std::string& agentName, const std::string& exportName) {
+    namespace fs = std::filesystem;
+
+    const std::string trimmedName = RocketForgeTraining::SubmittalExportInternal::Trim(exportName);
+    if (agentName.empty() || trimmedName.empty() || !HasAlphaNumeric(trimmedName))
+        return false;
+
+    const fs::path modelsRoot = ResolveAgentModelsFolder(agentName);
+    const std::string folderName = BuildStorage::SanitizeFolderPart(trimmedName);
+    const fs::path exportRoot = modelsRoot / RLBOT_MULTI_MODE_FOLDER_NAME / folderName;
+
+    std::string botNameForDiscovery = trimmedName;
+    const fs::path metaPath = exportRoot / RLBOT_MULTI_MODE_META_FILE_NAME;
+
+    if (fs::is_regular_file(metaPath)) {
+        MultiModeExportMeta meta = {};
+        std::vector<RocketForge::JsonError> errors;
+        if (RocketForge::JsonLoadFromFile(metaPath, meta, errors) && errors.empty() && !meta.botName.empty())
+            botNameForDiscovery = meta.botName;
+    }
+
+    bool removedAnything = false;
+
+    if (fs::exists(exportRoot)) {
+        fs::remove_all(exportRoot);
+        removedAnything = true;
+    }
+
+    const fs::path discoveryRoot = modelsRoot.parent_path() / "rlbot_exports";
+    const std::set<fs::path> discoveryCandidates = {
+        discoveryRoot / (SanitizeRLBotIdPart(botNameForDiscovery) + ".bot.toml"),
+        discoveryRoot / (SanitizeRLBotIdPart(trimmedName) + ".bot.toml"),
+    };
+
+    for (const fs::path& discoveryConfig : discoveryCandidates) {
+        std::error_code error = {};
+        if (fs::remove(discoveryConfig, error))
+            removedAnything = true;
+    }
+
+    std::error_code error = {};
+    if (fs::exists(discoveryRoot, error) && fs::is_empty(discoveryRoot, error))
+        fs::remove(discoveryRoot, error);
+
+    return removedAnything;
+}
+
 void RocketForgeTraining::DeleteVersion(const TrainingStage* stage, const std::string& versionId)
 {
     namespace fs = std::filesystem;
@@ -1091,9 +1575,13 @@ void RocketForgeTraining::DeleteVersion(const TrainingStage* stage, const std::s
 
     BuildStorage buildStorage(ResolveAgentModelsFolder(stage->agent.get()), lookup->buildName);
     fs::path segmentRoot = buildStorage.SegmentRoot(lookup->segment.folderName);
+    const std::vector<std::string> lineage = buildStorage.RecentPolicyVersionSourceIds(lookup->segment);
+
     RemoveRLBotDiscoveryBotToml(stage, lookup->buildName, versionId);
     if (fs::exists(segmentRoot))
         fs::remove_all(segmentRoot);
+
+    DeletePoliciesOfDeletedSegment(buildStorage, lineage);
 
     const bool exported = false;
     SetSegmentRLBotExport(stage, lookup.value(), exported);
@@ -1113,7 +1601,7 @@ void RocketForgeTraining::PruneVersionModels(const TrainingStage* stage, const s
     BuildStorage buildStorage(ResolveAgentModelsFolder(stage->agent.get()), lookup->buildName);
     fs::path checkpointRoot = buildStorage.SegmentCheckpointsRoot(lookup->segment.folderName);
     const size_t checkpointsToKeep = 1;
-    std::vector<fs::path> toPrune = GGL::TrainingStorage::GetCheckpointFoldersToPrune(checkpointRoot, checkpointsToKeep);
+    std::vector<fs::path> toPrune = RocketForge::CheckpointFolders::GetCheckpointFoldersToPrune(checkpointRoot, checkpointsToKeep);
     for (const fs::path& path : toPrune) {
         if (fs::exists(path))
             fs::remove_all(path);

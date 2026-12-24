@@ -1,6 +1,6 @@
 #pragma once
 
-#include <GigaLearnCPP/Util/Report.h>
+#include <RocketForgeLearner/Metrics/Report.h>
 
 #include <RLGymCPP/Gamestates/GameState.h>
 #include <RLGymCPP/StateSetters/StateSetter.h>
@@ -9,8 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace GGL
-{
+namespace RocketForge {
 	class Learner;
 }
 
@@ -38,6 +37,42 @@ namespace RocketForge
 			: stateSetter(stateSetter), weight(weight) {}
 	};
 
+	/** Which of a stage's state setters an arena mixes. */
+	enum class ScenarioRole {
+		/** Every setter: envs built outside training (debug render, reward analysis), or a stage without focus-arena splitting. */
+		FULL_MIX,
+
+		/** Only setters that declare a focus car. */
+		FOCUS,
+
+		/** Only setters that don't. */
+		NORMAL
+	};
+
+	/** How one team-size matchup's arenas split between focus scenarios and the rest. */
+	struct FocusArenaGroup {
+		int teamSizeA = 0;
+		int teamSizeB = 0;
+		int arenas = 0;
+		int focusArenas = 0;
+
+		/** The focus setters' share of the matchup's setter weight. */
+		double configuredShare = 0;
+		double realizedShare = 0;
+
+		/** Whether rounding to whole arenas at least doubled the focus share. */
+		bool oversized = false;
+
+		/** Whether a one-arena matchup with a mixed setter list lost its focus setters. */
+		bool droppedFocus = false;
+	};
+
+	/** Every training arena's scenario role, by arena index, and the matchups they were split by. */
+	struct FocusArenaPlan {
+		std::vector<ScenarioRole> roles;
+		std::vector<FocusArenaGroup> groups;
+	};
+
 	/** User-facing state setter option shown by the debug render force-setter dropdown. */
 	struct DebugStateSetterOption {
 		int index = 0;
@@ -48,5 +83,6 @@ namespace RocketForge
 		float weight = 0.f;
 	};
 
-	typedef std::function<void(class GGL::Learner*, const std::vector<RLGC::GameState>& states, GGL::Report& report)> StepCallbackFn;
+	typedef std::function<void(class RocketForge::Learner*, const std::vector<RLGC::GameState>& states, RocketForge::Report& report)>
+		StepCallbackFn;
 }

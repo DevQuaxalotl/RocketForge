@@ -1,5 +1,6 @@
 #include "TestSupport.h"
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include "CustomSimEngine/FlatFieldBackend.h"
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
 
 #ifdef ROCKETFORGE_TESTS_HAVE_QT
 #include "ModelBenchmark/ModelBenchmarkLibrary.h"
@@ -15,11 +16,13 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <set>
 #include <sstream>
+#include <thread>
 
 using namespace RocketForgeTraining;
 namespace fs = std::filesystem;
@@ -154,6 +157,133 @@ TEST(ModelBenchmarkLibrary, SimulatorProvenanceSurvivesReopenAndFiltering)
     ASSERT_FALSE(ModelBenchmarkHasMixedEnvironments(result));
 }
 
+TEST(ModelBenchmarkLibrary, GameModesShareALibraryButNeverCombine) {
+    using RocketSim::GameMode;
+
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const fs::path path(directory.filePath("modes.sqlite").toStdString());
+    QString error;
+    ModelBenchmarkLibrary library;
+    ASSERT_TRUE(library.Open(path, &error));
+
+    // A and B have games in both modes; C has only played Dropshot.
+    const ModelBenchmarkLibraryModel a = SavedModel("A", "a", "a");
+    const ModelBenchmarkLibraryModel b = SavedModel("B", "b", "b");
+    const ModelBenchmarkLibraryModel c = SavedModel("C", "c", "c");
+    ModelBenchmarkResult run;
+    run.modelNames = {"A", "B"};
+    run.games = {ScoredGame(0, 1), ScoredGame(0, 2), ScoredGame(0, 3)};
+    ASSERT_TRUE(library.SaveRun("soccar", run, {a, b}, {}, &error));
+
+    run.gameMode = GameMode::DROPSHOT;
+    run.games = {ScoredGame(1, 1)};
+    ASSERT_TRUE(library.SaveRun("dropshot", run, {a, b}, {}, &error));
+    ASSERT_TRUE(library.SaveRun("dropshot-c", run, {b, c}, {}, &error));
+
+    const std::vector<ModelBenchmarkLibraryModel> models = library.ListModels(&error);
+    ASSERT_EQ(models.size(), size_t(3));
+    EXPECT_EQ(models[0].gameModes, (std::set<GameMode>{GameMode::SOCCAR, GameMode::DROPSHOT}));
+    EXPECT_EQ(models[2].gameModes, (std::set<GameMode>{GameMode::DROPSHOT}));
+
+    struct Case {
+        GameMode mode;
+        int games;
+        int winsForA;
+        size_t runs;
+    };
+
+    const Case cases[] = {{GameMode::SOCCAR, 3, 3, 1}, {GameMode::DROPSHOT, 1, 0, 2}, {GameMode::HOOPS, 0, 0, 0}};
+    const std::vector<ModelBenchmarkLibrarySelection> selection = {{models[0].id, true}, {models[1].id, true}};
+    const float confidence = 0.95f;
+
+    for (const Case& testCase : cases) {
+        SCOPED_TRACE((int)testCase.mode);
+        ModelBenchmarkLibraryFilter filter;
+        filter.gameMode = testCase.mode;
+
+        const ModelBenchmarkLibraryAggregate saved = library.LoadAggregate(selection, confidence, &error, {}, filter);
+        ASSERT_TRUE(error.isEmpty()) << error.toStdString();
+        EXPECT_EQ(saved.result.gameMode, testCase.mode);
+        EXPECT_EQ((int)saved.result.games.size(), testCase.games);
+        EXPECT_EQ(
+            std::count_if(
+                saved.result.games.begin(),
+                saved.result.games.end(),
+                [](const ModelBenchmarkGameMetadata& game) { return game.winner == 0; }
+            ),
+            testCase.winsForA
+        );
+
+        qint64 covered = 0;
+        for (const ModelBenchmarkLibraryCoverage& pair : library.LoadCoverage(filter, &error))
+            if (pair.modelA == models[0].id && pair.modelB == models[1].id)
+                covered += pair.games;
+        EXPECT_EQ(covered, testCase.games);
+
+        EXPECT_EQ(library.ListRuns(testCase.mode, &error).size(), testCase.runs);
+        EXPECT_EQ(library.ListEnvironments(testCase.mode, &error).empty(), testCase.runs == 0);
+
+        // A live Dropshot run adds its games only to the Dropshot view.
+        run.games = {ScoredGame(0, 10), ScoredGame(0, 11)};
+        const ModelBenchmarkLibraryAggregate live =
+            CombineModelBenchmarkLiveResults(saved, selection, run, {models[0].id, models[1].id}, filter);
+        EXPECT_EQ((int)live.result.games.size(), testCase.games + (testCase.mode == GameMode::DROPSHOT ? 2 : 0));
+        EXPECT_EQ(live.result.gameMode, testCase.mode);
+    }
+}
+
+TEST(ModelBenchmarkLibrary, RunsFromBeforeTheModeWasRecordedAreSoccar) {
+    using RocketSim::GameMode;
+
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const fs::path path(directory.filePath("schema-7.sqlite").toStdString());
+    QString error;
+    ModelBenchmarkLibrary library;
+    ASSERT_TRUE(library.Open(path, &error));
+
+    ModelBenchmarkResult run;
+    run.modelNames = {"A", "B"};
+    run.games = {ScoredGame(0, 1)};
+    ASSERT_TRUE(library.SaveRun("old", run, {SavedModel("A", "a", "a"), SavedModel("B", "b", "b")}, {}, &error));
+    library.Close();
+
+    const QString connection = QUuid::createUuid().toString();
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connection);
+        db.setDatabaseName(QString::fromStdString(path.string()));
+        ASSERT_TRUE(db.open());
+        QSqlQuery query(db);
+        ASSERT_TRUE(query.exec("UPDATE library_meta SET schema_version=7"));
+        ASSERT_TRUE(query.exec("SELECT result_json FROM runs"));
+        ASSERT_TRUE(query.next());
+        QJsonObject json = QJsonDocument::fromJson(query.value(0).toByteArray()).object();
+        json.remove("gameMode");
+        query.finish();
+        query.prepare("UPDATE runs SET result_json=?");
+        query.addBindValue(QJsonDocument(json).toJson(QJsonDocument::Compact));
+        ASSERT_TRUE(query.exec());
+    }
+    QSqlDatabase::removeDatabase(connection);
+
+    // Reading an older library in place and upgrading it must agree.
+    for (const bool upgrade : {false, true}) {
+        SCOPED_TRACE(upgrade);
+        ASSERT_TRUE(upgrade ? library.Open(path, &error) : library.OpenReadOnly(path, &error)) << error.toStdString();
+        EXPECT_EQ(library.ListRuns(GameMode::SOCCAR, &error).size(), size_t(1));
+        EXPECT_TRUE(library.ListRuns(GameMode::DROPSHOT, &error).empty());
+        for (const ModelBenchmarkLibraryModel& model : library.ListModels(&error))
+            EXPECT_EQ(model.gameModes, (std::set<GameMode>{GameMode::SOCCAR}));
+
+        ModelBenchmarkLibraryFilter filter;
+        EXPECT_EQ(library.LoadCoverage(filter, &error).size(), size_t(1));
+        filter.gameMode = GameMode::DROPSHOT;
+        EXPECT_TRUE(library.LoadCoverage(filter, &error).empty());
+        library.Close();
+    }
+}
+
 TEST(ModelBenchmarkLibrary, LegacySimulatorMigrationPreservesRecordedVersionsAndHistory) {
     QTemporaryDir directory;
     const fs::path path(directory.filePath("legacy-v2.sqlite").toStdString());
@@ -216,7 +346,7 @@ TEST(ModelBenchmarkLibrary, LegacySimulatorMigrationPreservesRecordedVersionsAnd
         QSqlQuery query(db);
         ASSERT_TRUE(query.exec("SELECT schema_version FROM library_meta"));
         ASSERT_TRUE(query.next());
-        EXPECT_EQ(query.value(0).toInt(), 6);
+        EXPECT_EQ(query.value(0).toInt(), 8);
         ASSERT_TRUE(query.exec("SELECT count(*) FROM games"));
         ASSERT_TRUE(query.next());
         EXPECT_EQ(query.value(0).toInt(), 5);
@@ -237,6 +367,7 @@ TEST(ModelBenchmarkLibrary, LegacySimulatorMigrationPreservesRecordedVersionsAnd
                 EXPECT_EQ(object["engineRevision"].toString(), QString("recorded-v3"));
 
             EXPECT_FALSE(object.contains("integrationRevision"));
+            EXPECT_FALSE(object.contains("engineVersion"));
         }
     }
     QSqlDatabase::removeDatabase(connection);
@@ -379,7 +510,7 @@ TEST(ModelBenchmarkLibrary, WorkspaceCoverageAndSnapshots)
     ASSERT_EQ(presets.size(), size_t(1));
     ASSERT_EQ(presets.front().settingsJson, QString("preset v2"));
 
-    for (const ModelBenchmarkWorkspaceRecord& recorded : library.ListRuns(&error)) {
+    for (const ModelBenchmarkWorkspaceRecord& recorded : library.ListRuns(RocketSim::GameMode::SOCCAR, &error)) {
         if (recorded.id == "first")
             ASSERT_EQ(recorded.settingsJson, QString("original setup"));
     }
@@ -390,12 +521,23 @@ TEST(ModelBenchmarkLibrary, ImportsSimulatorProvenance)
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     const fs::path path(directory.filePath("engines.xml").toStdString());
+    using ForgeTests::FlatFieldBackend;
     const std::vector<std::tuple<std::string, std::string, std::set<int>>> cases{
-        {"RocketSim Versions", "v2", {2}}, {"RocketSim Versions", "v3", {3}},
-        {"RocketSim Versions", "Unknown", {2}}, {"RocketSim Versions", "Unknown, v3", {2, 3}},
-        {"Engine Version", "3", {3}}, {"Engine Version", "-1", {2, 3}}};
+        {"RocketSim Versions", "v2", {2}},
+        {"RocketSim Versions", "v3", {3}},
+        {"RocketSim Versions", "Unknown", {2}},
+        {"RocketSim Versions", "Unknown, v3", {2, 3}},
+        {"Engine Version", "3", {3}},
+        {"Engine Version", "-1", {2, 3}},
+        {"Simulator IDs", "3, " + std::to_string(FlatFieldBackend::ENGINE_ID), {3, FlatFieldBackend::ENGINE_ID}},
+        {"RocketSim Versions", std::string("v3, ") + FlatFieldBackend::DISPLAY_NAME, {3, FlatFieldBackend::ENGINE_ID}},
+        {"RocketSim Versions", "v2, simulation engine 1234", {2, 1234}},
+        {"RocketSim Versions", "Some other simulator", {}},
+        {"Simulator IDs", "7", {}}
+    };
 
     for (const auto& [field, value, versions] : cases) {
+        SCOPED_TRACE(field + ": " + value);
         {
             std::ofstream out(path);
             out << R"(<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
@@ -408,8 +550,93 @@ TEST(ModelBenchmarkLibrary, ImportsSimulatorProvenance)
 
         QString error;
         const ModelBenchmarkLibraryImport imported = ModelBenchmarkLibrary::ReadExcelExport(path, &error);
-        ASSERT_TRUE(error.isEmpty());
+
+        if (versions.empty()) {
+            EXPECT_TRUE(error.contains(QString::fromStdString(value)));
+            continue;
+        }
+
+        ASSERT_TRUE(error.isEmpty()) << error.toStdString();
         ASSERT_EQ(imported.result.rocketSimVersions, ResolveModelBenchmarkSimulatorVersions(versions));
+    }
+}
+
+TEST(ModelBenchmarkLibrary, ImportsTheGameMode) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const fs::path path(directory.filePath("mode.xml").toStdString());
+
+    struct Case {
+        std::string row;
+        RocketSim::GameMode expected;
+        bool readable;
+    };
+
+    const Case cases[] = {
+        {"", RocketSim::GameMode::SOCCAR, true},
+        {"<Row><Cell><Data>Game Mode</Data></Cell><Cell><Data>Dropshot</Data></Cell></Row>", RocketSim::GameMode::DROPSHOT, true},
+        {"<Row><Cell><Data>Game Mode</Data></Cell><Cell><Data>Rugby</Data></Cell></Row>", RocketSim::GameMode::SOCCAR, false},
+        {"<Row><Cell><Data>Game Mode</Data></Cell><Cell><Data>The Void</Data></Cell></Row>", RocketSim::GameMode::SOCCAR, false},
+    };
+
+    for (const Case& testCase : cases) {
+        SCOPED_TRACE(testCase.row);
+        {
+            std::ofstream out(path);
+            out <<
+                R"(<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Worksheet ss:Name="Summary"><Table><Row><Cell><Data>Field</Data></Cell><Cell><Data>Value</Data></Cell></Row>)"
+                << testCase.row << R"(</Table></Worksheet>
+<Worksheet ss:Name="Models"><Table><Row><Cell><Data>Model Index</Data></Cell><Cell><Data>Display Name</Data></Cell></Row>
+<Row><Cell><Data>0</Data></Cell><Cell><Data>A</Data></Cell></Row>
+<Row><Cell><Data>1</Data></Cell><Cell><Data>B</Data></Cell></Row></Table></Worksheet></Workbook>)";
+        }
+
+        QString error;
+        const ModelBenchmarkLibraryImport imported = ModelBenchmarkLibrary::ReadExcelExport(path, &error);
+        EXPECT_EQ(error.isEmpty(), testCase.readable) << error.toStdString();
+        EXPECT_EQ(imported.result.gameMode, testCase.expected);
+    }
+}
+
+TEST(ModelBenchmarkLibrary, ImportsTheRangeConfidenceRow) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const fs::path path(directory.filePath("confidence.xml").toStdString());
+
+    struct Case {
+        const char* label;
+        std::string rows;
+        float expected;
+    };
+
+    // The MMR row replaced the Elo row; it wins when a workbook has both.
+    const Case cases[] = {
+        {"MMR row", "<Row><Cell><Data>MMR Range Confidence</Data></Cell><Cell><Data>80.00%</Data></Cell></Row>", 0.80f},
+        {"both rows",
+         "<Row><Cell><Data>Elo Range Confidence</Data></Cell><Cell><Data>90.00%</Data></Cell></Row>"
+         "<Row><Cell><Data>MMR Range Confidence</Data></Cell><Cell><Data>99.00%</Data></Cell></Row>",
+         0.99f},
+        {"neither row", "", 0.95f},
+    };
+
+    for (const Case& testCase : cases) {
+        SCOPED_TRACE(testCase.label);
+        {
+            std::ofstream out(path);
+            out <<
+                R"(<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Worksheet ss:Name="Summary"><Table><Row><Cell><Data>Field</Data></Cell><Cell><Data>Value</Data></Cell></Row>)"
+                << testCase.rows << R"(</Table></Worksheet>
+<Worksheet ss:Name="Models"><Table><Row><Cell><Data>Model Index</Data></Cell><Cell><Data>Display Name</Data></Cell></Row>
+<Row><Cell><Data>0</Data></Cell><Cell><Data>A</Data></Cell></Row>
+<Row><Cell><Data>1</Data></Cell><Cell><Data>B</Data></Cell></Row></Table></Worksheet></Workbook>)";
+        }
+
+        QString error;
+        const ModelBenchmarkLibraryImport imported = ModelBenchmarkLibrary::ReadExcelExport(path, &error);
+        ASSERT_TRUE(error.isEmpty());
+        ASSERT_FLOAT_EQ(imported.result.mmrRangeConfidence, testCase.expected);
     }
 }
 
@@ -816,7 +1043,7 @@ TEST(ModelBenchmarkLibrary, ImportsExistingExcelXmlShape)
 <Worksheet ss:Name="Summary"><Table>
 <Row><Cell><Data>Field</Data></Cell><Cell><Data>Value</Data></Cell></Row>
 <Row><Cell><Data>Run Seed</Data></Cell><Cell><Data>42</Data></Cell></Row>
-<Row><Cell><Data>Elo Range Confidence</Data></Cell><Cell><Data>95.00%</Data></Cell></Row>
+<Row><Cell><Data>Elo Range Confidence</Data></Cell><Cell><Data>90.00%</Data></Cell></Row>
 </Table></Worksheet>
 <Worksheet ss:Name="Models"><Table>
 <Row><Cell><Data>Model Index</Data></Cell><Cell><Data>Display Name</Data></Cell><Cell><Data>Version ID</Data></Cell><Cell><Data>Checkpoint Path</Data></Cell></Row>
@@ -838,6 +1065,7 @@ TEST(ModelBenchmarkLibrary, ImportsExistingExcelXmlShape)
     ASSERT_EQ(imported.result.games[0].mode, 1);
     ASSERT_EQ(imported.result.games[0].winner, 0);
     ASSERT_EQ(imported.result.seed, uint64_t(42));
+    EXPECT_FLOAT_EQ(imported.result.mmrRangeConfidence, 0.90f);
     ASSERT_EQ(imported.result.rocketSimVersions, std::set<int>({ 2 }));
     ASSERT_FALSE(imported.result.statTotalsComplete);
     ASSERT_FALSE(imported.warnings.isEmpty());
@@ -1284,6 +1512,253 @@ TEST(ModelBenchmarkLibrary, MixedHistoryPreservesExactEnvironmentCoverage)
     ASSERT_EQ(ModelBenchmarkRocketSimVersionsText({3}), "v3");
 }
 
+TEST(ModelBenchmarkLibrary, OnlySimulatorsAndSettingsMakeEnvironmentsMixed) {
+    // An identity names the ball predictor of every model in its run.
+    const auto environment = [](const char* revision, const std::vector<std::pair<QString, int>>& predictors) {
+        QJsonObject profiles;
+        for (const auto& [checkpoint, engine] : predictors)
+            profiles[checkpoint] = QJsonObject{{"engine", engine}};
+
+        const QJsonObject identity = {{"engineRevision", revision}, {"savedPredictionProfiles", profiles}};
+        ModelBenchmarkLibraryEnvironment result;
+        result.provenance.rocketSimVersions = {3};
+        result.provenance.evaluationIdentity = QJsonDocument(identity).toJson(QJsonDocument::Compact).toStdString();
+
+        return result;
+    };
+
+    struct Case {
+        const char* label;
+        ModelBenchmarkLibraryEnvironment second;
+        bool isMixed;
+
+        /** The checkpoint of each compared model. */
+        std::vector<QString> checkpoints = {"a", "b"};
+    };
+
+    const ModelBenchmarkLibraryEnvironment first = environment("r1", {{"a", 2}, {"b", 3}});
+    ModelBenchmarkLibraryEnvironment unrecorded;
+    unrecorded.provenance.rocketSimVersions = {3};
+
+    const Case cases[] = {
+        {"another opponent", environment("r1", {{"a", 2}, {"c", 3}}), false},
+        {"no shared model", environment("r1", {{"c", 3}, {"d", 3}}), false},
+        {"another predictor for one model", environment("r1", {{"a", 3}, {"b", 3}}), true},
+        {"another agent setup of one checkpoint", environment("r1", {{"a", 3}, {"b", 3}}), false, {"a", "a", "b"}},
+        {"two setups in one run", environment("r1", {{"a#benchmark-model-0", 2}, {"a#benchmark-model-1", 3}}), false},
+        {"another simulator build", environment("r2", {{"a", 2}, {"b", 3}}), true},
+        {"unrecorded settings", unrecorded, true},
+    };
+
+    for (const Case& testCase : cases) {
+        SCOPED_TRACE(testCase.label);
+        ModelBenchmarkLibraryAggregate aggregate;
+        aggregate.environments = {{"first", first}, {"second", testCase.second}};
+
+        for (const QString& checkpoint : testCase.checkpoints) {
+            aggregate.models.emplace_back();
+            aggregate.models.back().checkpointPath = checkpoint;
+        }
+
+        EXPECT_EQ(ModelBenchmarkHasMixedEnvironments(aggregate), testCase.isMixed);
+    }
+}
+
+TEST(ModelBenchmarkLibrary, OneCheckpointsSetupsAreNotSnapshotsOfEachOther) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ModelBenchmarkLibrary library;
+    QString error;
+    ASSERT_TRUE(library.Open(directory.filePath("setups.sqlite").toStdString(), &error));
+
+    const ModelBenchmarkLibraryModel trained = SavedModel("A", "a", "weights");
+    const ModelBenchmarkLibraryModel current = SavedModel("A (Current setup)", "a", "weights-setup-0123456789abcdef");
+    const ModelBenchmarkLibraryModel opponent = SavedModel("B", "b", "b");
+    ModelBenchmarkResult run;
+    run.modelNames = {"A", "B"};
+    run.games = {ScoredGame(0, 1)};
+    ASSERT_TRUE(library.SaveRun("trained", run, {trained, opponent}, {}, &error));
+
+    EXPECT_TRUE(library.FindConflicts({current}, &error).empty());
+    ASSERT_TRUE(library.SaveRun("current", run, {current, opponent}, {}, &error));
+    EXPECT_EQ(library.ListModels(&error).size(), size_t(3));
+    EXPECT_TRUE(library.FindConflicts({trained}, &error).empty());
+
+    // Two setups' labels differ although the checkpoint is the same.
+    const QString anotherSetup = "weights-setup-fedcba9876543210";
+    EXPECT_NE(ModelBenchmarkShortFingerprint(current.fingerprint), ModelBenchmarkShortFingerprint(anotherSetup));
+    EXPECT_EQ(ModelBenchmarkShortFingerprint(trained.fingerprint), trained.fingerprint);
+
+    const std::vector<ModelBenchmarkLibraryConflict> conflicts = library.FindConflicts({SavedModel("A", "a", "new weights")}, &error);
+    ASSERT_EQ(conflicts.size(), size_t(1));
+    EXPECT_EQ(conflicts[0].existing.size(), size_t(2));
+}
+
+TEST(ModelBenchmarkLibrary, ImportsAddOnlyTheGamesALibraryLacks) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const fs::path folder(directory.path().toStdString());
+    const float confidence = 0.95f;
+    QString error;
+
+    ModelBenchmarkLibrary source;
+    ASSERT_TRUE(source.Open(folder / "source.sqlite", &error));
+    const ModelBenchmarkLibraryModel a = SavedModel("A", "a", "a"), b = SavedModel("B", "b", "b"), c = SavedModel("C", "c", "c");
+
+    ModelBenchmarkStatTotals totals;
+    totals.goals = 2;
+    totals.gameTimeSum = totals.playerTimeSum = 40;
+    totals.stepSamples = totals.playerSamples = 100;
+
+    // Both runs number their games from 1, and the first is long enough to need more than one workbook cell for its details.
+    const std::string longText(40'000, 'x');
+    ModelBenchmarkResult run;
+    run.modelNames = {"A", "B", "C"};
+    run.rocketSimVersions = {3};
+    run.games = {ScoredGame(0, 1), ScoredGame(1, 2), ScoredGame(0, 3)};
+    run.games[2].modelB = run.games[2].orangeModel = 2;
+    run.statTotals = {{0, 1, 1, totals}, {1, 0, 1, totals}, {0, 2, 1, totals}, {2, 0, 1, totals}};
+    run.predictionConfigurationJson = longText;
+    ASSERT_TRUE(source.SaveRun("first", run, {a, b, c}, {}, &error)) << error.toStdString();
+
+    run.modelNames = {"C", "B"};
+    run.games = {ScoredGame(0, 1)};
+    run.statTotals = {{0, 1, 1, totals}, {1, 0, 1, totals}};
+    run.predictionConfigurationJson = "{}";
+    ASSERT_TRUE(source.SaveRun("second", run, {c, b}, {}, &error)) << error.toStdString();
+
+    const auto load = [&](const ModelBenchmarkLibrary& library, const std::vector<QString>& names) {
+        std::vector<ModelBenchmarkLibrarySelection> selection;
+
+        for (const ModelBenchmarkLibraryModel& model : library.ListModels(&error)) {
+            if (std::find(names.begin(), names.end(), model.displayName) != names.end())
+                selection.push_back({model.id, true});
+        }
+
+        return library.LoadAggregate(selection, confidence, &error);
+    };
+    const auto exported = [&](const std::vector<QString>& names, const char* fileName) {
+        const ModelBenchmarkLibraryAggregate aggregate = load(source, names);
+        std::string writeError;
+        EXPECT_TRUE(WriteModelBenchmarkExport(folder / fileName, MakeModelBenchmarkExportInput(aggregate), &writeError)) << writeError;
+
+        const ModelBenchmarkLibraryImport imported = ModelBenchmarkLibrary::ReadExcelExport(folder / fileName, &error);
+        EXPECT_TRUE(error.isEmpty()) << error.toStdString();
+        EXPECT_TRUE(imported.warnings.isEmpty()) << imported.warnings.join("\n").toStdString();
+
+        return imported;
+    };
+
+    const ModelBenchmarkLibraryImport part = exported({"A", "B"}, "part.xml");
+    const ModelBenchmarkLibraryImport all = exported({"A", "B", "C"}, "all.xml");
+    ASSERT_EQ(part.runs.size(), size_t(1));
+    ASSERT_EQ(all.runs.size(), size_t(2));
+    EXPECT_EQ(all.models[0].fingerprint, a.fingerprint);
+
+    ModelBenchmarkLibrary target;
+    ASSERT_TRUE(target.Open(folder / "target.sqlite", &error));
+
+    struct Step {
+        const char* label;
+        const ModelBenchmarkLibraryImport& workbook;
+        qint64 added, known;
+    };
+
+    const Step steps[] = {
+        {"two of the models", part, 2, 0},
+        {"every model", all, 2, 2},
+        {"the same workbook again", all, 0, 4},
+    };
+
+    for (const Step& step : steps) {
+        SCOPED_TRACE(step.label);
+        ModelBenchmarkImportCounts counts;
+        ASSERT_TRUE(target.ImportRuns(step.workbook, {}, counts, &error)) << error.toStdString();
+        EXPECT_EQ(counts.addedGames, step.added);
+        EXPECT_EQ(counts.knownGames, step.known);
+    }
+
+    const ModelBenchmarkLibraryAggregate expected = load(source, {"A", "B", "C"}), actual = load(target, {"A", "B", "C"});
+    EXPECT_EQ(actual.contributingRuns, 2);
+    EXPECT_EQ(actual.result.scoredGames, expected.result.scoredGames);
+    EXPECT_EQ(actual.result.statTotals.size(), expected.result.statTotals.size());
+    ASSERT_EQ(actual.environments.size(), expected.environments.size());
+
+    std::map<std::string, double> expectedRatings;
+    for (const ModelBenchmarkRankingRow& row : expected.result.rankings)
+        expectedRatings[row.modelName] = row.relativeMmr;
+    for (const ModelBenchmarkRankingRow& row : actual.result.rankings)
+        EXPECT_NEAR(row.relativeMmr, expectedRatings.at(row.modelName), 1e-6) << row.modelName;
+
+    for (const ModelBenchmarkLibrarySourceRun& saved : actual.sourceRuns) {
+        const bool isFirst = saved.id == "first";
+        EXPECT_EQ(saved.resultJson.contains(longText.c_str()), isFirst);
+    }
+
+    // The library that a workbook came from has all of its games, too.
+    ModelBenchmarkImportCounts counts;
+    ASSERT_TRUE(source.ImportRuns(all, {}, counts, &error)) << error.toStdString();
+    EXPECT_EQ(counts.addedGames, 0);
+    EXPECT_EQ(counts.knownGames, 4);
+}
+
+TEST(ModelBenchmarkLibrary, ImportsTakeOverTheGamesOfAReplacedModel) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ModelBenchmarkLibrary library;
+    QString error;
+    ASSERT_TRUE(library.Open(directory.filePath("replaced.sqlite").toStdString(), &error));
+
+    ModelBenchmarkLibraryImport workbook;
+    workbook.hasSourceRuns = true;
+    workbook.models = {SavedModel("A", "a", "a"), SavedModel("B", "b", "b"), SavedModel("C", "c", "c")};
+    ModelBenchmarkResult run;
+    run.modelNames = {"A", "B", "C"};
+    run.games = {ScoredGame(0, 1), ScoredGame(1, 2)};
+    run.games[1].modelA = run.games[1].blueModel = run.games[1].winner = 1;
+    run.games[1].modelB = run.games[1].orangeModel = 2;
+    ASSERT_TRUE(library.SaveRun("run", run, workbook.models, {}, &error)) << error.toStdString();
+    workbook.runs = {{"run", "2026-01-01T00:00:00Z", run}};
+
+    // Replacing A leaves its game behind without a model.
+    const std::vector<ModelBenchmarkLibraryModel> saved = library.ListModels(&error);
+    const auto oldA = std::find_if(saved.begin(), saved.end(), [](const auto& model) { return model.fingerprint == "a"; });
+    ASSERT_NE(oldA, saved.end());
+    ModelBenchmarkResult newer;
+    newer.modelNames = {"A", "B"};
+    newer.games = {ScoredGame(0, 1)};
+    ASSERT_TRUE(library.SaveRun("newer", newer, {SavedModel("A", "a", "new a"), workbook.models[1]}, {oldA->id}, &error));
+
+    for (const qint64 missing : {1, 0, 0}) {
+        ModelBenchmarkImportCounts counts;
+        ASSERT_TRUE(library.ImportRuns(workbook, {}, counts, &error)) << error.toStdString();
+        EXPECT_EQ(counts.addedGames, missing);
+        EXPECT_EQ(counts.knownGames, 2 - missing);
+    }
+}
+
+TEST(ModelBenchmarkLibrary, GamesOfALiveBenchmarkAreNotImported) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const fs::path path = fs::path(directory.path().toStdString()) / "live.xml";
+
+    ModelBenchmarkLibraryAggregate live;
+    live.models = {SavedModel("A", "a", "a"), SavedModel("B", "b", "b")};
+    live.result.modelNames = {"A", "B"};
+    live.result.rocketSimVersions = {3};
+    live.result.games = {ScoredGame(0, 1)};
+
+    std::string writeError;
+    ASSERT_TRUE(WriteModelBenchmarkExport(path, MakeModelBenchmarkExportInput(live), &writeError)) << writeError;
+
+    QString error;
+    const ModelBenchmarkLibraryImport imported = ModelBenchmarkLibrary::ReadExcelExport(path, &error);
+    ASSERT_TRUE(error.isEmpty()) << error.toStdString();
+    EXPECT_TRUE(imported.hasSourceRuns);
+    EXPECT_TRUE(imported.runs.empty());
+    EXPECT_FALSE(imported.warnings.isEmpty());
+}
+
 TEST(ModelBenchmarkLibrary, PairEnvironmentIgnoresOtherModels)
 {
     QJsonObject environment{
@@ -1517,6 +1992,9 @@ TEST(ModelBenchmarkLibrary, PersistentFingerprintCacheAndStrictVerification)
     const fs::file_time_type cacheTime = fs::last_write_time(cachePath);
     ASSERT_EQ(first, ModelBenchmarkLibrary::FingerprintCheckpoint(checkpoint, setup, allowCached));
     ASSERT_EQ(cacheTime, fs::last_write_time(cachePath));
+
+    // Linux change time only advances once per kernel tick, so a same-size rewrite in the same tick would keep the cache stamp.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     const fs::file_time_type policyTime = fs::last_write_time(policy);
     std::ofstream(policy) << "other policy";

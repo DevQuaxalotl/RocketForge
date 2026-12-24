@@ -2,7 +2,7 @@
 
 #include "SimulationAnalysisTypes.h"
 
-#include <GigaLearnInfer/Agent.h>
+#include <RocketForgeInference/Agents/Agent.h>
 #include <RLGymCPP/BasicTypes/Action.h>
 
 #include <filesystem>
@@ -10,14 +10,14 @@
 
 namespace RocketForge::SimulationAnalysis
 {
-	/** Builds the wall-dash pair pre-aggregation for the summary JSON. **/
+	/** Builds the wall-dash pair pre-aggregation for the summary JSON. */
 	std::vector<WallDashPairStats> BuildWallDashPairSummary(const std::vector<TraceSample>& samples);
-	/** Builds fixed-length speed-flip sequence pre-aggregations for the summary JSON. **/
+	/** Builds fixed-length speed-flip sequence pre-aggregations for the summary JSON. */
 	std::vector<SequenceStats> BuildSpeedFlipSummary(
 		const std::vector<TraceSample>& samples,
 		int ticksPerAction,
 		int parts);
-	/** Writes the additive summary JSON next to the raw CSV trace. **/
+	/** Writes the additive summary JSON next to the raw CSV trace. */
 	void WriteSummary(
 		const std::filesystem::path& summaryPath,
 		const SimulationAnalysisOptions& options,

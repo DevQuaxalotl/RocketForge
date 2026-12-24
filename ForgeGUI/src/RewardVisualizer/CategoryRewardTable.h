@@ -32,9 +32,9 @@ public:
     int  ChromeHeight() const;
 
     /** Actual rendered height of one table row, in pixels. Falls back to the
-     *  default section size when the table has no rows yet. **/
+     *  default section size when the table has no rows yet. */
     int  RowPixelHeight() const;
-    /** Actual rendered height of the table's horizontal header, in pixels. **/
+    /** Actual rendered height of the table's horizontal header, in pixels. */
     int  HeaderPixelHeight() const;
 
     bool HasPendingOverrides() const { return !_localDesiredOverride.empty(); }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <GigaLearnInfer/Agent.h>
+#include <RocketForgeInference/Agents/Agent.h>
 #include <RLGymCPP/ActionParsers/ActionParser.h>
 #include <RLGymCPP/ObsBuilders/ObsBuilder.h>
 
@@ -14,7 +14,7 @@
 
 namespace RocketForge::ParityProbe
 {
-	/** Mutable context exposed to optional, locally compiled fixture adapters. **/
+	/** Mutable context exposed to optional, locally compiled fixture adapters. */
 	struct FrameHookContext
 	{
 		Agent& agent;
@@ -25,22 +25,22 @@ namespace RocketForge::ParityProbe
 		uint32_t targetCarId;
 	};
 
-	/** Generic extension point for state that cannot be represented by public GameState fields. **/
+	/** Generic extension point for state that cannot be represented by public GameState fields. */
 	class FrameAdapter
 	{
 	public:
 		virtual ~FrameAdapter() = default;
 
-		/** Runs after canonical state linking and before ObsBuilder::Reset(). **/
+		/** Runs after canonical state linking and before ObsBuilder::Reset(). */
 		virtual void BeforeReset(FrameHookContext&) {}
 
-		/** Runs immediately before observation RNG seeding and BuildObsInto(). **/
+		/** Runs immediately before observation RNG seeding and BuildObsInto(). */
 		virtual void BeforeBuildObs(FrameHookContext&) {}
 	};
 
 	using FrameAdapterFactory = std::function<std::unique_ptr<FrameAdapter>()>;
 
-	/** Registry populated by optional adapter translation units at static initialization. **/
+	/** Registry populated by optional adapter translation units at static initialization. */
 	class FrameAdapterRegistry
 	{
 	public:

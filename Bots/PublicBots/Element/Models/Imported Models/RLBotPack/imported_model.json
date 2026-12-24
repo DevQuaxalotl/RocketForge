@@ -24,5 +24,10 @@
     "critic_optim": false,
     "aux_critic_optim": false,
     "running_stats": false
+  },
+  "default_reference_mmr": {
+    "1v1": 710,
+    "2v2": 1150,
+    "3v3": 930
   }
 }

@@ -20,7 +20,7 @@
  * Snapshots are posted to the main thread via SnapshotReady.
  *
  * Must live on the main thread (owned by MainWindow).
- **/
+ */
 class DebugBridge : public QObject, public ForgeDebug::IDebugRenderer
 {
     Q_OBJECT
@@ -29,24 +29,24 @@ public:
     explicit DebugBridge(QObject* parent = nullptr);
 
     /** Initialize _current and all pending atomics from persisted settings.
-        Call from main thread before dispatching RunTraining. **/
+        Call from main thread before dispatching RunTraining. */
     void InitializeFromSettings(const ForgeDebug::DebugSettings& settings);
 
-    /** Render-thread only: returns a newly requested player index once, or -1 when unchanged. **/
+    /** Render-thread only: returns a newly requested player index once, or -1 when unchanged. */
     int TakePendingPlayerIndex();
 
-    /** Current applied settings. Trainer-thread-only read after ApplyPendingSettings(). **/
+    /** Current applied settings. Trainer-thread-only read after ApplyPendingSettings(). */
     const ForgeDebug::DebugSettings& CurrentSettings() const { return _current; }
 
-    /** Returns the game speed atomic for the inference render loop's time scale. **/
+    /** Returns the game speed atomic for the inference render loop's time scale. */
     std::atomic<float>& GameSpeedAtomic() { return _pendingGameSpeed; }
 
     /** Flush game-control pending values (team size, force setter, max time, game speed)
         into _current. Call from trainer thread in onStageCreated before reading
-        CurrentSettings() — these don't need a collector or game state. **/
+        CurrentSettings() — these don't need a collector or game state. */
     void FlushGameControlPending();
 
-    /** IDebugRenderer — trainer thread **/
+    /** IDebugRenderer — trainer thread */
     void ApplyPendingSettings(ForgeDebug::RewardDebugCollector& collector,
                               const RLGC::GameState& gs) override;
     void Render(const ForgeDebug::RewardDebugSnapshot& snapshot) override;

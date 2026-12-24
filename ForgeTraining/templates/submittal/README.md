@@ -71,6 +71,19 @@ It doesn't download any runtime DLLs.
 
 The build and launch layout follows the public [GGLBot bob-gpu branch](https://github.com/SubparN0va/GGLBot/tree/bob-gpu).
 
+## Check the bot before you submit it
+
+Run the built bot with `--check`.
+It needs neither RLBot nor Rocket League:
+
+```bat
+RLBot.exe --check
+```
+
+It plays short simulated matches at each team size, or for each route of a multi-mode bot, prints `check passed`, and exits with 0;
+if the bot can't play, it prints the reason and exits with 1.
+`RLBot.exe --bench` prints how long the bot takes over each decision on this machine.
+
 ## Turn off team batching
 
 Set `hivemind = false` in `rlbot/bot.toml`, and change `--hivemind on` to `--hivemind off` in its run commands.

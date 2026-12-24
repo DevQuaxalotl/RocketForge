@@ -13,6 +13,8 @@ so renaming a reward on a trained model starts all of those over.
 ## Write a reward
 
 Override `GetReward(player, state, isFinal)`.
+A reward must return a finite value:
+a NaN or infinity stops the run with the reward's name, the player and the arena, before it reaches the returns.
 You can also override the following methods:
 
 - `Reset` and `PreStep`, for per-episode or per-step state.
@@ -21,6 +23,9 @@ You can also override the following methods:
   The reward debugger and reward analysis handle the two categories differently.
 - `GetValueRange()`, which returns the expected output range that the reward debugger uses for normalization.
 - `GetDebugLines()`, which returns the 3D lines that the reward debugger draws.
+- `DescribeSettings()`, which returns the constructor settings that change what the reward pays, as text.
+  RocketForge records it with each segment and uses it to notice that a setting changed; without it, such a change goes unnoticed.
+  `RLGC::SettingsText({{"min speed", minSpeed}, {"max speed", maxSpeed}})` writes the text.
 
 Keep the raw output roughly within `[-1, 1]`, and let the weight set the scale.
 That way, you can compare weights across rewards.
@@ -46,14 +51,31 @@ reward = own * (1 - teamSpirit) + agg(teammates) * teamSpirit - agg(opponents) *
 | `agg` | `Mean` or `Max` over a team's players. `Max` suits rewards that only one teammate earns at a time. |
 
 ```cpp
-touchBallZeroSum.opponentScale = 0.5f;
-touchBallZeroSum.teamSpirit = 0.75f;
+touchBallZeroSum.teamSpirit = 0.8f;
+touchBallZeroSum.opponentScale = 1.f;
 
 { new ZeroSumReward(new TouchBallReward(), touchBallZeroSum), rw_touchBall },
 ```
 
-Don't wrap rewards that are already zero-sum by construction.
-For example, `GoalReward` pays the conceding team `concedeScale`.
+Don't wrap rewards that are already zero-sum by construction, or they count twice.
+For example, `GoalReward` pays the conceding team `concedeScale`,
+and `VelocityBallToGoalReward` pays both teams for the same ball, with nearly opposite signs.
+
+A `ZeroSumReward` must be the outermost wrapper, because it needs every player's reward at once.
+A `RewardWrapper` around one stops with an error, unless it overrides `GetAllRewardsInto`.
+
+## Demolished cars
+
+`TouchBallReward` and `VelocityPlayerToBallReward` pay a demolished car 0, since it can't touch the ball or drive toward it.
+Inside a `ZeroSumReward`, a demolished car still gets its share of its teammates' touches and pays its share of the opponents'.
+Team outcomes, such as goals, reach a demolished car too.
+
+## Team spacing
+
+`TeamSpacingPenalty` discourages teammates from crowding each other.
+It pays -1 to a car on top of its nearest teammate, rising to 0 at `minDistance` (1000 uu by default) or farther.
+Demolished cars neither give nor receive it.
+Like other punishments that emit negative values, it takes a positive weight.
 
 ## Multi-part rewards
 
@@ -102,8 +124,43 @@ Rewards fetch a typed slot by tag.
 For the common case of one value per player, use `GetCachedPerPlayer`.
 
 The cache lives on `GameState::userInfo`, and `TrainingStage` owns it.
+A training arena's cache lasts as long as the stage, and a skill test's is freed with its arena.
+Every arena reset makes its values stale, so nothing carries over into the next episode.
+A subclass that keeps its own members clears them in `Reset()`.
 The cache is absent during live RLBot play and offline reward analysis,
 so code that uses the cache must handle a missing cache by computing only the requested player.
+
+## Reachability gating
+
+Reachability gating scales down marked shaping rewards, using the reachability heads' predictions of control and scoring.
+A PPO stage opts in by turning on the heads, which are off by default, and then their gate:
+
+```cpp
+learnerConfig.PPO().useReachability = true;
+learnerConfig.PPO().useReachability->gateEnabled = true;
+```
+
+Mark each eligible shaping component on the stage's reward spec, for example in `GetRewardSpecs()`:
+
+```cpp
+RewardSpec boost(new RLGC::PickupBoostReward(), 4.f);
+boost.reachGated = true;
+```
+
+The multiplier starts at one.
+It can fall as low as 0.2 once both head retrieval accuracy and next-touch agreement have accumulated enough evidence.
+Only a positive weighted contribution from a marked component can be reduced.
+Penalties and unmarked components keep their full value.
+Marking a wrapped or multi-part component selects its resolved output.
+Leave zero-sum or potential-based terms unmarked when their symmetry or telescoping sum matters.
+
+Scalar PPO uses the weight applied during collection.
+Decomposed PPO uses the head's effective weight after the adaptive update,
+and passes the gated raw head values to returns and self-imitation.
+Reward analysis and adaptive-weight sampling still see the raw values.
+Inspect `Reach/Beta`, `Reach/Touch Labels`, `Reach/Touch Pred Agreement`, `Reach/Gate Mult Mean`
+and `Reach/Gated Avg Step Reward` alongside `Rewards/Average Step Reward`.
+A positive `Reach/Mean Reward Removed` measures attenuation in weighted reward units per training row.
 
 ## Adaptive weights
 

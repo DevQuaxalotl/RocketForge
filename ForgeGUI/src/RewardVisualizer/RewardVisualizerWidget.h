@@ -75,9 +75,6 @@ private:
     bool _hasCriticHeadSelection = false;
     ForgeGUI::RewardBoxMetrics _lastCriticMetrics;
 
-    struct HeldValues { float norm, weighted; };
-    std::unordered_map<std::string, HeldValues> _heldEventValues;
-
     ForgeGUI::RewardBoxMetrics _lastContMetrics;
     ForgeGUI::RewardBoxMetrics _lastEvtMetrics;
 

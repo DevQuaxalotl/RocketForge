@@ -1,0 +1,29 @@
+# CMake fills in the two paths and writes the result into the build tree,
+# because catSim's source can live outside this folder (ROCKETFORGE_CATSIM_DIR).
+[package]
+name = "catsim_ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "C interface to catSim for RocketForge's catSim engine"
+
+[workspace]
+
+[lib]
+path = "@_catsim_ffi_source@"
+crate-type = ["staticlib"]
+
+[dependencies]
+catsim = { path = "@_catsim_core_dir@", features = ["flow"] }
+
+# catSim's own release settings, except link-time optimisation, which is off.
+# RocketSim v3's bindings are a second Rust static library in the same programs.
+# The two link together only while both carry the standard library's objects unchanged, which link-time optimisation rewrites.
+[profile.release]
+opt-level = 3
+lto = "off"
+codegen-units = 1
+debug = false
+panic = "unwind"
+incremental = false

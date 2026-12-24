@@ -1,5 +1,7 @@
 #include <RocketSim/GameEventTracker.h>
 
+#include <algorithm>
+
 namespace RocketSim {
 
 static bool GetShooterPasser(
@@ -53,13 +55,16 @@ static bool GetShooterPasser(
 }
 
 void GameEventTracker::Update(Arena* arena) {
-	bool scored = arena->IsBallScored();
-
 	float tickrate = arena->GetTickRate();
 	const BallState ballState = arena->ball->GetState();
 	uint64_t ballUpdateCount = ballState.tickCountSinceUpdate;
 
-	if (ballUpdateCount > _lastBallUpdateCount || !autoStateSetDetection) {
+	// After several ticks since the last update, a ball that crossed the line and came back out still scored.
+	const bool continues = ballUpdateCount > _lastBallUpdateCount;
+	const uint64_t ticksCovered = continues ? std::min(ballUpdateCount - _lastBallUpdateCount, arena->tickCount) : 0;
+	const bool scored = arena->WasBallScoredSince(arena->tickCount - ticksCovered);
+
+	if (continues || !autoStateSetDetection) {
 		// Game is continuing
 		uint64_t deltaTicks = ballUpdateCount - _lastBallUpdateCount;
 		float deltaTime = deltaTicks * arena->tickTime;
@@ -78,7 +83,8 @@ void GameEventTracker::Update(Arena* arena) {
 				if (_goalCallback.func)
 					_goalCallback.func(arena, shooter, passer, _goalCallback.userInfo);
 			}
-		} else {
+		} else if (arena->CanPredictGoals()) {
+			// Shots and saves need a goal prediction, so modes without one, such as Dropshot, only report goals.
 			if (!_ballShot) {
 
 				if (_shotCooldown > 0) {

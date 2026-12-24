@@ -1,9 +1,12 @@
 #include "GameState.h"
+#include "DropshotTileLayout.h"
 #include "../BallPrediction/PredictionContext.h"
 
 #include "../Math.h"
 
 #include <cmath>
+#include <stdexcept>
+#include <string>
 
 using namespace RLGC;
 
@@ -66,6 +69,9 @@ void RLGC::GameState::UpdateFromArena(Arena* arena, const std::vector<Action>& a
 
 	gameMode = arena->gameMode;
 
+	// A state's first update has no earlier tick to look back to.
+	const bool updatedBefore = lastArena == arena;
+
 	lastArena = arena;
 	int tickSkip = RS_MAX(arena->tickCount - lastTickCount, 0);
 	deltaTime = tickSkip * (1 / 120.f);
@@ -75,13 +81,18 @@ void RLGC::GameState::UpdateFromArena(Arena* arena, const std::vector<Action>& a
 
 	players.resize(arena->_cars.size());
 
+	uint64_t lastTouchTick = 0;
 	auto carItr = arena->_cars.begin();
+
 	for (int i = 0; i < players.size(); i++) {
 		auto& player = players[i];
 		player.index = i;
 		player.UpdateFromCar(*carItr, arena->tickCount, tickSkip, actions[i], prev ? &prev->players[i] : NULL);
-		if (player.ballTouchedStep)
+
+		if (player.ballTouchedStep && player.ballHitInfo.tickCountWhenHit >= lastTouchTick) {
+			lastTouchTick = player.ballHitInfo.tickCountWhenHit;
 			lastTouchCarID = player.carId;
+		}
 
 		carItr++;
 	}
@@ -111,11 +122,47 @@ void RLGC::GameState::UpdateFromArena(Arena* arena, const std::vector<Action>& a
 		boostPadTimersInv[i] = stateInv.cooldown;
 	}
 
+	UpdateDropshotTiles(*arena);
+
 	// Update goal scoring
 	// If you don't have a GoalScoreCondition then that's not my problem lmao
-	goalScored = arena->IsBallScored();
+	goalScored = updatedBefore ? arena->WasBallScoredSince(lastTickCount) : arena->IsBallScored();
 
 	lastTickCount = arena->tickCount;
+}
+
+void RLGC::SetDropshotFloor(Arena& arena, const std::vector<uint8_t>& tiles) {
+	if (arena.gameMode != GameMode::DROPSHOT || tiles.size() != DropshotTileLayout::TILE_AMOUNT)
+		return;
+
+	DropshotTilesState floor = arena.GetDropshotTilesState();
+
+	for (int i = 0; i < DropshotTileLayout::TILE_AMOUNT; i++) {
+		const DropshotTileLayout::EngineTile engineTile = DropshotTileLayout::GetEngineTile(i);
+		floor.states[engineTile.team][engineTile.index].damageState = tiles[i];
+	}
+
+	arena.SetDropshotTilesState(floor);
+}
+
+void RLGC::GameState::UpdateDropshotTiles(const Arena& arena) {
+	if (gameMode != GameMode::DROPSHOT) {
+		dropshotTiles.clear();
+		dropshotTilesInv.clear();
+		return;
+	}
+
+	const DropshotTilesState tiles = arena.GetDropshotTilesState();
+	dropshotTiles.resize(DropshotTileLayout::TILE_AMOUNT);
+	dropshotTilesInv.resize(DropshotTileLayout::TILE_AMOUNT);
+
+	for (int i = 0; i < DropshotTileLayout::TILE_AMOUNT; i++) {
+		const DropshotTileLayout::EngineTile engineTile = DropshotTileLayout::GetEngineTile(i);
+		dropshotTiles[i] = tiles.states[engineTile.team][engineTile.index].damageState;
+	}
+
+	for (int i = 0; i < DropshotTileLayout::TILE_AMOUNT; i++)
+		dropshotTilesInv[i] = dropshotTiles[DropshotTileLayout::TILE_AMOUNT - 1 - i];
 }
 
 BallState GameState::GetFutureBallState(const float time) const
@@ -166,6 +213,8 @@ int GameState::GetBoostLocationAmount() const {
 	{
 	case GameMode::HOOPS:
 		return CommonValues::BOOST_LOCATIONS_AMOUNT_HOOPS;
+	case GameMode::DROPSHOT:
+		return 0;
 	default:
 	case GameMode::SOCCAR:
 		return CommonValues::BOOST_LOCATIONS_AMOUNT;
@@ -178,6 +227,8 @@ const Vec* GameState::GetBoostLocations() const {
 	{
 	case GameMode::HOOPS:
 		return CommonValues::BOOST_LOCATIONS_HOOPS;
+	case GameMode::DROPSHOT:
+		return nullptr;
 	default:
 	case GameMode::SOCCAR:
 		return CommonValues::BOOST_LOCATIONS;
@@ -185,50 +236,73 @@ const Vec* GameState::GetBoostLocations() const {
 	}
 }
 
+// GetXWall, GetYWall, GetCeiling and GetGoalPos list every mode, so one without a value throws.
+static std::logic_error MissingFieldValue(GameMode gameMode, const std::string& what) {
+	return std::logic_error("GameState: " + std::string(RocketSim::GAMEMODE_STRS[static_cast<int>(gameMode)]) + " has no " + what);
+}
+
 const float GameState::GetXWall() const {
 	switch (gameMode)
 	{
+	case GameMode::SOCCAR:
+	case GameMode::HEATSEEKER:
+	case GameMode::SNOWDAY:
+		return CommonValues::SIDE_WALL_X;
 	case GameMode::HOOPS:
 		return CommonValues::SIDE_WALL_X_HOOPS;
+	case GameMode::DROPSHOT:
+		return CommonValues::SIDE_WALL_X_DROPSHOT;
 	default:
-	case GameMode::SOCCAR:
-		return CommonValues::SIDE_WALL_X;
-		break;
+		throw MissingFieldValue(gameMode, "side walls");
 	}
 }
 
 const float GameState::GetYWall() const {
 	switch (gameMode)
 	{
+	case GameMode::SOCCAR:
+	case GameMode::HEATSEEKER:
+	case GameMode::SNOWDAY:
+		return CommonValues::BACK_WALL_Y;
 	case GameMode::HOOPS:
 		return CommonValues::BACK_WALL_Y_HOOPS;
+	case GameMode::DROPSHOT:
+		return CommonValues::BACK_WALL_Y_DROPSHOT;
 	default:
-	case GameMode::SOCCAR:
-		return CommonValues::BACK_WALL_Y;
-		break;
+		throw MissingFieldValue(gameMode, "back walls");
 	}
 }
 
 const float GameState::GetCeiling() const {
 	switch (gameMode)
 	{
+	case GameMode::SOCCAR:
+	case GameMode::HEATSEEKER:
+	case GameMode::SNOWDAY:
+		return CommonValues::CEILING_Z;
 	case GameMode::HOOPS:
 		return CommonValues::CEILING_Z_HOOPS;
+	case GameMode::DROPSHOT:
+		return CommonValues::CEILING_Z_DROPSHOT;
 	default:
-	case GameMode::SOCCAR:
-		return CommonValues::CEILING_Z;
-		break;
+		throw MissingFieldValue(gameMode, "ceiling");
 	}
 }
 
 const Vec GameState::GetGoalPos(const RocketSim::Team team) const {
+	const bool blue = team == RocketSim::Team::BLUE;
+
 	switch (gameMode)
 	{
-	case GameMode::HOOPS:
-		return team == RocketSim::Team::BLUE ? CommonValues::BLUE_GOAL_CENTER_HOOPS : CommonValues::ORANGE_GOAL_CENTER_HOOPS;
-	default:
 	case GameMode::SOCCAR:
-		return team == RocketSim::Team::BLUE ? CommonValues::BLUE_GOAL_CENTER : CommonValues::ORANGE_GOAL_CENTER;
-		break;
+	case GameMode::HEATSEEKER:
+	case GameMode::SNOWDAY:
+		return blue ? CommonValues::BLUE_GOAL_CENTER : CommonValues::ORANGE_GOAL_CENTER;
+	case GameMode::HOOPS:
+		return blue ? CommonValues::BLUE_GOAL_CENTER_HOOPS : CommonValues::ORANGE_GOAL_CENTER_HOOPS;
+	case GameMode::DROPSHOT:
+		throw MissingFieldValue(gameMode, "goal position: the ball scores by falling through broken floor tiles");
+	default:
+		throw MissingFieldValue(gameMode, "goals");
 	}
 }

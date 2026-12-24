@@ -3,9 +3,10 @@
 #include "PublicBotActions.h"
 #include "PublicBotObs.h"
 
-#include <GigaLearnInfer/AgentComponentRegistry.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/Models.h>
+#include <RocketForgeInference/Agents/AgentComponentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Networks/Model.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 
 #include "ScriptedPolicyModel.h"
 
@@ -68,19 +69,17 @@ NectoAgent::NectoAgent()
 #endif
 }
 
-void NectoAgent::MakeInferenceModels(
-	int obsSize,
-	int numActions,
-	const c10::Device& device,
-	GGL::ModelSet& outModels) const
-{
-	outModels.Add(new GGL::ScriptedPolicyModel(
+std::unique_ptr<RocketForge::NetworkSet> NectoAgent::MakeInferenceNetworks(int obsSize, int numActions, const c10::Device& device) const {
+	auto policy = std::make_unique<RocketForge::ScriptedPolicyModel>(
 		"necto-model.pt",
 		obsSize,
 		numActions,
 		device,
-		GGL::ScriptedPolicyInput::PackedAttention,
-		ATTENTION_ENTITY_COUNT));
+		RocketForge::ScriptedPolicyInput::PackedAttention,
+		ATTENTION_ENTITY_COUNT
+	);
+
+	return std::make_unique<RocketForge::NetworkSet>(nullptr, std::move(policy));
 }
 
 NextoAgent::NextoAgent()
@@ -95,19 +94,17 @@ NextoAgent::NextoAgent()
 #endif
 }
 
-void NextoAgent::MakeInferenceModels(
-	int obsSize,
-	int numActions,
-	const c10::Device& device,
-	GGL::ModelSet& outModels) const
-{
-	outModels.Add(new GGL::ScriptedPolicyModel(
+std::unique_ptr<RocketForge::NetworkSet> NextoAgent::MakeInferenceNetworks(int obsSize, int numActions, const c10::Device& device) const {
+	auto policy = std::make_unique<RocketForge::ScriptedPolicyModel>(
 		"nexto-model.pt",
 		obsSize,
 		numActions,
 		device,
-		GGL::ScriptedPolicyInput::PackedAttention,
-		ATTENTION_ENTITY_COUNT));
+		RocketForge::ScriptedPolicyInput::PackedAttention,
+		ATTENTION_ENTITY_COUNT
+	);
+
+	return std::make_unique<RocketForge::NetworkSet>(nullptr, std::move(policy));
 }
 
 ElementAgent::ElementAgent()
@@ -122,16 +119,13 @@ ElementAgent::ElementAgent()
 #endif
 }
 
-void ElementAgent::MakeInferenceModels(
-	int obsSize,
-	int numActions,
-	const c10::Device& device,
-	GGL::ModelSet& outModels) const
-{
-	outModels.Add(new GGL::ScriptedPolicyModel(
+std::unique_ptr<RocketForge::NetworkSet> ElementAgent::MakeInferenceNetworks(int obsSize, int numActions, const c10::Device& device) const {
+	auto policy = std::make_unique<RocketForge::ScriptedPolicyModel>(
 		"element-model.pt",
 		obsSize,
 		numActions,
 		device,
-		GGL::ScriptedPolicyInput::Flat));
+		RocketForge::ScriptedPolicyInput::Flat
+	);
+	return std::make_unique<RocketForge::NetworkSet>(nullptr, std::move(policy));
 }

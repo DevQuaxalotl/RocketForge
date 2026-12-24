@@ -19,15 +19,26 @@ struct CliOptionSpec {
 
 	/** Arguments that aren't options, such as the subject of `list <subject>`. */
 	size_t maxPositionals = 0;
+
+	/** Options that take a value and may be repeated: "--route a --route b". */
+	std::vector<std::string> multiValueOptions;
 };
 
 /** One command's parsed arguments (everything after the command name). */
 class CliArgs {
 public:
-	/** Throws CliUsageError for an unknown or repeated option, a missing or empty value, or too many positionals. */
+	/**
+	 * Parses command-line tokens against spec.
+	 * Throws CliUsageError for an unknown option, a repeated single-value option or switch,
+	 * a missing or empty value, or too many positionals.
+	 */
 	static CliArgs Parse(const std::vector<std::string>& args, const CliOptionSpec& spec);
 
 	std::optional<std::string> Get(const std::string& option) const;
+
+	/** Returns every value passed to a repeatable option in command-line order. */
+	std::vector<std::string> GetAll(const std::string& option) const;
+
 	bool Has(const std::string& switchName) const;
 
 	/** Throws CliUsageError when the value isn't a non-negative whole number. */
@@ -40,6 +51,7 @@ public:
 
 private:
 	std::map<std::string, std::string> _values;
+	std::map<std::string, std::vector<std::string>> _multiValues;
 	std::set<std::string> _switches;
 	std::vector<std::string> _positionals;
 };

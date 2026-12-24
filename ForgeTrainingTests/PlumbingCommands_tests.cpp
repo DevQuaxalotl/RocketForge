@@ -5,11 +5,12 @@
 #include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "Storage/BuildStorage.h"
+#include "Storage/SettingsFileLock.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <filesystem>
 #include <fstream>
@@ -80,7 +81,7 @@ namespace {
 		const fs::path modelsRoot = RocketForgeTests::TestTempDir(label) / "Agent" / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(PLUMBING_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(PLUMBING_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = PLUMBING_AGENT;
 			agent->modelPath = modelsRoot;
@@ -97,7 +98,7 @@ namespace {
 	{
 		ForgeSettings settings = MakeDefaultForgeSettings(PLUMBING_AGENT, PLUMBING_STAGE);
 		settings.buildName = PLUMBING_BUILD;
-		ASSERT_TRUE(GGL::JsonSaveToFile(settings, path));
+		ASSERT_TRUE(RocketForge::JsonSaveToFile(settings, path));
 	}
 
 	std::vector<std::string> SplitLines(const std::string& text)
@@ -178,14 +179,16 @@ TEST(PlumbingCommands, RejectsInvalidArgumentsAsUsageErrors)
 	};
 
 	const Case cases[] = {
-		{ "merge-segment-ids without --from", { "merge-segment-ids", "--agent", PLUMBING_AGENT } },
-		{ "both manifest scopes", { "sync-manifest", "--agent", PLUMBING_AGENT, "--metadata-only", "--temp-checkpoints" } },
-		{ "positional agent", { "models-path", PLUMBING_AGENT } },
-		{ "build-info --file missing", { "build-info", "--agent", PLUMBING_AGENT, "--file", missing } },
-		{ "sync-manifest --file missing", { "sync-manifest", "--agent", PLUMBING_AGENT, "--file", missing } },
-		{ "sync-manifest --build --file missing", { "sync-manifest", "--agent", PLUMBING_AGENT, "--build", PLUMBING_BUILD, "--file", missing } },
-		{ "merge-segment-ids --from missing", { "merge-segment-ids", "--agent", PLUMBING_AGENT, "--from", missing } },
-		{ "merge-segment-ids --file missing", { "merge-segment-ids", "--agent", PLUMBING_AGENT, "--file", missing, "--from", existing } },
+		{"merge-segment-ids without --from", {"merge-segment-ids", "--agent", PLUMBING_AGENT}},
+		{"both manifest scopes", {"sync-manifest", "--agent", PLUMBING_AGENT, "--metadata-only", "--temp-checkpoints"}},
+		{"autosaves beside another scope", {"sync-manifest", "--agent", PLUMBING_AGENT, "--metadata-only", "--unsaved-autosaves"}},
+		{"positional agent", {"models-path", PLUMBING_AGENT}},
+		{"build-info --file missing", {"build-info", "--agent", PLUMBING_AGENT, "--file", missing}},
+		{"sync-manifest --file missing", {"sync-manifest", "--agent", PLUMBING_AGENT, "--file", missing}},
+		{"sync-manifest --build --file missing", {"sync-manifest", "--agent", PLUMBING_AGENT, "--build", PLUMBING_BUILD, "--file", missing}
+		},
+		{"merge-segment-ids --from missing", {"merge-segment-ids", "--agent", PLUMBING_AGENT, "--from", missing}},
+		{"merge-segment-ids --file missing", {"merge-segment-ids", "--agent", PLUMBING_AGENT, "--file", missing, "--from", existing}},
 	};
 
 	for (const Case& testCase : cases) {
@@ -229,11 +232,11 @@ TEST(PlumbingCommands, MergeSegmentIdsRewritesTheLocalFileOnlyWhenSomethingChang
 	remote.buildName = PLUMBING_BUILD;
 	remote.stages[0].createdSegmentId = "v1.3";
 	const fs::path remotePath = localPath.parent_path() / "remote_settings.json";
-	ASSERT_TRUE(GGL::JsonSaveToFile(remote, remotePath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(remote, remotePath));
 
 	const CliRun adopted = RunCliWith({ "merge-segment-ids", "--agent", PLUMBING_AGENT, "--from", remotePath.string() });
 	ASSERT_EQ(adopted.exitCode, 0) << adopted.err;
-	EXPECT_EQ(adopted.out, "Adopted 1 recorded segment id(s) into " + localPath.string() + "\n");
+	EXPECT_EQ(adopted.out.rfind("Adopted 1 recorded progress change(s) into " + localPath.string() + "\n", 0), 0u) << adopted.out;
 
 	const ForgeSettingsLoadResult merged = LoadForgeSettings(localPath);
 	ASSERT_TRUE(merged.ok);
@@ -243,8 +246,68 @@ TEST(PlumbingCommands, MergeSegmentIdsRewritesTheLocalFileOnlyWhenSomethingChang
 
 	const CliRun unchanged = RunCliWith({ "merge-segment-ids", "--agent", PLUMBING_AGENT, "--from", remotePath.string() });
 	ASSERT_EQ(unchanged.exitCode, 0) << unchanged.err;
-	EXPECT_EQ(unchanged.out, "Adopted 0 recorded segment id(s) into " + localPath.string() + "\n");
+	EXPECT_EQ(unchanged.out, "Adopted 0 recorded progress change(s) into " + localPath.string() + "\n");
 	EXPECT_EQ(fs::last_write_time(localPath), writtenAt);
+}
+
+TEST(PlumbingCommands, MergeSegmentIdsRemembersTheLastSync) {
+	const fs::path localPath = RegisterPlumbingAgent("PlumbingMergeSynced");
+	SavePlumbingSettings(localPath);
+
+	ForgeSettings remote = MakeDefaultForgeSettings(PLUMBING_AGENT, PLUMBING_STAGE);
+	remote.buildName = PLUMBING_BUILD;
+	remote.stages[0].createdSegmentId = "v1.03";
+	const fs::path remotePath = localPath.parent_path() / "remote_settings.json";
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(remote, remotePath));
+
+	const std::vector<std::string> merge = {"merge-segment-ids", "--agent", PLUMBING_AGENT, "--from", remotePath.string()};
+	const CliRun adopted = RunCliWith(merge);
+	ASSERT_EQ(adopted.exitCode, 0) << adopted.err;
+	EXPECT_NE(adopted.out.find("Not on this machine yet: v1.03."), std::string::npos) << adopted.out;
+	EXPECT_EQ(LoadForgeSettings(localPath).value.stages[0].createdSegmentId, "v1.03");
+
+	// Progress reset here after the sync stays reset, because the remote recorded nothing new.
+	SavePlumbingSettings(localPath);
+	ASSERT_EQ(RunCliWith(merge).exitCode, 0);
+	EXPECT_TRUE(LoadForgeSettings(localPath).value.stages[0].createdSegmentId.empty());
+}
+
+TEST(PlumbingCommands, MergeSegmentIdsMarksACopySyncedWithoutAdopting) {
+	const fs::path localPath = RegisterPlumbingAgent("PlumbingMergeMark");
+	SavePlumbingSettings(localPath);
+
+	ForgeSettings remote = MakeDefaultForgeSettings(PLUMBING_AGENT, PLUMBING_STAGE);
+	remote.buildName = PLUMBING_BUILD;
+	remote.stages[0].createdSegmentId = "v1.03";
+	const fs::path remotePath = localPath.parent_path() / "remote_settings.json";
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(remote, remotePath));
+
+	std::vector<std::string> args = {"merge-segment-ids", "--agent", PLUMBING_AGENT, "--from", remotePath.string(), "--mark-synced"};
+	const CliRun marked = RunCliWith(args);
+	ASSERT_EQ(marked.exitCode, 0) << marked.err;
+	EXPECT_TRUE(marked.out.empty()) << marked.out;
+
+	args.pop_back();
+	ASSERT_EQ(RunCliWith(args).exitCode, 0);
+	EXPECT_TRUE(LoadForgeSettings(localPath).value.stages[0].createdSegmentId.empty());
+}
+
+TEST(PlumbingCommands, MergeSegmentIdsRefusesAFileARunHolds) {
+	const fs::path localPath = RegisterPlumbingAgent("PlumbingMergeLocked");
+	SavePlumbingSettings(localPath);
+
+	ForgeSettings remote = MakeDefaultForgeSettings(PLUMBING_AGENT, PLUMBING_STAGE);
+	remote.buildName = PLUMBING_BUILD;
+	remote.stages[0].createdSegmentId = "v1.03";
+	const fs::path remotePath = localPath.parent_path() / "remote_settings.json";
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(remote, remotePath));
+
+	const SettingsFileLock run(localPath);
+	const CliRun refused = RunCliWith({"merge-segment-ids", "--agent", PLUMBING_AGENT, "--from", remotePath.string()});
+
+	EXPECT_EQ(refused.exitCode, 1);
+	EXPECT_NE(refused.err.find("in use by a training run"), std::string::npos) << refused.err;
+	EXPECT_TRUE(LoadForgeSettings(localPath).value.stages[0].createdSegmentId.empty());
 }
 
 TEST(PlumbingCommands, SettingsPathPrintsOnlyThePathOnStdout)
@@ -301,7 +364,7 @@ TEST(PlumbingCommands, SyncManifestReadsAFileAndListsThePreset)
 	remote.buildName = PLUMBING_BUILD;
 	remote.stages[0].createdSegmentId = "v1.07";
 	const fs::path remotePath = GetPresetsFolder(PLUMBING_AGENT).parent_path() / "remote_copy.json";
-	ASSERT_TRUE(GGL::JsonSaveToFile(remote, remotePath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(remote, remotePath));
 
 	const CliRun run = RunCliWith({ "sync-manifest", "--agent", PLUMBING_AGENT, "--preset", "p", "--file", remotePath.string() });
 
@@ -309,6 +372,16 @@ TEST(PlumbingCommands, SyncManifestReadsAFileAndListsThePreset)
 	EXPECT_NE(run.out.find("/presets/p.json\n"), std::string::npos) << run.out;
 	EXPECT_EQ(run.out.find("forge_settings.json"), std::string::npos) << run.out;
 	EXPECT_NE(run.out.find("/segments/v1.07_*/**"), std::string::npos) << run.out;
+}
+
+TEST(PlumbingCommands, SyncManifestCanLeaveTheSettingsFileOut) {
+	SavePlumbingSettings(RegisterPlumbingAgent("PlumbingManifestNoSettings"));
+
+	const CliRun run = RunCliWith({"sync-manifest", "--agent", PLUMBING_AGENT, "--no-settings"});
+
+	ASSERT_EQ(run.exitCode, 0) << run.err;
+	EXPECT_EQ(run.out.find("forge_settings.json"), std::string::npos) << run.out;
+	EXPECT_NE(run.out.find("/builds.json\n"), std::string::npos) << run.out;
 }
 
 TEST(PlumbingCommands, SyncManifestWithAFileNamesAPresetThatIsNotLocal)
@@ -348,17 +421,17 @@ TEST(PlumbingCommands, MergeSegmentIdsUpdatesAPresetFile)
 	local.paramTest = ParamTestSettings{};
 	local.paramTest->chain = { stage };
 	local.paramTest->arms = { arm };
-	ASSERT_TRUE(GGL::JsonSaveToFile(local, presetPath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(local, presetPath));
 
 	ForgeSettings remote = local;
 	remote.paramTest->arms[0].segmentIds = { "v1.00" };
 	remote.paramTest->arms[0].skipped = true;
 	const fs::path remotePath = presetPath.parent_path().parent_path() / "remote_p.json";
-	ASSERT_TRUE(GGL::JsonSaveToFile(remote, remotePath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(remote, remotePath));
 
 	const CliRun run = RunCliWith({ "merge-segment-ids", "--agent", PLUMBING_AGENT, "--preset", "p", "--from", remotePath.string() });
 	ASSERT_EQ(run.exitCode, 0) << run.err;
-	EXPECT_EQ(run.out, "Adopted 2 recorded segment id(s) into " + presetPath.string() + "\n");
+	EXPECT_EQ(run.out.rfind("Adopted 2 recorded progress change(s) into " + presetPath.string() + "\n", 0), 0u) << run.out;
 
 	const ForgeSettingsLoadResult merged = LoadForgeSettings(presetPath);
 	ASSERT_TRUE(merged.ok);

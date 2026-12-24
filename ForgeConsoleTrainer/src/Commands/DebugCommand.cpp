@@ -138,8 +138,8 @@ namespace {
 		const ForgeDebugSettingsLoadResult loaded = LoadForgeDebugSettings(path);
 		if (!loaded.ok) {
 			string message = "could not load " + path.string();
-			for (const string& error : loaded.errors)
-				message += "\n  " + error;
+			for (const JsonError& error : loaded.errors)
+				message += "\n  " + error.ToString();
 			throw CliRuntimeError(message);
 		}
 
@@ -160,7 +160,7 @@ namespace {
 
 		const bool includeInactive = true;
 		vector<string> segmentIds;
-		for (const GGL::SegmentVersionSummary& segment : ListBuildVersions(agentName, selection.buildName, {}, includeInactive))
+		for (const RocketForge::SegmentVersionSummary& segment : ListBuildVersions(agentName, selection.buildName, {}, includeInactive))
 			segmentIds.push_back(segment.id);
 
 		const string listCommand = "list segments --agent " + agentName + " --build " + selection.buildName;

@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <GigaLearnCPP/PPO/PerModeCriticStats.h>
+#include <RocketForgeLearner/Critic/PerModeCriticStats.h>
 
 #include <bit>
 #include <cmath>
@@ -39,8 +39,15 @@ namespace {
 		return batch;
 	}
 
-	std::vector<GGL::ValueHeadStats> ComputeStats(const HeadStatsBatch& batch) {
-		return GGL::ComputeValueHeadStats(batch.valPreds, batch.targets, batch.presence, batch.sampleWeights, batch.sigmas, batch.playerCounts);
+	std::vector<RocketForge::ValueHeadStats> ComputeStats(const HeadStatsBatch& batch) {
+		return RocketForge::ComputeValueHeadStats(
+			batch.valPreds,
+			batch.targets,
+			batch.presence,
+			batch.sampleWeights,
+			batch.sigmas,
+			batch.playerCounts
+		);
 	}
 
 	uint32_t FloatBits(float value) {
@@ -60,12 +67,12 @@ TEST(PerModeCriticStats, SplitsByEvenPlayerCount) {
 	torch::Tensor returns   = torch::tensor(std::vector<float>{ -1.f, 1.f, 1.f,   4.f, 4.f, -4.f,  9.f });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 2, 2, 2,  4, 4, 4,  3 });
 
-	std::vector<GGL::ModeCriticStats> stats =
-		GGL::ComputePerModeCriticStats(valPreds, targets, advantages, returns, playerCounts);
+	std::vector<RocketForge::ModeCriticStats> stats =
+		RocketForge::ComputePerModeCriticStats(valPreds, targets, advantages, returns, playerCounts);
 
 	ASSERT_EQ(stats.size(), (size_t)2);
-	const GGL::ModeCriticStats& oneVOne = stats[0];
-	const GGL::ModeCriticStats& twoVTwo = stats[1];
+	const RocketForge::ModeCriticStats& oneVOne = stats[0];
+	const RocketForge::ModeCriticStats& twoVTwo = stats[1];
 
 	ASSERT_EQ(oneVOne.playerCount, 2);
 	ASSERT_EQ(oneVOne.sampleCount, (int64_t)3);
@@ -89,7 +96,7 @@ TEST(PerModeCriticStats, ExplainedVarianceOfAMeanPredictorIsZero) {
 	torch::Tensor zeros = torch::zeros({ 3 });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 6, 6, 6 });
 
-	std::vector<GGL::ModeCriticStats> stats = GGL::ComputePerModeCriticStats(valPreds, targets, zeros, zeros, playerCounts);
+	std::vector<RocketForge::ModeCriticStats> stats = RocketForge::ComputePerModeCriticStats(valPreds, targets, zeros, zeros, playerCounts);
 
 	ASSERT_EQ(stats.size(), (size_t)1);
 	ASSERT_EQ(stats[0].playerCount, 6);
@@ -102,8 +109,9 @@ TEST(PerModeCriticStats, SkipsExplainedVarianceWithoutTargetVariance) {
 	torch::Tensor fourPlayers = torch::tensor(std::vector<int8_t>{ 4, 4, 4, 4 });
 	torch::Tensor onePlayerPair = torch::tensor(std::vector<int8_t>{ 2 });
 
-	ASSERT_FALSE(GGL::ComputePerModeCriticStats(constant, constant, constant, constant, fourPlayers)[0].explainedVariance.has_value());
-	ASSERT_FALSE(GGL::ComputePerModeCriticStats(single, single, single, single, onePlayerPair)[0].explainedVariance.has_value());
+	ASSERT_FALSE(RocketForge::ComputePerModeCriticStats(constant, constant, constant, constant, fourPlayers)[0].explainedVariance.has_value(
+	));
+	ASSERT_FALSE(RocketForge::ComputePerModeCriticStats(single, single, single, single, onePlayerPair)[0].explainedVariance.has_value());
 }
 
 TEST(PerModeCriticStats, ValueHeadExplainedVariancePerMode) {
@@ -122,8 +130,8 @@ TEST(PerModeCriticStats, ValueHeadExplainedVariancePerMode) {
 	torch::Tensor sigmas = torch::tensor(std::vector<float>{ 1.f, 1.f });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 2, 2, 2, 4, 4, 4 });
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
 
 	ASSERT_EQ(stats.size(), (size_t)2);
 	ASSERT_EQ(stats[0].modes.size(), (size_t)2);
@@ -144,8 +152,8 @@ TEST(PerModeCriticStats, ValueHeadContributionShare) {
 	torch::Tensor sigmas = torch::tensor(std::vector<float>{ 1.f, 4.f });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 2, 2 });
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(zeros, zeros, presence, sampleWeights, sigmas, playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(zeros, zeros, presence, sampleWeights, sigmas, playerCounts);
 
 	ASSERT_TRUE(Near(stats[0].contributionShare, 1.f / 3.f));
 	ASSERT_TRUE(Near(stats[1].contributionShare, 2.f / 3.f));
@@ -163,8 +171,8 @@ TEST(PerModeCriticStats, ValueHeadDetailedStats) {
 	torch::Tensor sigmas = torch::tensor(std::vector<float>{ 2.f, 1.f });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 2, 2, 4, 4 });
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
 
 	// Head 0 errors 1, 0, 0, 2 over σ = 2; head 1 errors 2, 0, 0 over its three present cells.
 	ASSERT_TRUE(Near(stats[0].normalizedLoss, (0.25f + 1.f) / 4.f));
@@ -187,8 +195,8 @@ TEST(PerModeCriticStats, ValueHeadAbsentInModeHasNoTargetStd) {
 	torch::Tensor presence = torch::zeros({ 2, 1 });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 2, 2 });
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(values, values, presence, presence, torch::ones({ 1 }), playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(values, values, presence, presence, torch::ones({1}), playerCounts);
 
 	ASSERT_FALSE(stats[0].modes[0].targetStd.has_value());
 	ASSERT_EQ(stats[0].modes[0].contributionShare, 0.f);
@@ -256,12 +264,12 @@ TEST(PerModeCriticStats, ValueHeadStatsMatchesNaiveReferenceOnRandomBatch) {
 	for (const double contribution : headContribution)
 		totalContribution += contribution;
 
-	const std::vector<GGL::ValueHeadStats> stats = ComputeStats(batch);
+	const std::vector<RocketForge::ValueHeadStats> stats = ComputeStats(batch);
 	ASSERT_EQ(stats.size(), (size_t)numHeads);
 
 	for (int64_t headIdx = 0; headIdx < numHeads; headIdx++) {
 		SCOPED_TRACE("head " + std::to_string(headIdx));
-		const GGL::ValueHeadStats& headStats = stats[headIdx];
+		const RocketForge::ValueHeadStats& headStats = stats[headIdx];
 
 		const double expectedShare = headContribution[headIdx] / totalContribution;
 		ASSERT_NEAR(headStats.contributionShare, expectedShare, RelativeTolerance(expectedShare));
@@ -274,7 +282,7 @@ TEST(PerModeCriticStats, ValueHeadStatsMatchesNaiveReferenceOnRandomBatch) {
 		for (size_t modeIdx = 0; modeIdx < evenCounts.size(); modeIdx++) {
 			const int64_t playerCount = evenCounts[modeIdx];
 			SCOPED_TRACE("players " + std::to_string(playerCount));
-			const GGL::HeadModeStats& modeStats = headStats.modes[modeIdx];
+			const RocketForge::HeadModeStats& modeStats = headStats.modes[modeIdx];
 			const std::vector<double>& targets = modeTargets[playerCount][headIdx];
 			const std::vector<double>& errors = modeErrors[playerCount][headIdx];
 			ASSERT_EQ(modeStats.playerCount, (int)playerCount);
@@ -311,8 +319,8 @@ TEST(PerModeCriticStats, ValueHeadStatsOddPlayerCountsOnlyAffectWholeBatchStats)
 	torch::Tensor sigmas = torch::tensor(std::vector<float>{ 1.f, 2.f });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 2, 2, 3 });
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
 
 	ASSERT_EQ(stats.size(), (size_t)2);
 
@@ -343,8 +351,8 @@ TEST(PerModeCriticStats, ValueHeadStatsAllOddPlayerCountsHaveNoModes) {
 	torch::Tensor sigmas = torch::tensor(std::vector<float>{ 1.f, 2.f });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 3, 5 });
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(valPreds, targets, presence, sampleWeights, sigmas, playerCounts);
 
 	ASSERT_EQ(stats.size(), (size_t)2);
 	ASSERT_TRUE(stats[0].modes.empty());
@@ -363,8 +371,8 @@ TEST(PerModeCriticStats, ValueHeadStatsConstantTargetsHaveNoExplainedVariance) {
 	torch::Tensor presence = torch::ones({ 3, 1 });
 	torch::Tensor playerCounts = torch::tensor(std::vector<int8_t>{ 4, 4, 4 });
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(valPreds, targets, presence, presence, torch::ones({ 1 }), playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(valPreds, targets, presence, presence, torch::ones({1}), playerCounts);
 
 	ASSERT_EQ(stats[0].modes.size(), (size_t)1);
 	ASSERT_FALSE(stats[0].modes[0].explainedVariance.has_value());
@@ -376,11 +384,11 @@ TEST(PerModeCriticStats, ValueHeadStatsEmptyBatch) {
 	torch::Tensor empty = torch::zeros({ 0, numHeads });
 	torch::Tensor playerCounts = torch::zeros({ 0 }, torch::kInt64);
 
-	std::vector<GGL::ValueHeadStats> stats =
-		GGL::ComputeValueHeadStats(empty, empty, empty, empty, torch::ones({ numHeads }), playerCounts);
+	std::vector<RocketForge::ValueHeadStats> stats =
+		RocketForge::ComputeValueHeadStats(empty, empty, empty, empty, torch::ones({numHeads}), playerCounts);
 
 	ASSERT_EQ(stats.size(), (size_t)numHeads);
-	for (const GGL::ValueHeadStats& headStats : stats) {
+	for (const RocketForge::ValueHeadStats& headStats : stats) {
 		ASSERT_TRUE(headStats.modes.empty());
 		ASSERT_EQ(headStats.contributionShare, 0.f);
 		ASSERT_EQ(headStats.normalizedLoss, 0.f);
@@ -390,8 +398,8 @@ TEST(PerModeCriticStats, ValueHeadStatsEmptyBatch) {
 TEST(PerModeCriticStats, ValueHeadStatsIsDeterministic) {
 	const HeadStatsBatch batch = MakeRandomHeadStatsBatch(2000, 7);
 
-	const std::vector<GGL::ValueHeadStats> first = ComputeStats(batch);
-	const std::vector<GGL::ValueHeadStats> second = ComputeStats(batch);
+	const std::vector<RocketForge::ValueHeadStats> first = ComputeStats(batch);
+	const std::vector<RocketForge::ValueHeadStats> second = ComputeStats(batch);
 
 	ASSERT_EQ(first.size(), second.size());
 	for (size_t headIdx = 0; headIdx < first.size(); headIdx++) {
@@ -400,8 +408,8 @@ TEST(PerModeCriticStats, ValueHeadStatsIsDeterministic) {
 
 		ASSERT_EQ(first[headIdx].modes.size(), second[headIdx].modes.size());
 		for (size_t modeIdx = 0; modeIdx < first[headIdx].modes.size(); modeIdx++) {
-			const GGL::HeadModeStats& a = first[headIdx].modes[modeIdx];
-			const GGL::HeadModeStats& b = second[headIdx].modes[modeIdx];
+			const RocketForge::HeadModeStats& a = first[headIdx].modes[modeIdx];
+			const RocketForge::HeadModeStats& b = second[headIdx].modes[modeIdx];
 			ASSERT_EQ(FloatBits(a.contributionShare), FloatBits(b.contributionShare));
 			ASSERT_TRUE(SameOptionalBits(a.explainedVariance, b.explainedVariance));
 			ASSERT_TRUE(SameOptionalBits(a.targetStd, b.targetStd));

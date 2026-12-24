@@ -23,7 +23,7 @@ enum class SelectionPurpose
 /**
  * Dialog for selecting the exact saved versions or imported models a target
  * agent may train against as static opponents, or measure its skill against as references.
- **/
+ */
 class StaticOpponentSelectionDialog : public QDialog
 {
 	Q_OBJECT

@@ -12,7 +12,10 @@ Usage:
   entity/project/run_id           Full path — used directly.
   https://wandb.ai/...            Run URL — entity/project/run_id extracted.
   bare-run-name                   Human display name — searched in the default
-                                  project (--project, default: gigalearncpp)
+                                  project (--project, default: example-agent;
+                                  the trainer logs each agent to a project
+                                  named after the agent, unless the settings
+                                  file sets globals.metricsProject)
                                   using the API's default entity. Names are not
                                   unique; if multiple runs match, a table is
                                   printed and the script exits non-zero asking
@@ -346,11 +349,11 @@ def main() -> None:
     parser.add_argument(
         "--project",
         metavar="NAME",
-        default="gigalearncpp",
+        default="example-agent",
         help=(
             "Default project (entity/project or just project) used when <ref> is a bare "
             "name. The API's configured default entity is used when no entity is included. "
-            "Default: gigalearncpp."
+            "The trainer logs each agent to a project named after the agent. Default: example-agent."
         ),
     )
     args = parser.parse_args()

@@ -19,6 +19,9 @@ aw_air = AdaptiveWeightSettings::TargetReward(AdaptiveTargetContinuous(1.f, 30.f
 A default-constructed config is disabled,
 and the weight stays fixed at its configured value.
 
+ExampleBot's `example-weight-tuning` stage uses adaptive weights for air time, boost pickups and being bumped.
+Its values are starting points, not a tuned setup, so `example-basic-score` remains the stage to train with.
+
 ## Targets
 
 The target is the desired *unweighted* reward magnitude per step, per player.
@@ -28,15 +31,34 @@ The following helpers convert a target from units that are easier to reason abou
 |---|---|
 | `AdaptiveTargetContinuous(fullRewardSeconds, overSeconds)` | `fullRewardSeconds` worth of full (1.0) reward every `overSeconds`. For continuous rewards. |
 | `AdaptiveTargetEvent(fires, overSeconds, tickSkip)` | `fires` full events every `overSeconds`. For event rewards; pass the stage's `agentTickSkip`. |
-| `AdaptiveTargetFromWeightedImpact(weightedPerStep, weight)` | Converts a reward-analysis `meanWeightedPerStep` value into a target. |
+| `AdaptiveTargetFromWeightedImpact(weightedPerStep, weight)` | Divides a weighted reward per step by its weight. |
+
+To keep a reward at the rate a trained policy already earns it, run [reward analysis](../Debugging.md) on that policy
+and use the reward's `normal_gameplay_avg_per_step`, or `normal_gameplay_max_per_step` for `Max` aggregation, as the target.
+The controller measures the same quantities.
+`mean_weighted_per_step` isn't one of them: it is signed, and measured after any zero-sum wrapper, so it's near 0 for a zero-sum reward.
 
 The controller measures production separately for each arena player count,
 so 1v1 and 3v3 adapt independently.
+Only the cars being trained are measured, not the opponents they face.
 `aggregation` chooses how players are combined:
 
-- `Average` averages over all players.
+- `Average` averages over all trained players.
 - `Max` takes the top player in each arena.
   It suits sparse, role-concentrated rewards that only one teammate is expected to earn.
+
+### Which episodes count
+
+Only episodes of normal gameplay are measured, so a scenario drill doesn't skew the rate.
+Those are the episodes started by a state setter whose `setterType` is `Kickoff` or `Random`, and [goal replays](TrainingStages.md#goal-replay).
+The built-in setters set their type; a setter of your own is a `Scenario` until it sets another:
+
+```cpp
+MidPlayState() { setterType = RLGC::StateSetterType::Random; }
+```
+
+With no normal gameplay in a team size, its adaptive weights can't move, and new ones stay at `maxWeight`.
+The trainer warns about each of them at startup.
 
 ## Latch mode
 
@@ -111,9 +133,10 @@ aw_passing = AdaptiveWeightConfig({
 
 ## Monitoring and persistence
 
-For each even matchup, every controlled reward logs `Adaptive Weights/<NvN>/<reward>/Weight`
-and `Adaptive Weights/<NvN>/<reward>/Ratio`, which is measured divided by target.
-Uneven matchups still adapt, but they aren't logged.
+For each even matchup, every controlled reward logs `Adaptive Weights/<reward> Weight <NvN>`
+and `Adaptive Weights/<reward> Ratio <NvN>`, which is measured divided by target.
+An uneven matchup isn't measured: it uses the weight that its larger team size adapted.
+When the stage has no even matchup of that size, it uses the next smaller one's, or else the smallest one's.
 
 Each checkpoint's `RUNNING_STATS.json` file saves the controller state, and resuming restores it.
 The state is keyed by reward name, so renaming a reward restarts its controller.

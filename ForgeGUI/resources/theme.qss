@@ -189,6 +189,36 @@ QPushButton:disabled, QToolButton:disabled {
     color: #6f746f;
 }
 
+QToolButton#rlbotExportSplitButton {
+    padding-right: 24px;
+}
+
+QToolButton#rlbotExportSplitButton::menu-button {
+    border-left: 1px solid #3a4547;
+    width: 20px;
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+}
+
+QToolButton#rlbotExportSplitButton::menu-button:hover {
+    background-color: #2c3436;
+    border-left-color: #62c6cc;
+}
+
+QToolButton#rlbotExportSplitButton::menu-button:disabled {
+    border-left-color: #2f3637;
+}
+
+QToolButton#rlbotExportSplitButton::menu-arrow {
+    image: url(:/icons/chevron-down.svg);
+    width: 10px;
+    height: 10px;
+}
+
+QToolButton#rlbotExportSplitButton::menu-arrow:disabled {
+    image: url(:/icons/chevron-down-disabled.svg);
+}
+
 /* Benchmark workflow actions keep the standard button geometry. */
 QPushButton#benchmarkTestSetupButton:enabled,
 QPushButton#benchmarkAddModelsButton:enabled,
@@ -392,7 +422,7 @@ QRadioButton::indicator:checked {
  * Containers
  * ======================================================================== */
 
-QScrollArea, QPlainTextEdit, QTableView, QTreeView,
+QScrollArea, QPlainTextEdit, QTextEdit, QTableView, QTreeView,
 TrainingStageRowWidget {
     background-color: #1d2223;
     border: 1px solid #303839;
@@ -514,6 +544,7 @@ QScrollArea#queueScrollArea QScrollBar::handle:vertical:hover {
  *
  * Each group box owns one accent color, applied to its title, its value labels,
  * its selected/checked controls, and its control hover borders.
+ * Neighbouring sections follow one order: cyan, blue, green, lime, amber, red, pink, purple, then cyan again.
  * Accent-filled check boxes use the dark check so it stays visible on the bright fill.
  * ======================================================================== */
 
@@ -583,21 +614,72 @@ QGroupBox#queueGroup QToolButton:hover {
     border-color: #b78bd9;
 }
 
-/* --- Stage dialog: bootstrap (cyan) ------------------------------------- */
+QLabel#transferBadge {
+    color: #b78bd9;
+    border: 1px solid #b78bd9;
+    border-radius: 3px;
+    padding: 0 6px;
+    font-weight: 600;
+}
 
-QGroupBox#stageBootstrapGroup::title {
+/* A label drawn like the stage and target boxes it sits between. */
+QLabel#overridesTag {
+    background-color: #242a2b;
+    border: 1px solid #384244;
+    border-radius: 4px;
+    color: #b78bd9;
+    font-weight: 600;
+    padding: 3px 8px;
+}
+
+/* --- Stage dialog: teacher (purple) -------------------------------------- */
+
+QGroupBox#stageTeacherGroup::title {
+    color: #b78bd9;
+}
+
+/* --- Stage dialog: train on (cyan) --------------------------------------- */
+
+QLabel#teamSizesError {
+    color: #e47777;
+}
+
+QGroupBox#stageTrainOnGroup::title {
     color: #62c6cc;
 }
 
-QGroupBox#stageBootstrapGroup QComboBox,
-QGroupBox#stageBootstrapGroup QRadioButton:checked {
+QGroupBox#stageTrainOnGroup QComboBox {
     color: #62c6cc;
     font-weight: 600;
 }
 
-QGroupBox#stageBootstrapGroup QRadioButton::indicator:checked {
-    background-color: #62c6cc;
+QGroupBox#stageTrainOnGroup QComboBox:hover,
+QGroupBox#stageTrainOnGroup QLineEdit:hover,
+QGroupBox#stageTrainOnGroup QPushButton:hover,
+QGroupBox#stageTrainOnGroup QToolButton:hover {
     border-color: #62c6cc;
+}
+
+QGroupBox#stageTrainOnGroup QComboBox QAbstractItemView {
+    selection-background-color: #213d44;
+    selection-color: #62c6cc;
+}
+
+/* --- Stage dialog: bootstrap (blue) -------------------------------------- */
+
+QGroupBox#stageBootstrapGroup::title {
+    color: #5aa9c4;
+}
+
+QGroupBox#stageBootstrapGroup QComboBox,
+QGroupBox#stageBootstrapGroup QRadioButton:checked {
+    color: #5aa9c4;
+    font-weight: 600;
+}
+
+QGroupBox#stageBootstrapGroup QRadioButton::indicator:checked {
+    background-color: #5aa9c4;
+    border-color: #5aa9c4;
 }
 
 QGroupBox#stageBootstrapGroup QComboBox:hover,
@@ -605,34 +687,34 @@ QGroupBox#stageBootstrapGroup QAbstractSpinBox:hover,
 QGroupBox#stageBootstrapGroup QLineEdit:hover,
 QGroupBox#stageBootstrapGroup QPushButton:hover,
 QGroupBox#stageBootstrapGroup QToolButton:hover {
-    border-color: #62c6cc;
+    border-color: #5aa9c4;
 }
 
 QGroupBox#stageBootstrapGroup QRadioButton::indicator:hover:!checked {
-    background-color: #213136;
-    border-color: #62c6cc;
+    background-color: #202d33;
+    border-color: #5aa9c4;
 }
 
 QGroupBox#stageBootstrapGroup QComboBox QAbstractItemView {
-    selection-background-color: #213d44;
-    selection-color: #62c6cc;
+    selection-background-color: #1f3540;
+    selection-color: #5aa9c4;
 }
 
-/* --- Stage dialog: version (blue) --------------------------------------- */
+/* --- Stage dialog: version (green) --------------------------------------- */
 
 QGroupBox#stageVersionGroup::title {
-    color: #5aa9c4;
+    color: #73c88f;
 }
 
 QGroupBox#stageVersionGroup QComboBox,
 QGroupBox#stageVersionGroup QRadioButton:checked {
-    color: #5aa9c4;
+    color: #73c88f;
     font-weight: 600;
 }
 
 QGroupBox#stageVersionGroup QRadioButton::indicator:checked {
-    background-color: #5aa9c4;
-    border-color: #5aa9c4;
+    background-color: #73c88f;
+    border-color: #73c88f;
 }
 
 QGroupBox#stageVersionGroup QComboBox:hover,
@@ -640,35 +722,35 @@ QGroupBox#stageVersionGroup QAbstractSpinBox:hover,
 QGroupBox#stageVersionGroup QLineEdit:hover,
 QGroupBox#stageVersionGroup QPushButton:hover,
 QGroupBox#stageVersionGroup QToolButton:hover {
-    border-color: #5aa9c4;
+    border-color: #73c88f;
 }
 
 QGroupBox#stageVersionGroup QRadioButton::indicator:hover:!checked,
 QGroupBox#stageVersionGroup QCheckBox::indicator:hover:!checked {
-    background-color: #202d33;
-    border-color: #5aa9c4;
+    background-color: #223127;
+    border-color: #73c88f;
 }
 
 QGroupBox#stageVersionGroup QComboBox QAbstractItemView {
-    selection-background-color: #1f3540;
-    selection-color: #5aa9c4;
+    selection-background-color: #223127;
+    selection-color: #73c88f;
 }
 
-/* --- Stage dialog: warm start (green) ----------------------------------- */
+/* --- Stage dialog: warm start (lime) ------------------------------------- */
 
 QGroupBox#stageWarmStartGroup::title {
-    color: #73c88f;
+    color: #b9cf45;
 }
 
 QGroupBox#stageWarmStartGroup QComboBox,
 QGroupBox#stageWarmStartGroup QCheckBox:checked {
-    color: #73c88f;
+    color: #b9cf45;
     font-weight: 600;
 }
 
 QGroupBox#stageWarmStartGroup QCheckBox::indicator:checked {
-    background-color: #73c88f;
-    border-color: #73c88f;
+    background-color: #b9cf45;
+    border-color: #b9cf45;
     image: url(:/icons/check-dark.svg);
 }
 
@@ -677,28 +759,36 @@ QGroupBox#stageWarmStartGroup QAbstractSpinBox:hover,
 QGroupBox#stageWarmStartGroup QLineEdit:hover,
 QGroupBox#stageWarmStartGroup QPushButton:hover,
 QGroupBox#stageWarmStartGroup QToolButton:hover {
-    border-color: #73c88f;
+    border-color: #b9cf45;
 }
 
 QGroupBox#stageWarmStartGroup QCheckBox::indicator:hover:!checked {
-    background-color: #223127;
-    border-color: #73c88f;
+    background-color: #2f321f;
+    border-color: #b9cf45;
 }
 
-/* --- Stage dialog: run options (lime) ----------------------------------- */
+/* --- Stage dialog: run options (amber) ----------------------------------- */
 
 QGroupBox#stageRunOptionsGroup::title {
-    color: #b9cf45;
+    color: #e2a84b;
 }
 
+QGroupBox#stageRunOptionsGroup QLabel:enabled,
+QGroupBox#stageRunOptionsGroup QLineEdit:enabled,
+QGroupBox#stageRunOptionsGroup QPushButton:enabled,
+QGroupBox#stageRunOptionsGroup QComboBox:enabled,
 QGroupBox#stageRunOptionsGroup QCheckBox:checked {
-    color: #b9cf45;
+    color: #e2a84b;
+}
+
+QGroupBox#stageRunOptionsGroup QComboBox,
+QGroupBox#stageRunOptionsGroup QCheckBox:checked {
     font-weight: 600;
 }
 
 QGroupBox#stageRunOptionsGroup QCheckBox::indicator:checked {
-    background-color: #b9cf45;
-    border-color: #b9cf45;
+    background-color: #e2a84b;
+    border-color: #e2a84b;
     image: url(:/icons/check-dark.svg);
 }
 
@@ -707,12 +797,18 @@ QGroupBox#stageRunOptionsGroup QAbstractSpinBox:hover,
 QGroupBox#stageRunOptionsGroup QLineEdit:hover,
 QGroupBox#stageRunOptionsGroup QPushButton:hover,
 QGroupBox#stageRunOptionsGroup QToolButton:hover {
-    border-color: #b9cf45;
+    border-color: #e2a84b;
 }
 
 QGroupBox#stageRunOptionsGroup QCheckBox::indicator:hover:!checked {
-    background-color: #2f321f;
-    border-color: #b9cf45;
+    background-color: #382c1e;
+    border-color: #e2a84b;
+}
+
+QGroupBox#stageRunOptionsGroup QComboBox QAbstractItemView,
+QGroupBox#stageRunOptionsGroup QLineEdit {
+    selection-background-color: #382c1e;
+    selection-color: #e2a84b;
 }
 
 /* --- Skill ratings (lime) ----------------------------------------------- */
@@ -758,7 +854,8 @@ QLabel#runIdValueLabel,
 QLabel#obsSizeValueLabel,
 QLabel#actionCountValueLabel,
 QLabel#modelParamsValueLabel,
-QLabel#learningRateValueLabel {
+QLabel#learningRateValueLabel,
+QLabel#teacherValueLabel {
     color: #62c6cc;
     font-weight: 600;
 }
@@ -771,6 +868,7 @@ QGroupBox#trainingStatsGroup::title {
 
 QLabel#totalTimestepsLabel,
 QLabel#totalIterationsLabel,
+QLabel#gameHoursLabel,
 QLabel#totalTimeValueLabel,
 QLabel#sessionTimeValueLabel {
     color: #5aa9c4;
@@ -785,7 +883,8 @@ QGroupBox#collectMetricsGroup::title {
 
 QLabel#collectAvgRewardValueLabel,
 QLabel#collectEpisodeLengthValueLabel,
-QLabel#collectTimestepsValueLabel {
+QLabel#collectTimestepsValueLabel,
+QLabel#transferCollectValueLabel {
     color: #e2a84b;
     font-weight: 600;
 }
@@ -831,7 +930,8 @@ QLabel#timingConsumptionValueLabel,
 QLabel#timingInferenceValueLabel,
 QLabel#timingEnvStepValueLabel,
 QLabel#timingRewardValueLabel,
-QLabel#timingIterationValueLabel {
+QLabel#timingIterationValueLabel,
+QLabel#transferTimingValueLabel {
     color: #b78bd9;
     font-weight: 600;
 }
@@ -858,6 +958,56 @@ QGroupBox#updateMetricsGroup::title {
 QLabel#updatePolicyValueLabel,
 QLabel#updateCriticValueLabel,
 QLabel#updateSharedHeadValueLabel {
+    color: #5aa9c4;
+    font-weight: 600;
+}
+
+/* --- Transfer: teacher matches (lime), imitation (red), progress (blue) - */
+
+QGroupBox#transferMatchesGroup::title {
+    color: #b9cf45;
+}
+
+QLabel#transferMatchModeLabel {
+    font-weight: 600;
+}
+
+QLabel#transferGoalShareLabel {
+    color: #b9cf45;
+    font-size: 13pt;
+    font-weight: 700;
+}
+
+QLabel#transferFirstMatchLabel,
+QLabel#transferMatchRecordLabel,
+QLabel#transferGoalShareSeriesLabel {
+    color: #948c7c;
+}
+
+QLabel#transferGoalShareChangeLabel[trend="up"] {
+    color: #73c88f;
+    font-weight: 600;
+}
+
+QLabel#transferGoalShareChangeLabel[trend="down"] {
+    color: #e47777;
+    font-weight: 600;
+}
+
+QGroupBox#transferImitationGroup::title {
+    color: #e47777;
+}
+
+QLabel#transferImitationValueLabel {
+    color: #e47777;
+    font-weight: 600;
+}
+
+QGroupBox#transferProgressGroup::title {
+    color: #5aa9c4;
+}
+
+QLabel#transferProgressValueLabel {
     color: #5aa9c4;
     font-weight: 600;
 }

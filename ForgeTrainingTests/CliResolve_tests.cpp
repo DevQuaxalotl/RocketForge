@@ -6,8 +6,9 @@
 #include "Settings/ForgeSettings.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 
 #include <filesystem>
 #include <fstream>
@@ -29,7 +30,7 @@ namespace {
 		const std::filesystem::path modelsRoot = RocketForgeTests::TestTempDir(label) / "Agent" / "Models";
 		std::filesystem::create_directories(modelsRoot);
 
-		AgentRegistry::Register(PRESET_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(PRESET_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = PRESET_AGENT;
 			agent->modelPath = modelsRoot;
@@ -117,7 +118,7 @@ TEST(CliResolve, BuildComesFromSettingsOnlyWhenTheyLoad)
 	RocketForgeTraining::ForgeSettings settings;
 	settings.agentName = "example-agent";
 	settings.buildName = "Chosen";
-	ASSERT_TRUE(GGL::JsonSaveToFile(settings, validPath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(settings, validPath));
 
 	enum class Expect { Build, UsageError, RuntimeError };
 	struct Case {
@@ -127,11 +128,12 @@ TEST(CliResolve, BuildComesFromSettingsOnlyWhenTheyLoad)
 		Expect expect;
 		std::string expectedBuild;
 	};
+
 	const Case cases[] = {
-		{ "missing default settings", {}, missingPath, Expect::Build, GGL::DEFAULT_BUILD_NAME },
-		{ "missing explicit --file", { "--file", missingPath.string() }, missingPath, Expect::UsageError, "" },
-		{ "malformed settings", {}, malformedPath, Expect::RuntimeError, "" },
-		{ "settings name a build", {}, validPath, Expect::Build, "Chosen" },
+		{"missing default settings", {}, missingPath, Expect::Build, RocketForge::DEFAULT_BUILD_NAME},
+		{"missing explicit --file", {"--file", missingPath.string()}, missingPath, Expect::UsageError, ""},
+		{"malformed settings", {}, malformedPath, Expect::RuntimeError, ""},
+		{"settings name a build", {}, validPath, Expect::Build, "Chosen"},
 	};
 
 	const CliOptionSpec spec{ { "--file", "--build" }, {}, 0 };
@@ -161,8 +163,8 @@ TEST(CliResolve, CheckpointPicksRequestedOrNewest)
 
 	const fs::path segmentRoot = RocketForgeTests::TestTempDir("CliResolveCheckpoint") / "v1.0_stage";
 	for (const char* timesteps : { "100", "200" })
-		fs::create_directories(segmentRoot / "checkpoints" / timesteps);
-	fs::create_directories(segmentRoot / "temp_checkpoints" / "150");
+		RocketForgeTests::MakeCheckpointFolder(segmentRoot / "checkpoints" / timesteps);
+	RocketForgeTests::MakeCheckpointFolder(segmentRoot / "temp_checkpoints" / "150");
 
 	const CliOptionSpec spec{ { "--checkpoint" }, {}, 0 };
 

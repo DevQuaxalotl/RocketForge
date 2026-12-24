@@ -1,7 +1,12 @@
 #include "V3Backend.h"
 
+#include <RocketSim/Math.h>
+
 #include <climits>
 #include <cmath>
+#include <iterator>
+#include <limits>
+#include <random>
 #include <stdexcept>
 
 namespace RocketSim::EngineBackend {
@@ -69,6 +74,38 @@ namespace {
 		return RsfWheelPairConfig{ config.wheelRadius, config.suspensionRestLength, ToRsf(config.connectionPointOffset) };
 	}
 
+	bool SameWheels(const WheelPairConfig& a, const WheelPairConfig& b) {
+		return a.wheelRadius == b.wheelRadius && a.suspensionRestLength == b.suspensionRestLength &&
+			a.connectionPointOffset == b.connectionPointOffset;
+	}
+
+	/**
+	 * The RSF_CAR_PRESET_* index of a stock body, so v3 uses its own geometry and steering curves for it.
+	 * The dodge deadzone isn't compared, since v3 applies it to any body.
+	 */
+	int8_t CarPresetIndex(const CarConfig& config) {
+		// In RSF_CAR_PRESET_* order.
+		const CarConfig* const presets[] = {
+			&CAR_CONFIG_OCTANE,
+			&CAR_CONFIG_DOMINUS,
+			&CAR_CONFIG_PLANK,
+			&CAR_CONFIG_BREAKOUT,
+			&CAR_CONFIG_HYBRID,
+			&CAR_CONFIG_MERC,
+			&CAR_CONFIG_PSYCLOPS,
+		};
+
+		for (int8_t i = 0; i < (int8_t)std::size(presets); i++) {
+			const CarConfig& preset = *presets[i];
+			if (config.hitboxSize == preset.hitboxSize && config.hitboxPosOffset == preset.hitboxPosOffset &&
+				SameWheels(config.frontWheels, preset.frontWheels) && SameWheels(config.backWheels, preset.backWheels) &&
+				config.threeWheels == preset.threeWheels)
+				return i;
+		}
+
+		return RSF_CAR_PRESET_CUSTOM;
+	}
+
 	RsfCarConfig ToRsf(const CarConfig& config) {
 		return RsfCarConfig{
 			ToRsf(config.hitboxSize),
@@ -76,7 +113,8 @@ namespace {
 			ToRsf(config.frontWheels),
 			ToRsf(config.backWheels),
 			(uint8_t)config.threeWheels,
-			config.dodgeDeadzone
+			config.dodgeDeadzone,
+			CarPresetIndex(config)
 		};
 	}
 
@@ -91,7 +129,7 @@ namespace {
 		return RsfPhysState{ ToRsf(phys.pos), ToRsf(phys.rotMat), ToRsf(phys.vel), ToRsf(phys.angVel) };
 	}
 
-	/** Every ball field except the Dropshot damage tick, whose clock depends on the caller. **/
+	/** Every ball field except the Dropshot damage tick, whose clock depends on the caller. */
 	BallState BallFromRsf(const RsfBallState& rs) {
 		BallState state;
 		PhysFromRsf(state, rs.phys);
@@ -103,6 +141,7 @@ namespace {
 		state.dsInfo.yTargetDir = rs.dsTarget;
 		state.dsInfo.hasDamaged = false;
 		state.dsInfo.lastDamageTick = 0;
+		state.ticksSinceKickoff = rs.tickCountSinceKickoff;
 		return state;
 	}
 
@@ -115,10 +154,11 @@ namespace {
 		rs.dsCharge = (uint8_t)state.dsInfo.chargeLevel;
 		rs.dsForce = state.dsInfo.accumulatedHitForce;
 		rs.dsTarget = (int8_t)state.dsInfo.yTargetDir;
+		rs.tickCountSinceKickoff = state.ticksSinceKickoff.value_or(0);
 		return rs;
 	}
 
-	/** Ticks between `state`'s last damage and `now`; false when it never damaged or the damage tick is after `now`. **/
+	/** Ticks between `state`'s last damage and `now`; false when it never damaged or the damage tick is after `now`. */
 	bool DamageAge(const BallState& state, uint64_t now, uint64_t& outAge) {
 		if (!state.dsInfo.hasDamaged || state.dsInfo.lastDamageTick > now)
 			return false;
@@ -178,7 +218,10 @@ V3Backend::V3Backend(GameMode mode, const ArenaConfig& config, float tickRate, c
 		config.maxObjects != defaults.maxObjects || config.useCustomBroadphase != defaults.useCustomBroadphase)
 		throw std::invalid_argument("RocketSim v3: v2-specific broadphase settings are unsupported");
 
-	const int64_t randomSeed = -1;
+	// The seed picks where demolished cars respawn until the first kickoff reseeds that.
+	// It comes from a copy of the caller's engine, since drawing from the engine itself would change everything the caller picks next.
+	std::default_random_engine seedSource = Math::GetRandEngine();
+	const int64_t randomSeed = static_cast<int64_t>(seedSource());
 	_arena = rsf_arena_new(GameModeToRsf(mode), randomSeed, (uint8_t)config.noBallRot, MemoryModeToRsf(config.memWeightMode));
 	if (!_arena)
 		throw std::runtime_error(std::string("RocketSim v3: ") + rsf_last_error());
@@ -200,6 +243,49 @@ V3Backend::V3Backend(GameMode mode, const ArenaConfig& config, float tickRate, c
 	RefreshSnapshot();
 }
 
+V3Backend::V3Backend(const V3Backend& source, RsfArena* arena, const uint64_t& arenaTickCount) :
+		_arena(arena),
+		_gameMode(source._gameMode),
+		_noBallRot(source._noBallRot),
+		_arenaTickCount(arenaTickCount) {
+	_engineTick = source._engineTick;
+	_controls = source._controls;
+	_cars = source._cars;
+	_carResults = source._carResults;
+	_carExtras = source._carExtras;
+	_ball = source._ball;
+	_ballTicksSinceSet = source._ballTicksSinceSet;
+	_padConfigs = source._padConfigs;
+	_padCooldownBig = source._padCooldownBig;
+	_padCooldownSmall = source._padCooldownSmall;
+	_pads = source._pads;
+	_tiles = source._tiles;
+	_bumps = source._bumps;
+	_isBallScored = source._isBallScored;
+	_isBallScoredStale = source._isBallScoredStale;
+}
+
+std::unique_ptr<ArenaBackend> V3Backend::Clone(const uint64_t& arenaTickCount) {
+	RsfArena* arena = rsf_arena_clone(_arena);
+	if (!arena)
+		throw std::runtime_error(std::string("RocketSim v3: ") + rsf_last_error());
+
+	return std::unique_ptr<ArenaBackend>(new V3Backend(*this, arena, arenaTickCount));
+}
+
+void V3Backend::ShiftArenaTick(uint64_t tickShift) {
+	if (tickShift == 0)
+		return;
+
+	constexpr uint64_t NO_TICK = std::numeric_limits<uint64_t>::max();
+
+	for (CarExtras& extras : _carExtras) {
+		BallHitInfo& hit = extras.ballHitInfo;
+		if (hit.tickCountWhenHit != NO_TICK)
+			hit.tickCountWhenHit += tickShift;
+	}
+}
+
 V3Backend::~V3Backend() {
 	rsf_ball_predictor_free(_predictor);
 	rsf_arena_free(_arena);
@@ -218,6 +304,7 @@ void V3Backend::PrepareStepOutput(RsfStepOutput& out, uint32_t bumpsCap) {
 	out.bumpsCap = bumpsCap;
 	out.bumpsWritten = 0;
 	out.isBallScored = 0;
+	out.lastScoredTick = 0;
 }
 
 void V3Backend::RefreshSnapshot() {
@@ -267,6 +354,7 @@ void V3Backend::Step(int ticks, uint64_t startTick, const CarControls* controls,
 	_isBallScored = snapshot.isBallScored != 0;
 	_isBallScoredStale = false;
 	_ballTicksSinceSet += ticks;
+	out.lastScoredTick = static_cast<int>(snapshot.lastScoredTick);
 
 	for (size_t i = 0; i < numCars; i++) {
 		const RsfStepCarResult& result = _carResults[i];
@@ -386,12 +474,10 @@ void V3Backend::SetCarState(uint32_t idx, const CarState& state) {
 	CheckRsf(rsf_arena_set_car_state_preserving(_arena, idx, &rs));
 
 	// Mirrors what the preserving setter keeps, so the cache matches the engine without reading the car back.
+	// The engine gives restored wheel contacts placeholder hit details, which nothing reads from this cache.
 	rs.jumpHoldBroken = previous.jumpHoldBroken;
 	rs.lastExtraHitTick = previous.lastExtraHitTick;
 	rs.hasLastExtraHitTick = previous.hasLastExtraHitTick;
-	for (int i = 0; i < 4; i++)
-		if (rs.wheelsWithContact[i] && previous.wheelsWithContact[i])
-			rs.wheelContacts[i] = previous.wheelContacts[i];
 	_cars[idx] = rs;
 
 	CarExtras& extras = _carExtras[idx];
@@ -421,15 +507,17 @@ BallState V3Backend::GetBallState() {
 void V3Backend::SetBallState(const BallState& state) {
 	RsfBallState rs = BallToRsf(state);
 
-	// A damage tick older than the engine's whole run is outside the damage rate limit, the same as never having damaged.
+	// The engine can't hold a damage tick from before its own first one, so such a ball counts as never having damaged.
 	uint64_t age;
 	if (DamageAge(state, _arenaTickCount, age) && age <= _engineTick) {
 		rs.dsHasDamageTick = 1;
 		rs.dsLastDamageTick = _engineTick - age;
 	}
 
-	rs.tickCountSinceKickoff = _ball.tickCountSinceKickoff;
-	CheckRsf(rsf_arena_set_ball_state_preserving(_arena, &rs));
+	if (!state.ticksSinceKickoff)
+		rs.tickCountSinceKickoff = _ball.tickCountSinceKickoff;
+
+	CheckRsf(rsf_arena_set_ball_state(_arena, &rs));
 
 	_ball = rs;
 	_ballTicksSinceSet = 0;
@@ -518,6 +606,16 @@ void V3Backend::SetTiles(const DropshotTilesState& tiles) {
 }
 
 int V3Backend::PredictBall(const BallState& start, int numTicks, BallState* out) {
+	const bool continued = false;
+	return Predict(start, numTicks, continued, out);
+}
+
+int V3Backend::ContinuePrediction(const BallState& start, int numTicks, BallState* out) {
+	const bool continued = true;
+	return Predict(start, numTicks, continued, out);
+}
+
+int V3Backend::Predict(const BallState& start, int numTicks, bool continued, BallState* out) {
 	if (numTicks <= 0)
 		return -1;
 
@@ -541,7 +639,8 @@ int V3Backend::PredictBall(const BallState& start, int numTicks, BallState* out)
 	}
 
 	_predictScratch.resize(numTicks);
-	const int32_t firstScoringIndex = rsf_ball_predict(_predictor, &rsStart, (uint32_t)numTicks, _predictScratch.data());
+	const int32_t firstScoringIndex =
+		rsf_ball_predict(_predictor, &rsStart, (uint32_t)numTicks, (uint8_t)continued, _predictScratch.data());
 	if (firstScoringIndex == INT32_MIN)
 		throw std::runtime_error(std::string("RocketSim v3: ") + rsf_last_error());
 
@@ -556,5 +655,4 @@ int V3Backend::PredictBall(const BallState& start, int numTicks, BallState* out)
 	_predictTick += numTicks;
 	return firstScoringIndex;
 }
-
 }

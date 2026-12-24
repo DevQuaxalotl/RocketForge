@@ -1,13 +1,23 @@
 #include "DefaultObsPadded.h"
 #include "../Gamestates/StateUtil.h"
 
+namespace {
+	/** Moves record i to slot positions[i]. */
+	void PlaceInSlots(std::vector<RLGC::FList>& records, const int* positions) {
+		std::vector<RLGC::FList> placed(records.size());
+		for (size_t i = 0; i < records.size(); i++)
+			placed[positions[i]] = std::move(records[i]);
+
+		records = std::move(placed);
+	}
+}
+
 RLGC::FList RLGC::DefaultObsPadded::BuildObs(const Player& player, const GameState& state) {
 	FList result = {};
 
 	bool inv = player.team == Team::ORANGE;
 
 	auto ball = InvertPhys(state.ball, inv);
-	auto& pads = state.GetBoostPads(inv);
 
 	result += ball.pos * posCoef;
 	result += ball.vel * velCoef;
@@ -16,11 +26,11 @@ RLGC::FList RLGC::DefaultObsPadded::BuildObs(const Player& player, const GameSta
 	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
 		result += player.prevAction[i];
 
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
-		result += (float)pads[i];
+	AddBoostPads(result, state, inv);
 
 	FList selfObs = {};
 	AddPlayerToObs(selfObs, player, inv);
+	FinishCar(selfObs, player);
 	result += selfObs;
 	int playerObsSize = selfObs.size();
 
@@ -36,6 +46,7 @@ RLGC::FList RLGC::DefaultObsPadded::BuildObs(const Player& player, const GameSta
 			otherPlayer,
 			inv
 		);
+		FinishCar(playerObs, otherPlayer);
 		((otherPlayer.team == player.team) ? teammates : opponents).push_back(playerObs);
 	}
 
@@ -55,9 +66,7 @@ RLGC::FList RLGC::DefaultObsPadded::BuildObs(const Player& player, const GameSta
 		}
 	}
 
-	// Shuffle both lists
-	std::shuffle(teammates.begin(), teammates.end(), ::Math::GetRandEngine());
-	std::shuffle(opponents.begin(), opponents.end(), ::Math::GetRandEngine());
+	ArrangeCars(teammates, opponents, player);
 
 	for (auto& teammate : teammates)
 		result += teammate;
@@ -65,4 +74,24 @@ RLGC::FList RLGC::DefaultObsPadded::BuildObs(const Player& player, const GameSta
 		result += opponent;
 
 	return result;
+}
+
+void RLGC::DefaultObsPadded::Reset(const GameState& initialState) {
+	_slotOrders.Reset();
+}
+
+void RLGC::DefaultObsPadded::FinishCar(FList& record, const Player& car) {
+	if (record.size() == PLAYER_FEATURES)
+		ZeroDemoedCar(record, 0, record.size(), PLAYER_DEMO_INDEX, car);
+}
+
+void RLGC::DefaultObsPadded::ArrangeCars(std::vector<FList>& teammates, std::vector<FList>& opponents, const Player& player) {
+	const std::vector<int>& positions = _slotOrders.For(player, maxPlayers - 1, maxPlayers);
+	PlaceInSlots(teammates, positions.data());
+	PlaceInSlots(opponents, positions.data() + maxPlayers - 1);
+}
+
+void RLGC::DefaultObsPaddedV1::ArrangeCars(std::vector<FList>& teammates, std::vector<FList>& opponents, const Player& player) {
+	std::shuffle(teammates.begin(), teammates.end(), ::Math::GetRandEngine());
+	std::shuffle(opponents.begin(), opponents.end(), ::Math::GetRandEngine());
 }

@@ -2,8 +2,8 @@
 
 #include "ThemeUtils.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <Inference/InferenceModelSource.h>
 
 #include <QCheckBox>
@@ -64,7 +64,7 @@ namespace
 			return QString::fromStdString(inspection.segment->buildName + " " + inspection.segment->segmentId);
 
 		std::filesystem::path namedFolder = inspection.modelFolder;
-		if (GGL::TrainingStorage::IsAllDigits(namedFolder.filename().string()))
+		if (RocketForge::CheckpointFolders::IsAllDigits(namedFolder.filename().string()))
 			namedFolder = namedFolder.parent_path();
 
 		// Bot releases keep their model in a generically named folder; the folder above names the bot.
@@ -80,6 +80,9 @@ namespace
 		const std::vector<std::string> missing = files.MissingTrainingFiles();
 		if (files.hasCritic && missing.empty())
 			return "Also includes the critic, optimizers and running stats.";
+		if (files.criticNetworks == 0 && missing.empty())
+			return "Also includes the optimizers and running stats. "
+				"It trained without a critic, and a training add-on's own networks aren't copied.";
 
 		if (!files.hasCritic && !files.hasRunningStats && !files.hasPolicyOptim)
 			return "Policy only: no critic or optimizer files.";

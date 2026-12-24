@@ -263,6 +263,7 @@ std::vector<AdaptivePersistEntry> AdaptiveRewardWeightController::ExportState() 
 		entry.playerCount = c.playerCount;
 		entry.weight = ComputeWeight(c);
 		entry.rawRateEma = c.state.rawRateEma;
+		entry.rateMeasured = c.state.rateSeeded;
 		if (c.settings.mode == AdaptiveMode::Latch) {
 			entry.phase = c.state.phase;
 			entry.pendingExitSteps = c.state.pendingExitSteps;
@@ -283,13 +284,13 @@ void AdaptiveRewardWeightController::ImportState(const std::vector<AdaptivePersi
 			// Clamping applies min/max edits made since the save; the lag then eases toward the phase target.
 			c.state.weightMag = std::clamp(std::fabs(entry.weight), c.settings.minWeight, c.settings.maxWeight);
 			c.state.rawRateEma = entry.rawRateEma;
-			c.state.rateSeeded = true;
+			c.state.rateSeeded = entry.rateMeasured;
 
 			if (c.settings.mode == AdaptiveMode::Latch) {
 				if (entry.phase.has_value()) {
 					c.state.phase = *entry.phase;
 					c.state.pendingExitSteps = entry.pendingExitSteps;
-				} else {
+				} else if (entry.rateMeasured) {
 					c.state.phase = InferLatchPhase(GoodnessRatio(entry.rawRateEma, c.settings), c.settings);
 					c.state.pendingExitSteps = 0.0;
 				}

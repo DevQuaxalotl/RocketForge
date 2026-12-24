@@ -251,7 +251,8 @@ namespace RocketForgeTraining::SubmittalExportInternal
 	std::string MakePortableBotToml(const fs::path& sourcePath, const SubmittalBotMetadata& metadata, bool hasLoadout)
 	{
 		const char* hiveValue = metadata.hivemind ? "true" : "false";
-		const char* hiveOption = metadata.hivemind ? "on" : "off";
+		const std::string runOptions =
+			std::string(metadata.hivemind ? " --hivemind on" : " --hivemind off") + (metadata.useShadowArena ? " --shadow on" : "");
 
 		if (!fs::exists(sourcePath)) {
 			std::ostringstream generated;
@@ -263,9 +264,9 @@ namespace RocketForgeTraining::SubmittalExportInternal
 			if (hasLoadout)
 				generated << "loadout_file = \"loadout.toml\"\n";
 			generated << "hivemind = " << hiveValue << "\n";
+			generated << "run_command = \"RLBot.exe" << runOptions << "\"\n";
+			generated << "run_command_linux = \"./RLBot" << runOptions << "\"\n\n";
 			generated <<
-				"run_command = \"RLBot.exe --hivemind " << hiveOption << "\"\n"
-				"run_command_linux = \"./RLBot --hivemind " << hiveOption << "\"\n\n"
 				"[details]\n"
 				"description = \"" << EscapeTomlString(metadata.description) << "\"\n"
 				"fun_fact = \"" << EscapeTomlString(metadata.funFact) << "\"\n"
@@ -307,9 +308,9 @@ namespace RocketForgeTraining::SubmittalExportInternal
 			if (!wroteName)
 				output << "name = \"" << EscapeTomlString(metadata.name) << "\"\n";
 			if (!wroteRunCommand)
-				output << "run_command = \"RLBot.exe --hivemind " << hiveOption << "\"\n";
+				output << "run_command = \"RLBot.exe" << runOptions << "\"\n";
 			if (!wroteLinuxRunCommand)
-				output << "run_command_linux = \"./RLBot --hivemind " << hiveOption << "\"\n";
+				output << "run_command_linux = \"./RLBot" << runOptions << "\"\n";
 		};
 
 		auto writeMissingDetails = [&]() {
@@ -366,10 +367,10 @@ namespace RocketForgeTraining::SubmittalExportInternal
 				output << "hivemind = " << hiveValue << "\n";
 				wroteHivemind = true;
 			} else if (inSettings && key == "run_command") {
-				output << "run_command = \"RLBot.exe --hivemind " << hiveOption << "\"\n";
+				output << "run_command = \"RLBot.exe" << runOptions << "\"\n";
 				wroteRunCommand = true;
 			} else if (inSettings && key == "run_command_linux") {
-				output << "run_command_linux = \"./RLBot --hivemind " << hiveOption << "\"\n";
+				output << "run_command_linux = \"./RLBot" << runOptions << "\"\n";
 				wroteLinuxRunCommand = true;
 			} else if (inEnvironment && IsTorchLoaderPathEntry(key, line)) {
 				continue;
@@ -448,14 +449,7 @@ namespace RocketForgeTraining::SubmittalExportInternal
 	nlohmann::json MakeRuntimeAgentSetupJson(const RocketForge::AgentSetupSnapshot& snapshot)
 	{
 		nlohmann::json result = RocketForge::AgentSetupSnapshotToJson(snapshot);
-		result.erase("add_layer_norm");
-		result.erase("optim_type");
-		result.erase("activation_type");
 		result.erase("critic");
-		for (const char* modelName : { "shared_head", "policy" }) {
-			if (result.contains(modelName) && result[modelName].is_object())
-				result[modelName].erase("optim_type");
-		}
 
 		return result;
 	}
@@ -463,34 +457,39 @@ namespace RocketForgeTraining::SubmittalExportInternal
 	std::string MakeRootCMake(const std::string& agentName, const std::string& projectName, bool enableV3)
 	{
 		std::ostringstream cmake;
-		cmake <<
-			"cmake_minimum_required(VERSION 3.22)\n\n"
-			"project(" << MakeCMakeProjectName(projectName) << ")\n\n"
-			"set(DEVICE_FILE \"${CMAKE_SOURCE_DIR}/rlbot/device.txt\")\n"
-			"include(cmake/ReadDevice.cmake)\n"
-			"set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS \"${DEVICE_FILE}\")\n"
-			"if(WIN32)\n"
-			"    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)\n"
-			"    set(CMAKE_CONFIGURATION_TYPES \"Release;RelWithDebInfo\" CACHE STRING \"Supported configurations\" FORCE)\n"
-			"endif()\n\n"
-			"set(LIBRARY_OUTPUT_PATH \"${CMAKE_BINARY_DIR}\")\n"
-			"set(EXECUTABLE_OUTPUT_PATH \"${CMAKE_BINARY_DIR}\")\n"
-			"set(RLBOT ON CACHE BOOL \"Build the portable RLBot runtime\" FORCE)\n\n"
-			"set(RLBOT_CPP_BUILD_BENCHMARK OFF CACHE BOOL \"Exclude RLBotCPP benchmark\" FORCE)\n\n"
-			// A cache entry, so v3's detection can't fall back to AUTO and quietly build a v3 bot without its engine.
-			"set(ROCKETFORGE_ENABLE_V3 " << (enableV3 ? "ON" : "OFF") <<
-			" CACHE STRING \"Build RocketSim v3 for a bot that trains or predicts with it\" FORCE)\n\n"
-			"# RLBot's shared PyTorch archive uses the pre-C++11 libstdc++ string ABI.\n"
-			"if(NOT WIN32)\n"
-			"    add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=0)\n"
-			"endif()\n\n"
-			"add_subdirectory(ForgeTraining/RLGym)\n"
-			"add_subdirectory(ForgeTraining/GigaLearn/GigaLearnInfer)\n"
-			"add_subdirectory(Bots)\n"
-			"add_subdirectory(RocketForgeRLBot)\n\n"
-			"target_compile_definitions(RLBotCore PRIVATE\n"
-			"    RLBOT_DEFAULT_AGENT=\"" << EscapeCMakeString(agentName) << "\"\n"
-			")\n";
+		cmake << "cmake_minimum_required(VERSION 3.22)\n\n"
+				 "project("
+			  << MakeCMakeProjectName(projectName)
+			  << ")\n\n"
+				 "set(DEVICE_FILE \"${CMAKE_SOURCE_DIR}/rlbot/device.txt\")\n"
+				 "include(cmake/ReadDevice.cmake)\n"
+				 "set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS \"${DEVICE_FILE}\")\n"
+				 "if(WIN32)\n"
+				 "    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)\n"
+				 "    add_compile_options(\"$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/Zc:nrvo->\")\n"
+				 "    set(CMAKE_CONFIGURATION_TYPES \"Release;RelWithDebInfo\" CACHE STRING \"Supported configurations\" FORCE)\n"
+				 "endif()\n\n"
+				 "set(LIBRARY_OUTPUT_PATH \"${CMAKE_BINARY_DIR}\")\n"
+				 "set(EXECUTABLE_OUTPUT_PATH \"${CMAKE_BINARY_DIR}\")\n"
+				 "set(RLBOT ON CACHE BOOL \"Build the portable RLBot runtime\" FORCE)\n\n"
+				 "set(RLBOT_CPP_BUILD_BENCHMARK OFF CACHE BOOL \"Exclude RLBotCPP benchmark\" FORCE)\n\n"
+				 // A cache entry, so v3's detection can't fall back to AUTO and quietly build a v3 bot without its engine.
+				 "set(ROCKETFORGE_ENABLE_V3 "
+			  << (enableV3 ? "ON" : "OFF")
+			  << " CACHE STRING \"Build RocketSim v3 for a bot that trains or predicts with it\" FORCE)\n\n"
+				 "# RLBot's shared PyTorch archive uses the pre-C++11 libstdc++ string ABI.\n"
+				 "if(NOT WIN32)\n"
+				 "    add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=0)\n"
+				 "endif()\n\n"
+				 "add_subdirectory(ForgeTraining/RLGym)\n"
+				 "add_subdirectory(ForgeTraining/Learner/Inference)\n"
+				 "add_subdirectory(Bots)\n"
+				 "add_subdirectory(RocketForgeRLBot)\n\n"
+				 "target_compile_definitions(RLBotCore PRIVATE\n"
+				 "    RLBOT_DEFAULT_AGENT=\""
+			  << EscapeCMakeString(agentName)
+			  << "\"\n"
+				 ")\n";
 
 		return cmake.str();
 	}

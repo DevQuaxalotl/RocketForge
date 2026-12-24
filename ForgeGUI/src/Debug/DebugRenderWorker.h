@@ -14,6 +14,8 @@ class DebugBridge;
  * Mirrors the TrainingWorker pattern: created without a parent, moved onto a dedicated
  * thread, jobs dispatched via a queued Run() invocation. The blocking render loop runs
  * until Stop() flips the atomic, then Finished/Failed is emitted back to the main thread.
+ * Call ClearStop() before queuing a Run(), which itself never clears the flag:
+ * a Stop() that arrives while the run is still queued must end it.
  */
 class DebugRenderWorker : public QObject
 {
@@ -24,6 +26,9 @@ public:
 
     /** Share the main-thread DebugBridge (renderer + live time-scale/settings source). */
     void SetDebugBridge(DebugBridge* bridge);
+
+    /** Lets the next Run() start after an earlier Stop(). Call it from the thread that queues the run. */
+    void ClearStop();
 
 public slots:
     /** Blocks on the render loop until Stop() flips the atomic. Emits Finished/Failed. */

@@ -2,9 +2,12 @@
 #include "AgentModelPaths.h"
 #include "AppStateFile.h"
 #include "ParamTesting/ParamTestExpansion.h"
+#include "SaveConverter/SettingsMigrations.h"
 
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
 #include <nlohmann/json.hpp>
 #include <ForgeDebugger.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 
 #include <filesystem>
 #include <algorithm>
@@ -18,36 +21,36 @@ using nlohmann::json;
 
 namespace RocketForgeTraining {
 
-	static const GGL::EnumNames<BootstrapConfig::Mode> BOOTSTRAP_MODE_NAMES = { {
-		{ BootstrapConfig::Mode::New,                "new" },
-		{ BootstrapConfig::Mode::ContinueLatest,     "continueLatest" },
-		{ BootstrapConfig::Mode::ContinueExisting,   "continueExisting" },
-		{ BootstrapConfig::Mode::LoadFromOtherStage, "loadFromOtherStage" },
-	} };
+	static const RocketForge::EnumNames<BootstrapConfig::Mode> BOOTSTRAP_MODE_NAMES = {{
+		{BootstrapConfig::Mode::New, "new"},
+		{BootstrapConfig::Mode::ContinueLatest, "continueLatest"},
+		{BootstrapConfig::Mode::ContinueExisting, "continueExisting"},
+		{BootstrapConfig::Mode::LoadFromOtherStage, "loadFromOtherStage"},
+	}};
 
-	static const GGL::EnumNames<BootstrapConfig::BranchMode> BOOTSTRAP_BRANCH_MODE_NAMES = { {
-		{ BootstrapConfig::BranchMode::ContinueExisting, "continueExisting" },
-		{ BootstrapConfig::BranchMode::ContinueSelected, "continueSelected" },
-		{ BootstrapConfig::BranchMode::CreateNew,        "createNew" },
-	} };
+	static const RocketForge::EnumNames<BootstrapConfig::BranchMode> BOOTSTRAP_BRANCH_MODE_NAMES = {{
+		{BootstrapConfig::BranchMode::ContinueExisting, "continueExisting"},
+		{BootstrapConfig::BranchMode::ContinueSelected, "continueSelected"},
+		{BootstrapConfig::BranchMode::CreateNew, "createNew"},
+	}};
 
-	static const GGL::EnumNames<VersionIncrement> VERSION_INCREMENT_NAMES = { {
-		{ VersionIncrement::None,  "none" },
-		{ VersionIncrement::Minor, "minor" },
-		{ VersionIncrement::Major, "major" },
-	} };
+	static const RocketForge::EnumNames<VersionIncrement> VERSION_INCREMENT_NAMES = {{
+		{VersionIncrement::None, "none"},
+		{VersionIncrement::Minor, "minor"},
+		{VersionIncrement::Major, "major"},
+	}};
 
-	static const GGL::EnumNames<StageParameterOverrideKind> PARAMETER_OVERRIDE_KIND_NAMES = { {
-		{ StageParameterOverrideKind::RewardWeight,   "rewardWeight" },
-		{ StageParameterOverrideKind::Hyperparameter, "hyperparameter" },
-	} };
+	static const RocketForge::EnumNames<StageParameterOverrideKind> PARAMETER_OVERRIDE_KIND_NAMES = {{
+		{StageParameterOverrideKind::RewardWeight, "rewardWeight"},
+		{StageParameterOverrideKind::Hyperparameter, "hyperparameter"},
+	}};
 
-	static const GGL::EnumNames<ModelBenchmarkAgentSetupSource> AGENT_SETUP_SOURCE_NAMES = { {
-		{ ModelBenchmarkAgentSetupSource::SavedSegment, "savedSegment" },
-		{ ModelBenchmarkAgentSetupSource::CurrentAgent, "currentAgent" },
-	} };
+	static const RocketForge::EnumNames<ModelBenchmarkAgentSetupSource> AGENT_SETUP_SOURCE_NAMES = {{
+		{ModelBenchmarkAgentSetupSource::SavedSegment, "savedSegment"},
+		{ModelBenchmarkAgentSetupSource::CurrentAgent, "currentAgent"},
+	}};
 
-	void BootstrapConfig::Serialize(GGL::JsonArchive& ar) {
+	void BootstrapConfig::Serialize(RocketForge::JsonArchive& ar) {
 		ar.EnumField("mode", mode, BOOTSTRAP_MODE_NAMES);
 		ar.EnumField("branchMode", branchMode, BOOTSTRAP_BRANCH_MODE_NAMES);
 		ar.FieldNullIfEmpty("sourceStage", sourceStage);
@@ -55,14 +58,14 @@ namespace RocketForgeTraining {
 		ar.FieldNullIfEmpty("selectedExistingVersionId", selectedExistingVersionId);
 	}
 
-	void StageParameterOverride::Serialize(GGL::JsonArchive& ar) {
+	void StageParameterOverride::Serialize(RocketForge::JsonArchive& ar) {
 		ar.EnumField("kind", kind, PARAMETER_OVERRIDE_KIND_NAMES);
 		ar.Field("group", group);
 		ar.Field("name", name);
 		ar.Field("value", value);
 	}
 
-	void RequestedStageSetup::Serialize(GGL::JsonArchive& ar) {
+	void RequestedStageSetup::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("targetTotalTimesteps", targetTotalTimesteps);
 		ar.Field("branchName", branchName, std::string("main"));
 		ar.EnumField("versionIncrement", versionIncrement, VERSION_INCREMENT_NAMES);
@@ -70,10 +73,28 @@ namespace RocketForgeTraining {
 		ar.Field("bootstrap", bootstrap);
 	}
 
-	void StageSettings::Serialize(GGL::JsonArchive& ar) {
+	void TransferSettings::Serialize(RocketForge::JsonArchive& ar) {
+		ar.Field("teacherAgent", teacherAgent);
+		ar.Field("teacherCheckpoint", teacherCheckpoint);
+		ar.Field("actionMap", actionMap);
+		ar.Field("reverseKlFraction", reverseKlFraction);
+		ar.Field("batchSize", batchSize);
+		ar.Field("microBatchSize", microBatchSize);
+		const RocketForge::TransferEvaluationConfig defaults;
+		if (ar.IsLoading() || evaluationIntervalSteps != defaults.evaluationIntervalSteps)
+			ar.Field("evaluationIntervalSteps", evaluationIntervalSteps, defaults.evaluationIntervalSteps);
+		if (ar.IsLoading() || evaluationGamesPerMode != defaults.evaluationGamesPerMode)
+			ar.Field("evaluationGamesPerMode", evaluationGamesPerMode, defaults.evaluationGamesPerMode);
+		if (ar.IsLoading() || evaluationSeconds != defaults.evaluationSeconds)
+			ar.Field("evaluationSeconds", evaluationSeconds, defaults.evaluationSeconds);
+	}
+
+	void StageSettings::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("stageName", stageName);
 		ar.Field("targetTotalTimesteps", targetTotalTimesteps);
 		ar.Field("branchName", branchName, std::string("main"));
+		if (ar.IsLoading() || transfer)
+			ar.Field("transfer", transfer);
 		ar.Field("warmStartPolicy", warmStartPolicy);
 		ar.Field("warmStartIterations", warmStartIterations);
 		ar.Field("keepRunId", keepRunId);
@@ -84,7 +105,6 @@ namespace RocketForgeTraining {
 		ar.Field("staticOpponentsEnabled", staticOpponentsEnabled);
 		ar.Field("bootstrap", bootstrap);
 		ar.Field("parameterOverrides", parameterOverrides);
-
 		ar.Field("createdSegmentId", createdSegmentId);
 
 		if (ar.IsLoading() || requestedSetup.has_value())
@@ -93,28 +113,22 @@ namespace RocketForgeTraining {
 		if (ar.IsLoading() || startsNewChain)
 			ar.Field("startsNewChain", startsNewChain);
 
-		// The old hand-written loader fell back to the legacy key whenever the resulting VALUE
-		// was empty (not only when the primary key was absent) — match that exactly here rather
-		// than at the shared FieldWithLegacy level, which other tasks rely on for the absent-key rule.
-		if (ar.IsLoading() && createdSegmentId.empty())
-			ar.Field("createdVersionId", createdSegmentId);
-
 		// NOTE: agentSetupOverride and paramTestOrigin are transient and intentionally not serialized.
 	}
 
-	void GlobalSettings::Serialize(GGL::JsonArchive& ar) {
+	void GlobalSettings::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("metricsEnabled", metricsEnabled);
+		ar.Field("debugMetrics", debugMetrics);
 		ar.Field("skillTestingEnabled", skillTestingEnabled);
-		ar.Field("pruneSourceCheckpoints", pruneSourceCheckpoints);
 		ar.Field("persistSegmentSnapshotsDuringTraining", persistSegmentSnapshotsDuringTraining);
-		ar.Field("performanceCoresOnly", performanceCoresOnly);
+		ar.Field("metricsProject", metricsProject);
 		ar.Field("render", render);
 		ar.Field("debug", debug);
 	}
 
-	void ModelBenchmarkSelectedModelSettings::Serialize(GGL::JsonArchive& ar) {
+	void ModelBenchmarkSelectedModelSettings::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("agentName", agentName);
-		ar.Field("buildName", buildName, std::string(GGL::DEFAULT_BUILD_NAME));
+		ar.Field("buildName", buildName, std::string(RocketForge::DEFAULT_BUILD_NAME));
 		ar.Field("stageName", stageName);
 		ar.Field("sourceLabel", sourceLabel);
 		ar.Field("versionId", versionId);
@@ -131,77 +145,107 @@ namespace RocketForgeTraining {
 		ar.Field("colorIndex", colorIndex);
 		ar.Field("latestTimesteps", latestTimesteps);
 		ar.Field("notes", notes);
-		ar.Field("skillRating", skillRating);
+
+		ar.Field("skillMmr", skillRating);
 		ar.Field("hasSkillRating", hasSkillRating);
 	}
 
-	void ModelBenchmarkSettings::Serialize(GGL::JsonArchive& ar) {
-		ar.Field("engineVersion", engineVersion, 2);
-		ar.Field("includeOtherSimulatorResults", includeOtherSimulatorResults, false);
-		ar.Field("fillMissingGames", fillMissingGames, true);
-		ar.Field("allMatchups", allMatchups, true);
-		ar.Field("matchSavedConditions", matchSavedConditions, true);
-		ar.Field("reuseSelectedEngine", reuseSelectedEngine, true);
-		ar.Field("reuseEngineVersions", reuseEngineVersions);
+	static void SerializeBenchmarkGameMode(RocketForge::JsonArchive& ar, RocketSim::GameMode& gameMode) {
+		ar.EnumField("gameMode", gameMode, RocketForge::GAME_MODE_NAMES);
 
+		if (ar.IsLoading() && !IsModelBenchmarkGameMode(gameMode)) {
+			ar.FieldError("gameMode", "the benchmark doesn't play " + RocketForge::FormatGameModeName(gameMode));
+			gameMode = RocketSim::GameMode::SOCCAR;
+		}
+	}
+
+	// JSON keys are text, so each engine version is written as one.
+	static void SerializeEnvironmentKeys(RocketForge::JsonArchive& ar, std::map<int, std::vector<std::string>>& keysByEngine) {
 		std::map<std::string, std::vector<std::string>> environments;
 		if (ar.IsSaving())
-			for (const auto& [engine, keys] : reuseEnvironmentKeys)
+			for (const auto& [engine, keys] : keysByEngine)
 				environments[std::to_string(engine)] = keys;
 
 		ar.Field("reuseEnvironmentKeys", environments);
 
 		if (ar.IsLoading()) {
-			reuseEnvironmentKeys.clear();
+			keysByEngine.clear();
 			for (const auto& [engine, keys] : environments) {
 				try {
-					reuseEnvironmentKeys.emplace(std::stoi(engine), keys);
+					keysByEngine.emplace(std::stoi(engine), keys);
 				} catch (...) {
 				}
 			}
+		}
+	}
 
-			if (!ar.Contains("reuseSelectedEngine") && includeOtherSimulatorResults) {
-				reuseSelectedEngine = false;
-				reuseEngineVersions = { 2, 3 };
-			}
+	void ModelBenchmarkSettings::SwitchGameMode(RocketSim::GameMode newMode) {
+		if (newMode == gameMode)
+			return;
+
+		std::vector<ModelBenchmarkSettings> others;
+		others.swap(otherGameModes);
+
+		ModelBenchmarkSettings next = *this;
+		next.gameMode = newMode;
+		next.presetName.clear();
+		next.reuseSelectedEngine = true;
+		next.reuseEngineVersions.clear();
+		next.reuseEnvironmentKeys.clear();
+		next.selectedModels.clear();
+
+		const auto stored = std::find_if(others.begin(), others.end(), [newMode](const ModelBenchmarkSettings& setup) {
+			return setup.gameMode == newMode;
+		});
+
+		if (stored != others.end()) {
+			next = std::move(*stored);
+			others.erase(stored);
 		}
 
-		if (ar.IsLoading()) {
-			const bool selectedLegacy = std::find(reuseEngineVersions.begin(), reuseEngineVersions.end(), 0) != reuseEngineVersions.end();
-			const bool selectedV2 = std::find(reuseEngineVersions.begin(), reuseEngineVersions.end(), 2) != reuseEngineVersions.end();
-			if (selectedLegacy) {
-				const auto legacy = reuseEnvironmentKeys.find(0);
-				const auto v2 = reuseEnvironmentKeys.find(2);
+		next.stageFilter = stageFilter;
+		next.hideImportedModels = hideImportedModels;
+		next.libraryPath = libraryPath;
 
-				// A missing entry selects all environments, so the merged v2 entry must stay missing too.
-				if (legacy == reuseEnvironmentKeys.end() || (selectedV2 && v2 == reuseEnvironmentKeys.end())) {
-					reuseEnvironmentKeys.erase(2);
-				} else {
-					std::vector<std::string> keys = legacy->second;
-					for (std::string& key : keys)
-						if (key == "legacy-major:0,")
-							key = "legacy-major:2,";
+		others.push_back(std::move(*this));
+		next.otherGameModes = std::move(others);
+		*this = std::move(next);
+	}
 
-					if (selectedV2)
-						keys.insert(keys.end(), v2->second.begin(), v2->second.end());
+	/** Each setup is saved under its mode's name, so a hand-edited file can't hold two for one mode. */
+	static void SerializeOtherGameModes(RocketForge::JsonArchive& ar, ModelBenchmarkSettings& settings) {
+		std::map<std::string, ModelBenchmarkSettings> setups;
 
-					std::sort(keys.begin(), keys.end());
-					keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-					reuseEnvironmentKeys[2] = std::move(keys);
-				}
+		if (ar.IsSaving())
+			for (const ModelBenchmarkSettings& setup : settings.otherGameModes)
+				setups[RocketForge::FormatGameModeName(setup.gameMode)] = setup;
 
-				for (int& engine : reuseEngineVersions)
-					if (engine == 0)
-						engine = 2;
+		if (ar.IsLoading() || !setups.empty())
+			ar.Field("otherGameModes", setups);
 
-				std::sort(reuseEngineVersions.begin(), reuseEngineVersions.end());
-				reuseEngineVersions.erase(std::unique(reuseEngineVersions.begin(), reuseEngineVersions.end()), reuseEngineVersions.end());
-			}
+		if (!ar.IsLoading())
+			return;
 
-			reuseEnvironmentKeys.erase(0);
+		settings.otherGameModes.clear();
+
+		for (auto& [name, setup] : setups) {
+			RocketSim::GameMode mode;
+			if (!RocketForge::TryParseGameMode(name, mode) || !IsModelBenchmarkGameMode(mode) || mode == settings.gameMode)
+				continue;
+
+			setup.gameMode = mode;
+			setup.otherGameModes.clear();
+			settings.otherGameModes.push_back(std::move(setup));
 		}
+	}
 
-		ar.Field("ratingTargetsOnly", ratingTargetsOnly, false);
+	void ModelBenchmarkSettings::Serialize(RocketForge::JsonArchive& ar) {
+		SerializeBenchmarkGameMode(ar, gameMode);
+		ar.Field("engineVersion", engineVersion);
+		ar.Field("fillMissingGames", fillMissingGames, true);
+		ar.Field("reuseSelectedEngine", reuseSelectedEngine, true);
+		ar.Field("reuseEngineVersions", reuseEngineVersions);
+		SerializeEnvironmentKeys(ar, reuseEnvironmentKeys);
 		ar.Field("presetName", presetName);
 		ar.Field("stageFilter", stageFilter);
 		ar.Field("hideImportedModels", hideImportedModels);
@@ -215,17 +259,21 @@ namespace RocketForgeTraining {
 		ar.Field("kickoffTemperature", kickoffTemperature, 0.70f);
 		ar.Field("betterConfidence", betterConfidence);
 		ar.Field("stopWhenRankingKnown", stopWhenRankingKnown);
-		ar.Field("eloRangeConfidence", eloRangeConfidence);
-		ar.Field("maxEloUncertaintyRange", maxEloUncertaintyRange);
+		ar.Field("mmrRangeConfidence", mmrRangeConfidence);
+
+		ar.Field("maxMmrUncertaintyRange", maxMmrUncertaintyRange);
+
 		ar.Field("runUntilMaxGames", runUntilMaxGames);
 		ar.Field("collectOptionalStats", collectOptionalStats);
 		ar.Field("seed", seed);
 		ar.Field("selectedModels", selectedModels);
+
+		SerializeOtherGameModes(ar, *this);
 	}
 
 	std::string SerializeModelBenchmarkSettings(const ModelBenchmarkSettings& settings) {
 		json value;
-		GGL::JsonSave(settings, value);
+		RocketForge::JsonSave(settings, value);
 
 		return value.dump();
 	}
@@ -233,58 +281,55 @@ namespace RocketForgeTraining {
 	ModelBenchmarkSettingsLoadResult DeserializeModelBenchmarkSettings(const std::string& text) {
 		ModelBenchmarkSettingsLoadResult result;
 		try {
-			const json value = json::parse(text);
-			result.errors = GGL::JsonLoad(value, result.value);
-			if (!value.contains("reuseSelectedEngine") && result.value.includeOtherSimulatorResults) {
-				result.value.reuseSelectedEngine = false;
-				result.value.reuseEngineVersions = { 2, 3 };
-			}
-
+			json value = json::parse(text);
+			RocketForge::MigrateModelBenchmarkSettings(value);
+			result.errors = RocketForge::JsonLoad(value, result.value);
 			result.ok = result.errors.empty();
 		} catch (const std::exception& error) {
-			result.errors.push_back(error.what());
+			result.errors.push_back({.message = error.what()});
 		}
 
 		return result;
 	}
 
-	int RequiredSchemaVersion(const ForgeSettings& settings) {
-		const bool usesNewChain = std::any_of(
-			settings.stages.begin(), settings.stages.end(), [](const StageSettings& stage) { return stage.startsNewChain; });
-
-		return settings.paramTest.has_value() || usesNewChain ? 2 : 1;
-	}
-
-	void ForgeSettings::Serialize(GGL::JsonArchive& ar) {
+	void ForgeSettings::Serialize(RocketForge::JsonArchive& ar) {
 		if (ar.IsSaving()) {
-			int requiredVersion = RequiredSchemaVersion(*this);
-			ar.Field("schemaVersion", requiredVersion);
+			int currentVersion = kForgeSettingsSchemaVersion;
+			ar.Field("schemaVersion", currentVersion);
 		} else {
 			ar.Field("schemaVersion", schemaVersion);
 		}
 
 		ar.Field("agentName", agentName);
-		ar.Field("buildName", buildName, std::string(GGL::DEFAULT_BUILD_NAME));
+		ar.Field("buildName", buildName, std::string(RocketForge::DEFAULT_BUILD_NAME));
 		ar.Field("globals", globals);
 
 		// A param-test file is a different document from a queue: it never carries stages.
 		if (ar.IsLoading() || !paramTest.has_value())
 			ar.Field("stages", stages);
 
+		if (ar.IsLoading() || !finishedRunSegmentIds.empty())
+			ar.Field("finishedRunSegmentIds", finishedRunSegmentIds);
+
 		if (paramTest.has_value() || ar.Contains("paramTest"))
 			ar.Field("paramTest", paramTest);
 	}
 
 	ForgeSettingsLoadResult LoadForgeSettings(const fs::path& path) {
-		ForgeSettingsLoadResult result = GGL::JsonLoadFromFileWithSchema<ForgeSettings>(
-			path, "schemaVersion", kForgeSettingsMinSchemaVersion, kForgeSettingsSchemaVersion);
+		ForgeSettingsLoadResult result = RocketForge::JsonLoadFromFileWithSchema<ForgeSettings>(
+			path,
+			"schemaVersion",
+			kForgeSettingsMinSchemaVersion,
+			kForgeSettingsSchemaVersion,
+			RocketForge::MigrateForgeSettings
+		);
 
 		if (!result.ok)
 			return result;
 
 		if (!result.value.stages.empty() && result.value.paramTest.has_value()) {
 			result.ok = false;
-			result.errors.push_back("a preset holds either stages or paramTest, not both");
+			result.errors.push_back({.message = "a preset holds either stages or paramTest, not both"});
 			return result;
 		}
 
@@ -300,7 +345,7 @@ namespace RocketForgeTraining {
 		// No schema key in this file; field-level errors were always ignored here, so a
 		// successfully parsed file loads ok (errors are carried for diagnostics only).
 		ModelBenchmarkSettingsLoadResult result;
-		result.ok = GGL::JsonLoadFromFile(path, result.value, result.errors);
+		result.ok = RocketForge::JsonLoadFromFile(path, result.value, result.errors, RocketForge::MigrateModelBenchmarkSettings);
 		return result;
 	}
 
@@ -362,7 +407,7 @@ namespace RocketForgeTraining {
 		ForgeSettings s;
 		s.schemaVersion = kForgeSettingsSchemaVersion;
 		s.agentName     = agentName;
-		s.buildName     = GGL::DEFAULT_BUILD_NAME;
+		s.buildName = RocketForge::DEFAULT_BUILD_NAME;
 		StageSettings st;
 		st.stageName            = stageName;
 		st.targetTotalTimesteps = UINT64_MAX;  // "run until stopped" sentinel — no timestep cap.

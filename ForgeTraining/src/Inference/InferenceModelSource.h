@@ -1,15 +1,15 @@
 #pragma once
 
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
 
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 
-class Agent; // global namespace; see GigaLearnInfer/Agent.h
+class Agent; // global namespace; see RocketForgeInference/Agents/Agent.h
 
-namespace GGL {
+namespace RocketForge {
 	struct InferUnit;
 }
 namespace RLGC {
@@ -33,7 +33,7 @@ namespace RocketForge
 		/** Numbered checkpoint folder holding POLICY.lt / INFERENCE_POLICY.json / RUNNING_STATS.json. */
 		std::filesystem::path checkpointFolder;
 
-		/** training_setup.json to apply to the fresh agent, or empty to keep the current setup. */
+		/** Saved training or standalone agent setup to apply, or empty to keep the current setup. */
 		std::filesystem::path setupSnapshotPath;
 	};
 
@@ -44,16 +44,15 @@ namespace RocketForge
 	InferenceModelSource FromSegmentCheckpoint(std::string agentName, std::filesystem::path checkpointFolder);
 
 	/**
-	 * Imported-model source: resolves the model folder under importedRoot and leaves the
-	 * snapshot path empty (imported/scripted policies define their network via
-	 * INFERENCE_POLICY.json through the agent's MakeInferenceModels).
+	 * Resolves the imported model folder and any accompanying setup.
+	 * Scripted policies still construct their model through the registered agent's MakeInferenceNetworks.
 	 */
 	InferenceModelSource FromImportedModel(std::string agentName, std::filesystem::path importedRoot);
 
 	/**
 	 * Static-opponent source: dispatches on the entry's checkpoint layout — a segment
 	 * checkpoint (.../checkpoints/<timesteps>) derives its training_setup snapshot, an
-	 * imported model folder does not. Uses the entry's own source agent, which may differ
+	 * imported model folder uses its own accompanying setup. Uses the entry's own source agent, which may differ
 	 * from the agent being debugged.
 	 */
 	InferenceModelSource FromStaticOpponentEntry(const RocketForgeTraining::StaticOpponentSelectionEntry& entry);
@@ -61,9 +60,10 @@ namespace RocketForge
 	/** Result of ResolveInferenceAgent: a ready-to-use agent plus what was applied. */
 	struct ResolvedInferenceAgent
 	{
-		/** Created, snapshot applied, modelPath set. */
+		/** Created and snapshot applied; its modelPath stays the bot's own. */
 		std::unique_ptr<Agent> agent;
 
+		/** The weights to load; the only record of which checkpoint this agent plays. */
 		std::filesystem::path checkpointFolder;
 
 		/** Set iff a snapshot was loaded and applied. */
@@ -71,22 +71,22 @@ namespace RocketForge
 	};
 
 	/**
-	 * Creates the named agent, applies saved setup, and sets its modelPath.
+	 * Creates the named agent and applies saved setup.
 	 * An absent historical snapshot retains current network settings but resolves simulator/prediction to v2.
 	 * Unknown agents and malformed existing snapshots throw instead of changing setup silently.
 	 */
 	ResolvedInferenceAgent ResolveInferenceAgent(const InferenceModelSource& source);
 
 	/**
-	 * Convenience: builds an InferUnit through the agent's own MakeInferenceModels ctor so
-	 * imported/scripted inference policies load. obsBuilder/actionParser must have been made
-	 * from resolved.agent and outlive the returned InferUnit.
+	 * Builds an InferUnit through the agent's own MakeInferenceNetworks, so imported and scripted inference policies load.
+	 * obsBuilder and actionParser must have been made from resolved.agent, and must outlive the returned InferUnit.
 	 */
-	std::unique_ptr<GGL::InferUnit> MakeInferUnit(
+	std::unique_ptr<RocketForge::InferUnit> MakeInferUnit(
 		const ResolvedInferenceAgent& resolved,
 		RLGC::ObsBuilder* obsBuilder,
 		RLGC::ActionParser* actionParser,
-		bool useGPU);
+		bool useGPU
+	);
 
 	/** Outcome of loading a model folder into an agent's inference networks, without playing it. */
 	struct ModelFitCheck

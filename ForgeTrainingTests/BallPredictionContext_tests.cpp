@@ -6,6 +6,7 @@
 #include <RLGymCPP/BallPrediction/ProfiledObsBuilder.h>
 #include <RLGymCPP/Gamestates/GameState.h>
 #include <RocketSim/Arena.h>
+#include <RocketSim/BallPredTracker.h>
 
 #include <memory>
 #include <stdexcept>
@@ -17,7 +18,7 @@ namespace
 {
 	constexpr float PROBE_SECONDS = 0.5f;
 
-	/** Observes the predicted ball position and the context it was built under. **/
+	/** Observes the predicted ball position and the context it was built under. */
 	class ProbeObs : public RLGC::ObsBuilder {
 	public:
 		RLGC::FList BuildObs(const RLGC::Player&, const RLGC::GameState& state) override {
@@ -33,7 +34,7 @@ namespace
 		bool throwOnBuild = false;
 	};
 
-	/** Falls steeply onto the field so the probe horizon spans a bounce, where engines diverge. **/
+	/** Falls steeply onto the field so the probe horizon spans a bounce, where engines diverge. */
 	BallState MakeBouncingBall() {
 		BallState ball;
 		ball.pos = Vec(300, -200, 250);
@@ -178,4 +179,66 @@ TEST(BallPredictionContext, DropshotPredictionFollowsTheMatchTiles)
 	arena->SetDropshotTilesState(broken);
 
 	EXPECT_LT(context->Predict(arena->ball->GetState(), arena->tickCount, 1.5f).pos.z, 0);
+}
+
+TEST(BallPredictionContext, V3ModelOnAV2MatchSeesTheHorizonItTrainedOn) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	ROCKETFORGE_REQUIRE_ENGINE(EngineId::V2);
+	ROCKETFORGE_REQUIRE_ENGINE(EngineId::V3);
+
+	ArenaConfig config = {};
+	config.engine = EngineId::V3;
+	const std::unique_ptr<Arena> trained(Arena::Create(GameMode::SOCCAR, config));
+	config.engine = EngineId::V2;
+	const std::unique_ptr<Arena> match(Arena::Create(GameMode::SOCCAR, config));
+
+	for (Arena* arena : {trained.get(), match.get()})
+		arena->ball->SetState(MakeBouncingBall());
+
+	// Whole and in-between ticks, each on a new predictor so every one is the farthest it has predicted.
+	for (const float seconds : {0.1f, 0.25f, 0.5f, 0.504f, 1.f, 1.5f, 2.f}) {
+		SCOPED_TRACE(seconds);
+		const std::shared_ptr<BP::Context> context = BP::Acquire(nullptr, GameMode::SOCCAR, EngineId::V3);
+		const Vec actual = context->Predict(match->ball->GetState(), match->tickCount, seconds).pos;
+
+		const std::unique_ptr<Arena> fresh(trained->Clone());
+		ExpectSamePosition(actual, fresh->GetFutureBallState(seconds).pos);
+	}
+}
+
+TEST(BallPredictionContext, PredictionDuringAKickoffLaunchesTheBallOnTime) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	ROCKETFORGE_REQUIRE_ENGINE(EngineId::V3);
+	ROCKETFORGE_REQUIRE_DROPSHOT_MESHES();
+	ROCKETFORGE_REQUIRE_HOOPS_MESHES();
+
+	const int ticksIntoKickoff = 20;
+	const float seconds = 0.5f;
+	const float restingSpeed = 0.001f;
+
+	for (GameMode mode : {GameMode::DROPSHOT, GameMode::HOOPS}) {
+		SCOPED_TRACE(GAMEMODE_STRS[static_cast<int>(mode)]);
+		ArenaConfig config = {};
+		config.engine = EngineId::V3;
+		const std::unique_ptr<Arena> arena(Arena::Create(mode, config));
+		arena->ResetToRandomKickoff();
+		arena->Step(ticksIntoKickoff);
+		const BallState waiting = arena->ball->GetState();
+		ASSERT_LT(waiting.vel.Length(), restingSpeed);
+
+		const std::shared_ptr<BP::Context> context = BP::Acquire(nullptr, mode, EngineId::V3);
+		const Vec predicted = context->Predict(waiting, arena->tickCount, seconds).pos;
+
+		// A new arena given the ball, as RLBot's prediction arena is every packet.
+		const std::unique_ptr<Arena> copy(Arena::Create(mode, config));
+		copy->ball->SetState(waiting);
+		const Vec copied = copy->GetFutureBallState(seconds).pos;
+
+		// A prediction's first tick is the ball as it is, so its farthest one is one tick short of its length.
+		arena->Step(static_cast<int>(BallPredTracker::TicksForTime(seconds, arena->GetTickRate())) - 1);
+		const Vec actual = arena->ball->GetState().pos;
+		ASSERT_GT(actual.z, waiting.pos.z + 100);
+		ExpectSamePosition(predicted, actual);
+		ExpectSamePosition(copied, actual);
+	}
 }

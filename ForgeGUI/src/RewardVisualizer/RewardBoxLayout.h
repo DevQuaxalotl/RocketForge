@@ -10,23 +10,23 @@ namespace ForgeGUI {
 // without linking Qt/ForgeGUI.
 
 struct RewardBoxMetrics {
-    /** Rewards currently enabled in this category (shown without scrolling). **/
+    /** Rewards currently enabled in this category (shown without scrolling). */
     int enabledRows = 0;
-    /** All rewards in this category (enabled + disabled). **/
+    /** All rewards in this category (enabled + disabled). */
     int totalRows   = 0;
 };
 
 struct RewardBoxLayoutConfig {
     /** Per-row height in pixels. The live GUI passes the table's *measured* row
-     *  height; the default matches the QTableWidget default section size. **/
+     *  height; the default matches the QTableWidget default section size. */
     int rowHeight    = 20;
-    /** Table horizontal-header height in pixels (measured by the GUI at runtime). **/
+    /** Table horizontal-header height in pixels (measured by the GUI at runtime). */
     int headerHeight = 24;
-    /** Rows each box keeps visible before leftover space is shared, when space allows. **/
+    /** Rows each box keeps visible before leftover space is shared, when space allows. */
     int minRows      = 3;
     /** Disabled rows kept visible below the enabled ones in the desired height.
      *  The box never grows past enabled + this (the remaining disabled rows scroll), so quiet boxes stay compact.
-     *  Default 0 keeps the pure unit tests stable; the live GUI sets this to 2. **/
+     *  Default 0 keeps the pure unit tests stable; the live GUI sets this to 2. */
     int extraVisibleRows = 0;
 };
 

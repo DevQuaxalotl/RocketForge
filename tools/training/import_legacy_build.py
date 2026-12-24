@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import shutil
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,10 @@ from pathlib import Path
 
 MODEL_FILE_NAMES = {"POLICY.lt", "SHARED_HEAD.lt"}
 VERSION_RE = re.compile(r"^v(\d+)\.(\d+)$", re.IGNORECASE)
+
+# RocketForge writes this file into a Models folder whose saves are newer than the ones this script writes.
+SAVE_FORMAT_FILE_NAME = "save_format.json"
+BUILD_FOLDER_NAMES = ("segments", "recent_policy_versions", "skill_benchmarks")
 
 
 @dataclass(frozen=True)
@@ -184,22 +189,22 @@ def find_legacy_segments(training_root: Path) -> list[LegacySegment]:
     return segments
 
 
-def load_existing_segment_ids(build_root: Path) -> set[str]:
-    ids: set[str] = set()
-    segments_root = build_root / "segments"
-    if not segments_root.exists():
-        return ids
+def require_new_build(models_root: Path, build_root: Path) -> None:
+    if (models_root / SAVE_FORMAT_FILE_NAME).exists():
+        raise ValueError(
+            f"{models_root} already holds saves in RocketForge's current format, which this import would damage. "
+            "Import into the Models folder of a new agent, then convert it with ForgeConsoleTrainer upgrade-saves."
+        )
 
-    for segment_json in segments_root.glob("*/segment.json"):
-        data = read_json(segment_json, {})
-        segment_id = data.get("segment_id")
-        if isinstance(segment_id, str) and segment_id:
-            ids.add(segment_id)
-    return ids
+    has_saves = (build_root / "build.json").exists() or any(
+        folder.is_dir() and any(folder.iterdir()) for folder in (build_root / name for name in BUILD_FOLDER_NAMES)
+    )
+    if has_saves:
+        raise ValueError(f"{build_root} is already a build. Move the legacy folder into a new build folder and import it there.")
 
 
-def assign_segments(build_root: Path, segments: list[LegacySegment]) -> None:
-    existing_ids = load_existing_segment_ids(build_root)
+def assign_segments(segments: list[LegacySegment]) -> None:
+    existing_ids: set[str] = set()
     previous_segment: LegacySegment | None = None
 
     for segment in segments:
@@ -216,18 +221,15 @@ def assign_segments(build_root: Path, segments: list[LegacySegment]) -> None:
         previous_segment = segment
 
 
-def copy_tree(source: Path, destination: Path, dry_run: bool, overwrite: bool) -> None:
+def copy_tree(source: Path, destination: Path, dry_run: bool) -> None:
     if destination.exists():
-        if not overwrite:
-            raise FileExistsError(f"Destination already exists: {destination}")
-        if not dry_run:
-            shutil.rmtree(destination)
+        raise FileExistsError(f"Destination already exists: {destination}")
 
     if not dry_run:
         shutil.copytree(source, destination)
 
 
-def import_segments(build_root: Path, build_name: str, segments: list[LegacySegment], dry_run: bool, overwrite: bool) -> None:
+def import_segments(build_root: Path, build_name: str, segments: list[LegacySegment], dry_run: bool) -> None:
     imported_at = timestamp()
     for segment in segments:
         segment_root = build_root / "segments" / segment.folder_name
@@ -236,7 +238,7 @@ def import_segments(build_root: Path, build_name: str, segments: list[LegacySegm
             checkpoints_root.mkdir(parents=True, exist_ok=True)
 
         for checkpoint in segment.checkpoints:
-            copy_tree(checkpoint.path, checkpoints_root / str(checkpoint.timesteps), dry_run, overwrite)
+            copy_tree(checkpoint.path, checkpoints_root / str(checkpoint.timesteps), dry_run)
 
         checkpoint_entries = [
             {
@@ -324,7 +326,7 @@ def update_build_metadata(models_root: Path, build_root: Path, build_name: str, 
             write_json(static_versions_path, {"schema_version": 1, "static_versions": []})
 
 
-def import_recent_policy_versions(legacy_import_root: Path, build_root: Path, dry_run: bool, overwrite: bool) -> int:
+def import_recent_policy_versions(legacy_import_root: Path, build_root: Path, dry_run: bool) -> int:
     count = 0
     for legacy_name in ("Recent Policy Versions", "recent_policy_versions"):
         legacy_root = legacy_import_root / legacy_name
@@ -338,10 +340,10 @@ def import_recent_policy_versions(legacy_import_root: Path, build_root: Path, dr
         for entry in legacy_root.iterdir():
             destination = destination_root / entry.name
             if entry.is_dir():
-                copy_tree(entry, destination, dry_run, overwrite)
+                copy_tree(entry, destination, dry_run)
                 count += 1
             elif entry.is_file():
-                if destination.exists() and not overwrite:
+                if destination.exists():
                     raise FileExistsError(f"Destination already exists: {destination}")
                 if not dry_run:
                     shutil.copy2(entry, destination)
@@ -362,7 +364,6 @@ def import_skill_benchmarks(
     agent_name: str,
     segment_map: dict[tuple[str, str], str],
     dry_run: bool,
-    overwrite: bool,
 ) -> int:
     legacy_root = legacy_import_root / "Skill Benchmarks"
     if not legacy_root.exists():
@@ -384,7 +385,7 @@ def import_skill_benchmarks(
         segment_id = segment_map.get((stage_name, legacy_version), legacy_version)
         folder_name = f"{segment_id}_{timesteps}_{sanitize_folder_part(stage_name)}"
 
-        copy_tree(benchmark_folder, destination_root / folder_name, dry_run, overwrite)
+        copy_tree(benchmark_folder, destination_root / folder_name, dry_run)
 
         new_stats = dict(stats)
         new_stats["benchmark_folder_name"] = folder_name
@@ -415,7 +416,7 @@ def import_skill_benchmarks(
     return len(benchmark_entries)
 
 
-def import_legacy_build(legacy_import_root: Path, dry_run: bool, overwrite: bool) -> None:
+def import_legacy_build(legacy_import_root: Path, dry_run: bool) -> None:
     layout = resolve_legacy_layout(legacy_import_root)
     legacy_import_root = layout.source_root
     build_root = layout.build_root
@@ -424,8 +425,12 @@ def import_legacy_build(legacy_import_root: Path, dry_run: bool, overwrite: bool
     build_name = build_root.name
     agent_name = agent_root.name
 
+    require_new_build(models_root, build_root)
     segments = find_legacy_segments(layout.training_root)
-    assign_segments(build_root, segments)
+    if not segments:
+        raise ValueError(f"No legacy checkpoints found under {layout.training_root}")
+
+    assign_segments(segments)
     segment_map = {
         (segment.stage_name, segment.legacy_version_id): segment.segment_id
         for segment in segments
@@ -445,10 +450,10 @@ def import_legacy_build(legacy_import_root: Path, dry_run: bool, overwrite: bool
         (build_root / "recent_policy_versions").mkdir(parents=True, exist_ok=True)
         (build_root / "skill_benchmarks").mkdir(parents=True, exist_ok=True)
 
-    import_segments(build_root, build_name, segments, dry_run, overwrite)
+    import_segments(build_root, build_name, segments, dry_run)
     update_build_metadata(models_root, build_root, build_name, segments, dry_run)
-    recent_count = import_recent_policy_versions(legacy_import_root, build_root, dry_run, overwrite)
-    benchmark_count = import_skill_benchmarks(legacy_import_root, build_root, agent_name, segment_map, dry_run, overwrite)
+    recent_count = import_recent_policy_versions(legacy_import_root, build_root, dry_run)
+    benchmark_count = import_skill_benchmarks(legacy_import_root, build_root, agent_name, segment_map, dry_run)
 
     print(f"Recent policy entries imported: {recent_count}")
     print(f"Skill benchmarks imported: {benchmark_count}")
@@ -459,10 +464,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("legacy_import_root", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="Print the planned import without writing files.")
-    parser.add_argument("--overwrite", action="store_true", help="Replace destination folders if they already exist.")
     args = parser.parse_args()
 
-    import_legacy_build(args.legacy_import_root, args.dry_run, args.overwrite)
+    try:
+        import_legacy_build(args.legacy_import_root, args.dry_run)
+    except ValueError as error:
+        sys.exit(f"Nothing was imported: {error}")
+    except FileExistsError as error:
+        folders = ", ".join(BUILD_FOLDER_NAMES)
+        sys.exit(f"The import stopped partway: {error}. Delete the build's {folders} and build.json before trying again.")
 
 
 if __name__ == "__main__":

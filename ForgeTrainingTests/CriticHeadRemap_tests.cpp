@@ -2,8 +2,8 @@
 
 #include "TestSupport.h"
 
-#include <GigaLearnCPP/PPO/DecomposedCritic.h>
-#include <GigaLearnCPP/PPO/PPOLearner.h>
+#include <RocketForgeLearner/Critic/DecomposedCritic.h>
+#include <RocketForgeLearner/Algorithms/PPO/PPOLearner.h>
 
 #include <filesystem>
 #include <fstream>
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-using namespace GGL;
+using namespace RocketForge;
 
 namespace {
 	template <typename Fn>
@@ -31,22 +31,27 @@ namespace {
 		ModelConfig config(partialConfig);
 		config.numInputs = 4;
 		config.numOutputs = numHeads;
-		return std::make_unique<Model>("critic", config, torch::Device(torch::kCPU));
+		return std::make_unique<Model>(RocketForge::CRITIC_MODEL_NAME, config, torch::Device(torch::kCPU));
 	}
 
-	PPOLearnerConfig MakeTinyPPOConfig() {
-		PPOLearnerConfig config = {};
-		config.tsPerItr = 8;
-		config.batchSize = 8;
-		config.microBatchSize = 4;
-		config.epochs = 1;
-		config.policyLR = 1e-3f;
-		config.criticLR = 1e-3f;
+	RocketForge::LearnerConfig MakeTinyPPOConfig() {
+		RocketForge::LearnerConfig config = {};
+		RocketForge::ApplyVersion1Defaults(config);
+		config.rollout.timestepsPerIteration = 8;
+		config.rollout.batchSize = 8;
+		config.rollout.microBatchSize = 4;
+		config.critic.decomposed.enabled = true;
+		config.critic.networkCount = 2;
+		config.PPO().useGoalCritic.reset();
+		config.PPO().useReachability.reset();
+		config.PPO().epochs = 1;
+		config.training.policy.learningRate = 1e-3f;
+		config.training.critic.learningRate = 1e-3f;
 
-		config.sharedHead.layerSizes = { 8 };
-		config.sharedHead.addOutputLayer = false;
-		config.policy.layerSizes = { 8 };
-		config.critic.layerSizes = { 8 };
+		config.networks.sharedHead.layerSizes = { 8 };
+		config.networks.sharedHead.addOutputLayer = false;
+		config.networks.policy.layerSizes = { 8 };
+		config.networks.critic.layerSizes = { 8 };
 		return config;
 	}
 }
@@ -55,20 +60,18 @@ TEST(CriticHeadRemap, CopiesTrunkAndRowsByName) {
 	torch::manual_seed(5);
 	std::unique_ptr<Model> saved = MakeTestCritic(2);
 	std::unique_ptr<Model> critic = MakeTestCritic(3);
-	critic->_seqHalfOutdated = false;
 
 	RemapCriticHeads(*critic, *saved, { "A", "B" }, { "B", "C", "A" });
 
 	torch::NoGradGuard noGrad;
 	torch::Tensor inputs = torch::randn({ 6, 4 });
-	torch::Tensor savedValues = saved->Forward(inputs, false);
-	torch::Tensor values = critic->Forward(inputs, false);
+	torch::Tensor savedValues = saved->Forward(inputs);
+	torch::Tensor values = critic->Forward(inputs);
 
 	// Matching outputs on random inputs means both the trunk and each kept row were copied.
 	ASSERT_TRUE(torch::allclose(values.select(1, 0), savedValues.select(1, 1)));
 	ASSERT_TRUE(torch::allclose(values.select(1, 2), savedValues.select(1, 0)));
 	ASSERT_EQ(values.select(1, 1).abs().max().item<float>(), 0.f);
-	ASSERT_TRUE(critic->_seqHalfOutdated);
 }
 
 TEST(CriticHeadRemap, TrunkShapeMismatchIsFatal) {
@@ -102,7 +105,8 @@ TEST(CriticHeadRemap, LearnerLoadsPolicyAndRemapsCriticWithoutItsOptimizer) {
 	const std::filesystem::path folder = RocketForgeTests::TestTempDir();
 
 	torch::manual_seed(11);
-	PPOLearner saved(4, 3, MakeTinyPPOConfig(), torch::kCPU, true, 2);
+	auto savedConfig = MakeTinyPPOConfig();
+	PPOLearner saved(4, 3, savedConfig, torch::kCPU, true, 2);
 	saved.SaveTo(folder);
 
 	// The saved critic optimizer belongs to the old output rows; loading it would throw on this content.
@@ -111,19 +115,24 @@ TEST(CriticHeadRemap, LearnerLoadsPolicyAndRemapsCriticWithoutItsOptimizer) {
 		criticOptimizer << "not an optimizer";
 	}
 
-	PPOLearner loaded(4, 3, MakeTinyPPOConfig(), torch::kCPU, true, 3);
+	auto loadedConfig = MakeTinyPPOConfig();
+	PPOLearner loaded(4, 3, loadedConfig, torch::kCPU, true, 3);
 	loaded.LoadFromRemappingCriticHeads(folder, { "A", "B" }, { "B", "C", "A" });
 
-	ASSERT_TRUE(torch::equal(loaded.models["policy"]->CopyParams(), saved.models["policy"]->CopyParams()));
-	ASSERT_TRUE(torch::equal(loaded.models["shared_head"]->CopyParams(), saved.models["shared_head"]->CopyParams()));
+	ASSERT_TRUE(torch::equal(loaded.Networks().Policy().CopyParams(), saved.Networks().Policy().CopyParams()));
+	ASSERT_TRUE(torch::equal(loaded.Networks().SharedHead()->CopyParams(), saved.Networks().SharedHead()->CopyParams()));
 
 	torch::NoGradGuard noGrad;
-	torch::Tensor features = torch::randn({ 5, saved.models["critic"]->config.numInputs });
-	torch::Tensor savedValues = saved.models["critic"]->Forward(features, false);
-	torch::Tensor values = loaded.models["critic"]->Forward(features, false);
-	ASSERT_TRUE(torch::allclose(values.select(1, 0), savedValues.select(1, 1)));
-	ASSERT_TRUE(torch::allclose(values.select(1, 2), savedValues.select(1, 0)));
-	ASSERT_EQ(values.select(1, 1).abs().max().item<float>(), 0.f);
+	torch::Tensor features = torch::randn({5, saved.Networks().Critic()->config.numInputs});
+	for (const char* name : { "critic", "critic2" }) {
+		ASSERT_NE(saved.FindModel(name), nullptr);
+		ASSERT_NE(loaded.FindModel(name), nullptr);
+		torch::Tensor savedValues = saved.FindModel(name)->Forward(features);
+		torch::Tensor values = loaded.FindModel(name)->Forward(features);
+		ASSERT_TRUE(torch::allclose(values.select(1, 0), savedValues.select(1, 1)));
+		ASSERT_TRUE(torch::allclose(values.select(1, 2), savedValues.select(1, 0)));
+		ASSERT_EQ(values.select(1, 1).abs().max().item<float>(), 0.f);
+	}
 
 	std::filesystem::remove_all(folder);
 }

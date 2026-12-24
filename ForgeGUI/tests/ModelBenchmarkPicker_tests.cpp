@@ -1,4 +1,5 @@
 #include "test_runner.h"
+#include "GuiTestSupport.h"
 #include <ModelBenchmark/ModelBenchmarkEngine.h>
 #include "ModelBenchmark/ModelBenchmarkWidget.h"
 #include "ModelBenchmark/ModelBenchmarkWorker.h"
@@ -37,7 +38,8 @@
 #include <QTemporaryDir>
 
 #include <iostream>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
 #include <fstream>
 #include <QJsonDocument>
@@ -54,9 +56,10 @@ class ModelBenchmarkPickerTests {
 public:
     static void PublicModelHistory() {
         using namespace RocketForgeTraining;
-        AgentRegistry::Register("HistoryFixture", [] { return std::make_unique<Agent>(); });
+        AgentRegistry::RegisterOrReplace("HistoryFixture", [] { return std::make_unique<Agent>(); });
         QTemporaryDir directory;
         ASSERT_TRUE(directory.isValid());
+        RocketForge::WriteSaveFormatMarker(directory.path().toStdString());
         ModelBenchmarkWidget widget(nullptr, PERSIST_SETUP);
         widget.m_loadingPersistedSetup = true;
         ASSERT_TRUE(widget.m_savedResultsWidget->OpenLibrary(directory.filePath("history.sqlite").toStdString(), SHOW_ERRORS));
@@ -256,7 +259,7 @@ public:
 
     static void StoppedRunsPreserveGames() {
         using namespace RocketForgeTraining;
-        AgentRegistry::Register("StoppedFixture", [] { return std::make_unique<Agent>(); });
+        AgentRegistry::RegisterOrReplace("StoppedFixture", [] { return std::make_unique<Agent>(); });
 
         // Exercise normal cancellation and both missing-final-result outcomes through the real autosave path.
         for (int scenario = 0; scenario < 3; ++scenario) {
@@ -271,6 +274,9 @@ public:
             widget.m_mode1v1Check->setChecked(true);
             widget.m_mode2v2Check->setChecked(false);
             widget.m_mode3v3Check->setChecked(false);
+
+            // Without its marker, a Models folder that holds files reads as an older save format.
+            RocketForge::WriteSaveFormatMarker(directory.filePath("Models").toStdString());
 
             for (int i = 0; i < 2; ++i) {
                 ModelBenchmarkWidget::BenchmarkVersionEntry entry;
@@ -425,26 +431,27 @@ public:
         namespace fs = std::filesystem;
         QTemporaryDir directory;
         const fs::path modelRoot(directory.path().toStdString());
-        AgentRegistry::Register("CatalogPublicFixture", [modelRoot] {
+        AgentRegistry::RegisterOrReplace("CatalogPublicFixture", [modelRoot] {
             std::unique_ptr<Agent> agent = std::make_unique<Agent>();
             agent->modelPath = modelRoot;
             return agent;
         });
 
         const fs::path segmentRoot = modelRoot / "Build" / "segments" / "1.1";
-        fs::create_directories(segmentRoot / "checkpoints" / "100");
-        fs::create_directories(segmentRoot / "temp_checkpoints" / "200");
+        RocketForgeTests::MakeCheckpointFolder(segmentRoot / "checkpoints" / "100");
+        RocketForgeTests::MakeCheckpointFolder(segmentRoot / "temp_checkpoints" / "200");
+        RocketForge::WriteSaveFormatMarker(modelRoot);
 
         BuildMetadata build;
         build.buildName = "Build";
         build.folderName = "Build";
-        ASSERT_TRUE(GGL::JsonSaveToFile(build, modelRoot / "Build" / "build.json"));
+        ASSERT_TRUE(RocketForge::JsonSaveToFile(build, modelRoot / "Build" / "build.json"));
 
         TrainingSegmentMetadata segment;
         segment.segmentId = "1.1";
         segment.folderName = "1.1";
         segment.buildName = "Build";
-        ASSERT_TRUE(GGL::JsonSaveToFile(segment, segmentRoot / "segment.json"));
+        ASSERT_TRUE(RocketForge::JsonSaveToFile(segment, segmentRoot / "segment.json"));
 
         Agent agent;
         nlohmann::json setup = RocketForge::AgentSetupSnapshotToJson(RocketForge::CaptureAgentSetupSnapshot(agent));
@@ -481,6 +488,15 @@ public:
         ASSERT_EQ(autosaveRows.entries.size(), size_t(1));
         ASSERT_TRUE(autosaveRows.entries[0].version.modelCount > 0);
         ASSERT_FALSE(autosaveRows.entries[0].checkpointPath.empty());
+
+        // A model whose saved setup can't be used must not switch to the current agent's setup.
+        auto unreadable = std::make_shared<ModelCatalogSnapshot>(*snapshot);
+        unreadable->models.front().agentSetup = nullptr;
+        unreadable->models.front().setupUnreadable = true;
+        const auto unreadableRows = ModelBenchmarkWidget::ScanVersionCatalog("CatalogPublicFixture", unreadable);
+        ASSERT_EQ(unreadableRows.entries.size(), size_t(1));
+        ASSERT_TRUE(unreadableRows.entries[0].agentSetupSource == ModelBenchmarkAgentSetupSource::SavedSegment);
+        ASSERT_TRUE(unreadableRows.entries[0].savedSetupUnreadable);
 
         const auto hasPredictionDifference = [](const auto& entry) {
             return std::any_of(entry.agentSetupDiffs.begin(), entry.agentSetupDiffs.end(),
@@ -602,7 +618,7 @@ public:
 
     static void Compatibility() {
         using namespace RocketForgeTraining;
-        AgentRegistry::Register("ReuseFixture", [] { return std::make_unique<Agent>(); });
+        AgentRegistry::RegisterOrReplace("ReuseFixture", [] { return std::make_unique<Agent>(); });
         QTemporaryDir directory;
         ModelBenchmarkWidget widget(nullptr, PERSIST_SETUP);
         widget.m_loadingPersistedSetup = true;
@@ -633,7 +649,7 @@ public:
             ASSERT_TRUE(library.SaveRun(QString::number(environment), result, models, {}));
         }
 
-        ASSERT_EQ(library.ListEnvironments().size(), size_t(3));
+        ASSERT_EQ(library.ListEnvironments(RocketSim::GameMode::SOCCAR).size(), size_t(3));
         widget.m_coverage = library.LoadCoverage({});
         ASSERT_EQ(widget.m_coverage.size(), size_t(3));
         for (const ModelBenchmarkLibraryModel& model : library.ListModels()) {
@@ -1015,8 +1031,8 @@ public:
         legacy.runUntilMaxGames = false;
         legacy.stopWhenRankingKnown = true;
         legacy.betterConfidence = 0.8f;
-        legacy.eloRangeConfidence = 0.9f;
-        legacy.maxEloUncertaintyRange = 999.0f;
+        legacy.mmrRangeConfidence = 0.9f;
+        legacy.maxMmrUncertaintyRange = 999.0f;
         legacy.collectOptionalStats = false;
         ASSERT_TRUE(widget.m_savedResultsWidget->Library().SavePreset("Legacy early stop",
             QString::fromStdString(RocketForgeTraining::SerializeModelBenchmarkSettings(legacy))));
@@ -1032,12 +1048,12 @@ public:
             const RocketForgeTraining::ModelBenchmarkConfig config = widget.BuildConfig();
             ASSERT_TRUE(config.runUntilMaxGames);
             ASSERT_FALSE(config.stopWhenRankingKnown);
-            ASSERT_EQ(config.eloRangeConfidence, 0.95f);
+            ASSERT_EQ(config.mmrRangeConfidence, 0.95f);
             ASSERT_TRUE(config.collectOptionalStats);
 
             const RocketForgeTraining::ModelBenchmarkSettings saved = widget.BuildPersistedSetup();
             ASSERT_TRUE(saved.runUntilMaxGames);
-            ASSERT_EQ(saved.eloRangeConfidence, 0.95f);
+            ASSERT_EQ(saved.mmrRangeConfidence, 0.95f);
             ASSERT_TRUE(saved.collectOptionalStats);
         }
 
@@ -1049,8 +1065,8 @@ public:
 
         for (QLabel* label : widget.m_testSetupDialog->findChildren<QLabel*>()) {
             ASSERT_FALSE(label->text().contains("Benchmark ranking confidence:"));
-            ASSERT_FALSE(label->text().contains("Elo range confidence:"));
-            ASSERT_FALSE(label->text().contains("Max Elo range:"));
+            ASSERT_FALSE(label->text().contains("MMR range confidence:"));
+            ASSERT_FALSE(label->text().contains("Max MMR range:"));
         }
     }
 
@@ -1108,6 +1124,37 @@ public:
         ASSERT_EQ(widget.m_maxGamesSpin->value(), 321);
     }
 
+    static void RenamedBuildReachesTheLibrarysPresets() {
+        QTemporaryDir directory;
+        ModelBenchmarkWidget widget(nullptr, PERSIST_SETUP);
+        ASSERT_TRUE(widget.m_savedResultsWidget->OpenLibrary(directory.filePath("renamed-build.sqlite").toStdString(), SHOW_ERRORS));
+
+        const std::filesystem::path models = std::filesystem::path(directory.path().toStdString()) / "Models";
+        const RocketForgeTraining::RenamedBuild renamed = {"agent-a", "Main", "Renamed", models / "Main", models / "Renamed"};
+        RocketForgeTraining::ModelBenchmarkSettings settings = widget.BuildPersistedSetup();
+        settings.presetName = "Mixed";
+
+        for (const char* agentName : {"agent-a", "agent-b"}) {
+            RocketForgeTraining::ModelBenchmarkSelectedModelSettings model;
+            model.agentName = agentName;
+            model.buildName = "Main";
+            model.checkpointPath = (agentName == renamed.agentName ? models : directory.path().toStdString() + "/Other") / "Main" / "100";
+            settings.selectedModels.push_back(model);
+        }
+
+        ModelBenchmarkLibrary& library = widget.m_savedResultsWidget->Library();
+        const QString saved = QString::fromStdString(RocketForgeTraining::SerializeModelBenchmarkSettings(settings));
+        ASSERT_TRUE(library.SavePreset("Mixed", saved));
+        ASSERT_TRUE(widget.RenameBuildInPresets(renamed).isEmpty());
+
+        const auto loaded = RocketForgeTraining::DeserializeModelBenchmarkSettings(library.ListPresets().at(0).settingsJson.toStdString());
+        ASSERT_TRUE(loaded.ok);
+        ASSERT_EQ(loaded.value.selectedModels.at(0).buildName, std::string("Renamed"));
+        ASSERT_TRUE(loaded.value.selectedModels.at(0).checkpointPath == renamed.newRoot / "100");
+        ASSERT_EQ(loaded.value.selectedModels.at(1).buildName, std::string("Main"));
+        ASSERT_TRUE(loaded.value.selectedModels.at(1).checkpointPath == settings.selectedModels.at(1).checkpointPath);
+    }
+
     static void PresetSwitching() {
         QTemporaryDir directory;
         ModelBenchmarkWidget widget(nullptr, PERSIST_SETUP);
@@ -1153,6 +1200,135 @@ public:
         select("Second");
         select("First");
         ASSERT_EQ(widget.m_maxGamesSpin->value(), 123);
+    }
+
+    static void GameModes() {
+        using RocketSim::GameMode;
+        QTemporaryDir directory;
+        ModelBenchmarkWidget widget(nullptr, PERSIST_SETUP);
+        widget.m_loadingPersistedSetup = true;
+        ASSERT_TRUE(widget.m_savedResultsWidget->OpenLibrary(directory.filePath("modes.sqlite").toStdString(), SHOW_ERRORS));
+
+        auto choose = [&](GameMode mode) {
+            const int index = widget.m_gameModeCombo->findData(static_cast<int>(mode));
+            ASSERT_TRUE(index >= 0);
+            widget.m_gameModeCombo->setCurrentIndex(index);
+        };
+        auto select = [&](const char* versionId) {
+            ModelBenchmarkWidget::BenchmarkVersionEntry entry;
+            entry.agentName = "ModeFixture";
+            entry.buildName = "Build";
+            entry.version.id = versionId;
+            entry.gameMode = widget.m_gameMode;
+            widget.m_selectedVersions.push_back(entry);
+        };
+        auto selected = [&]() {
+            QStringList ids;
+            for (const ModelBenchmarkWidget::BenchmarkVersionEntry& entry : widget.m_selectedVersions)
+                ids << QString::fromStdString(entry.version.id);
+            return ids;
+        };
+
+        // Add Models lists only the selected mode's models.
+        for (const GameMode mode : {GameMode::SOCCAR, GameMode::DROPSHOT, GameMode::DROPSHOT}) {
+            ModelBenchmarkWidget::BenchmarkVersionEntry entry;
+            entry.agentName = "ModeFixture";
+            entry.buildName = "Build";
+            entry.sourceLabel = "RocketForge";
+            entry.version.id = std::to_string(widget.m_availableVersions.size());
+            entry.gameMode = mode;
+            widget.m_availableVersions.push_back(entry);
+        }
+
+        auto listed = [&]() {
+            const bool preserveColumnWidths = false;
+            widget.PopulateAvailableTable(preserveColumnWidths);
+
+            int rows = 0;
+            for (int row = 0; row < widget.m_versionTable->rowCount(); ++row)
+                rows += !widget.m_versionTable->isRowHidden(row);
+            return rows;
+        };
+
+        ASSERT_EQ(widget.m_gameModeCombo->count(), static_cast<int>(RocketForgeTraining::MODEL_BENCHMARK_GAME_MODES.size()));
+        ASSERT_EQ(listed(), 1);
+        ASSERT_TRUE(widget.m_gameMode == GameMode::SOCCAR);
+        select("soccar");
+
+        choose(GameMode::DROPSHOT);
+        ASSERT_TRUE(selected().isEmpty());
+        ASSERT_TRUE(widget.WorkspaceFilter().gameMode == GameMode::DROPSHOT);
+        ASSERT_EQ(listed(), 2);
+        select("dropshot");
+
+        // A preset holds only its own mode's models.
+        RocketForgeTraining::ModelBenchmarkSettings preset = widget.BuildPersistedSetup();
+        ASSERT_EQ(preset.otherGameModes.size(), size_t(1));
+        preset.presetName = "Floors";
+        preset.otherGameModes.clear();
+        ASSERT_TRUE(widget.m_savedResultsWidget->Library()
+                        .SavePreset("Floors", QString::fromStdString(RocketForgeTraining::SerializeModelBenchmarkSettings(preset))));
+
+        choose(GameMode::SOCCAR);
+        ASSERT_EQ(selected(), QStringList{"soccar"});
+        choose(GameMode::HOOPS);
+        ASSERT_TRUE(selected().isEmpty());
+
+        // Loading a preset selects its mode and keeps the other modes' models.
+        widget.ApplyWorkspaceSettings(preset);
+        ASSERT_EQ(widget.m_gameModeCombo->currentText(), QString("Dropshot"));
+        ASSERT_EQ(selected(), QStringList{"dropshot"});
+        choose(GameMode::SOCCAR);
+        ASSERT_EQ(selected(), QStringList{"soccar"});
+
+        // Another mode's preset asks before it replaces that mode's unsaved changes, and Cancel changes nothing.
+        choose(GameMode::DROPSHOT);
+        preset.presetName = "Other";
+        ASSERT_TRUE(widget.m_savedResultsWidget->Library()
+                        .SavePreset("Other", QString::fromStdString(RocketForgeTraining::SerializeModelBenchmarkSettings(preset))));
+        widget.RefreshPresetList();
+        ASSERT_EQ(widget.m_presetName, QString("Floors"));
+        select("unsaved");
+        choose(GameMode::SOCCAR);
+
+        int prompts = 0;
+        QTimer responder;
+        QObject::connect(&responder, &QTimer::timeout, &widget, [&prompts]() {
+            if (auto* prompt = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                prompts++;
+                prompt->button(QMessageBox::Cancel)->click();
+            }
+        });
+        responder.start(10);
+
+        auto load = [&](const char* name) {
+            widget.m_presetCombo->setCurrentIndex(widget.m_presetCombo->findData(name));
+            widget.LoadWorkspacePreset();
+        };
+
+        load("Other");
+        responder.stop();
+        ASSERT_EQ(prompts, 1);
+        ASSERT_TRUE(widget.m_gameMode == GameMode::SOCCAR);
+        ASSERT_EQ(selected(), QStringList{"soccar"});
+
+        // Choosing the preset that mode already has open returns to its changes.
+        load("Floors");
+        ASSERT_TRUE(widget.m_gameMode == GameMode::DROPSHOT);
+        ASSERT_EQ(selected(), (QStringList{"dropshot", "unsaved"}));
+        choose(GameMode::SOCCAR);
+
+        // Another library has its own presets, so no mode may keep saving under a name from the previous one.
+        ASSERT_TRUE(widget.m_savedResultsWidget->OpenLibrary(directory.filePath("second.sqlite").toStdString(), SHOW_ERRORS));
+        choose(GameMode::DROPSHOT);
+        ASSERT_TRUE(widget.m_presetName.isEmpty());
+        ASSERT_EQ(selected(), (QStringList{"dropshot", "unsaved"}));
+
+        widget.SetRunning(true);
+        ASSERT_FALSE(widget.m_gameModeCombo->isEnabled());
+        widget.SetRunning(false);
+        ASSERT_TRUE(widget.m_gameModeCombo->isEnabled());
+        std::cout << "Each game mode keeps its own models, and a preset selects its mode\n";
     }
 
     static void AsynchronousWorkspace() {
@@ -1204,12 +1380,12 @@ public:
 
     static void Schedule() {
         using namespace RocketForgeTraining;
-        AgentRegistry::Register("ScheduleFixture", [] {
+        AgentRegistry::RegisterOrReplace("ScheduleFixture", [] {
             std::unique_ptr<Agent> agent = std::make_unique<Agent>();
             agent->maxTeamSize = 3;
             return agent;
         });
-        AgentRegistry::Register("ScheduleZ1v1", [] { return std::make_unique<Agent>(); });
+        AgentRegistry::RegisterOrReplace("ScheduleZ1v1", [] { return std::make_unique<Agent>(); });
         QTemporaryDir directory;
         ASSERT_TRUE(directory.isValid());
         ModelBenchmarkWidget widget(nullptr, PERSIST_SETUP);
@@ -1391,7 +1567,7 @@ public:
         widget.m_mode2v2Check->setChecked(false);
         widget.m_mode3v3Check->setChecked(false);
         ASSERT_TRUE(widget.PrepareSchedule(SHOW_PREVIEW).pairBudgets.empty());
-        ASSERT_EQ(widget.m_scheduleSummaryLabel->text(), QString("Choose a game mode in Test Setup"));
+        ASSERT_EQ(widget.m_scheduleSummaryLabel->text(), QString("Choose a team size in Test Setup"));
 
         widget.m_loadingPersistedSetup = false;
         widget.OnSetupChanged();
@@ -1404,7 +1580,7 @@ public:
     }
 
     static void Workspace() {
-        AgentRegistry::Register("FixtureA", [] {
+        AgentRegistry::RegisterOrReplace("FixtureA", [] {
             std::unique_ptr<Agent> agent = std::make_unique<Agent>();
             agent->maxTeamSize = 3;
             return agent;
@@ -1444,13 +1620,8 @@ public:
         ASSERT_EQ(widget.m_selectedTable->item(1, 7)->text(), QString::fromUtf8("—"));
         ASSERT_TRUE(widget.m_selectedTable->item(0, 6)->toolTip().contains("1234567890"));
         ASSERT_FALSE(settings.selectedModels[2].included);
-        ASSERT_FALSE(widget.BuildPersistedSetup().allMatchups);
 
-        // Old presets must not override the visible roles when scheduling new games.
-        settings.allMatchups = true;
-        settings.ratingTargetsOnly = true;
         widget.ApplyPersistedSetup(settings);
-        ASSERT_FALSE(widget.BuildPersistedSetup().allMatchups);
         ASSERT_TRUE(widget.BuildConfig().models[0].primary);
 
         // Show controls results visibility, not participation in the next run.
@@ -1486,7 +1657,6 @@ public:
             }
         }
 
-        ASSERT_FALSE(widget.BuildPersistedSetup().ratingTargetsOnly);
         widget.m_selectedVersions = originalRoster;
         widget.PopulateSelectedTable();
 
@@ -1494,7 +1664,6 @@ public:
         auto* role = qobject_cast<QComboBox*>(widget.m_selectedTable->cellWidget(0, 1));
         ASSERT_TRUE(role != nullptr);
         role->setCurrentIndex(1);
-        ASSERT_FALSE(widget.BuildPersistedSetup().ratingTargetsOnly);
         role->setCurrentIndex(0);
 
         widget.resize(1200, 800);
@@ -1598,7 +1767,7 @@ public:
         widget.m_coverage[0].engineVersion = 0;
         widget.m_engineCombo->setCurrentIndex(widget.m_engineCombo->findData(2));
         ASSERT_TRUE(widget.PrepareSchedule(SHOW_PREVIEW, REQUIRE_RUNNABLE).pairBudgets.empty());
-        ASSERT_EQ(widget.m_reuseEngineChecks.size(), size_t(2));
+        ASSERT_EQ(widget.m_reuseEngineChecks.size(), RocketSim::Engines().size());
         ASSERT_TRUE(widget.m_testSetupDialog->findChild<QCheckBox*>("benchmarkReuseEngine0") == nullptr);
         widget.m_engineCombo->setCurrentIndex(widget.m_engineCombo->findData(3));
         needsCheckpoint = false;
@@ -1642,7 +1811,6 @@ public:
             RocketForgeTraining::DeserializeModelBenchmarkSettings(presets[0].settingsJson.toStdString());
         ASSERT_TRUE(restored.ok);
         ASSERT_EQ(restored.value.maxGamesPerMode, 1000);
-        ASSERT_FALSE(restored.value.allMatchups);
 
         widget.PopulateSelectedTable();
         widget.UpdateWorkspaceSummary();
@@ -1945,7 +2113,9 @@ int main(int argc, char** argv) {
         ModelBenchmarkPickerTests::RenamePreset();
         ModelBenchmarkPickerTests::NewPreset();
         ModelBenchmarkPickerTests::Compatibility();
+        ModelBenchmarkPickerTests::RenamedBuildReachesTheLibrarysPresets();
         ModelBenchmarkPickerTests::PresetSwitching();
+        ModelBenchmarkPickerTests::GameModes();
         ModelBenchmarkPickerTests::PreviousRunPicker();
         ModelBenchmarkPickerTests::FixedRunSettings();
         ModelBenchmarkPickerTests::Run();

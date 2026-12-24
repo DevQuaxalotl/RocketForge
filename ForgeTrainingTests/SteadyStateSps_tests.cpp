@@ -60,3 +60,21 @@ TEST(SteadyStateSps, ReportsZeroWhenNothingIsMeasured)
 		ASSERT_NE(sps.Summary().find("no measured iterations"), std::string::npos);
 	}
 }
+
+TEST(SteadyStateSps, AveragesPhaseTimesOverMeasuredIterations)
+{
+	SteadyStateSps sps = {};
+	sps.warmupIterations = 1;
+	sps.AddIteration(100, 1, 1, {{"Timing/Phase Learn Forward", 9.0}});
+	sps.AddIteration(100, 1, 2, {{"Timing/Phase Learn Forward", 0.5}, {"Timing/Phase Learn Backward", 1.0}});
+	sps.AddIteration(100, 1, 2, {{"Timing/Phase Learn Forward", 1.5}});
+
+	const std::map<std::string, double> means = sps.MeanPhaseSeconds();
+	ASSERT_EQ(means.size(), size_t(2));
+	ASSERT_NEAR(means.at("Timing/Phase Learn Forward"), 1.0, 1e-9);
+	ASSERT_NEAR(means.at("Timing/Phase Learn Backward"), 0.5, 1e-9);
+
+	const std::string summary = sps.Summary();
+	ASSERT_NE(summary.find("\n  Learn Forward: 1000.0 ms per iteration (50% of consumption)"), std::string::npos) << summary;
+	ASSERT_NE(summary.find("\n  Learn Backward: 500.0 ms per iteration (25% of consumption)"), std::string::npos) << summary;
+}

@@ -10,14 +10,13 @@
 
 namespace RocketForge {
 
-void RewardTableEntry::Serialize(GGL::JsonArchive& ar)
-{
-    ar.Field("name", name);
-    ar.Field("effective_max", effectiveMax);
-    ar.Field("weight", weight);
-    ar.Field("range", range, RLGC::RewardValueRange{ 0.f, 0.f });
-    ar.EnumField("category", category, REWARD_CATEGORY_NAMES);
-}
+    void RewardTableEntry::Serialize(RocketForge::JsonArchive& ar) {
+        ar.Field("name", name);
+        ar.Field("effective_max", effectiveMax);
+        ar.Field("weight", weight);
+        ar.Field("range", range, RLGC::RewardValueRange{0.f, 0.f});
+        ar.EnumField("category", category, REWARD_CATEGORY_NAMES);
+    }
 
 namespace {
 

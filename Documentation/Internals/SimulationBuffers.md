@@ -1,7 +1,7 @@
 # Simulation-loop buffer reuse
 
 `EnvSet` keeps separate storage for each arena for the following data:
-observations, action masks, actions, applied controls, macro lists, macro indices, and macro durations.
+observations, actions, applied controls, macro lists, macro indices, and macro durations.
 Each arena's current job owns its storage.
 The buffers keep their capacity across steps and episode resets,
 and they're released with the environment set.
@@ -15,14 +15,18 @@ The buffers keep the following call contracts:
   and can leave it empty to request the ordinary-action fallback.
 - Macro indices restart at zero for each action window.
 - Applied controls are overwritten before use, including on the delayed and per-player control paths.
-- Observation and mask buffers start empty on each arena observation rebuild.
-- Unmasked rows are filled with allowed actions every time, including after masked steps.
+- Observation buffers start empty on each arena observation rebuild.
+
+Action masks have no reused buffer.
+`ActionParser::LegalActions` returns a new vector for each player,
+so that a parser needs to override only one of its two mask functions.
+It allows every action when the parser's mask is off, including after masked steps.
 
 For reward buffers, see [Reward evaluation and buffer reuse](RewardEvaluation.md).
 
 ## Observation builders
 
-The stock `DefaultObs`, `AdvancedObs` and `AdvancedObsPadded` classes implement `BuildObsInto` with caller-owned storage.
+The stock `DefaultObs`, `AdvancedObs`, `AdvancedObsPadded` and `EntityObs` classes implement `BuildObsInto` with caller-owned storage.
 They write the self, teammate, and opponent rows in the same order, with the same arithmetic, as `BuildObs`.
 Their stateless player encoders append teammates and opponents directly, without temporary team vectors.
 
@@ -34,7 +38,7 @@ The `DefaultObsPadded` fallback keeps its shuffle order and random-generator use
 Custom builders that only return a vector stay compatible and can still allocate;
 to reuse the supplied capacity, implement `BuildObsInto`.
 
-An in-place observation or mask builder must follow these rules:
+A `BuildObsInto` or `GetActionMaskInto` override must follow these rules:
 
 - Replace its output with a complete row.
 - Don't keep references to caller-owned output storage.
@@ -84,6 +88,8 @@ observation-only measurements rebuilt all six players' rows 20,000 times.
 | v3 | 3v3 AdvancedObs only | 177.26 | 57.69 | 67.5% |
 | v2 | 3v3 DefaultObs only | 153.92 | 39.99 | 74.0% |
 | v3 | 3v3 DefaultObs only | 165.48 | 40.22 | 75.7% |
+
+At that revision, action masks also reused a buffer; each one now takes an allocation that these counts don't include.
 
 Warm observation rebuilds dropped from 223 C++ allocations (AdvancedObs) or 211 (DefaultObs) to zero.
 On v2, ordinary stepping dropped from 52, 148, and 232 allocations for 1v1, 2v2, and 3v3 to one.

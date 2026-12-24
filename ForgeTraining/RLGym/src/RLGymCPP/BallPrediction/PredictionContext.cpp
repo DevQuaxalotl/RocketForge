@@ -2,7 +2,6 @@
 
 #include <RocketSim/BallPredTracker.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -18,7 +17,7 @@ namespace RLGC::BallPrediction {
 		constexpr float PREDICTION_TICK_RATE = 120.f;
 		constexpr float MAX_PREDICTION_SECONDS = 60.f;
 
-		/** The ball fields that seed a prediction, compared bit for bit to spot a ball set within one tick. **/
+		/** The ball fields that seed a prediction, compared bit for bit to spot a ball set within one tick. */
 		struct SeedKey {
 			float values[18];
 
@@ -37,6 +36,7 @@ namespace RLGC::BallPrediction {
 
 		/**
 		 * Soccar and Hoops predict from and return only the physical ball state, which is what their models were always given.
+		 * They also keep the kickoff's age, which decides when the Hoops ball launches.
 		 * Other modes keep their mode state (Dropshot charge, Heatseeker target), since the prediction depends on it.
 		 */
 		BallState PredictionView(const BallState& ball, GameMode mode) {
@@ -48,17 +48,11 @@ namespace RLGC::BallPrediction {
 			view.vel = ball.vel;
 			view.angVel = ball.angVel;
 			view.rotMat = ball.rotMat;
+			view.ticksSinceKickoff = ball.ticksSinceKickoff;
 			return view;
 		}
 
-		/** Each engine keeps the prediction horizon its models were trained against. **/
-		size_t PredictionTickCount(EngineId engine, float seconds) {
-			if (engine == EngineId::V3)
-				return std::max<size_t>(2, static_cast<size_t>(std::ceil(seconds * PREDICTION_TICK_RATE)) + 1);
-			return std::max<size_t>(2, static_cast<size_t>(seconds / (1.f / PREDICTION_TICK_RATE)));
-		}
-
-		/** Predicts on a ball-only arena of its own engine, fed the observed ball rather than stepped with the match. **/
+		/** Predicts on a ball-only arena of its own engine, fed the observed ball rather than stepped with the match. */
 		class TrackerContext final : public Context {
 		public:
 			TrackerContext(const Arena* arena, GameMode mode, EngineId engine)
@@ -75,7 +69,7 @@ namespace RLGC::BallPrediction {
 					return seed;
 
 				const SeedKey seedKey(seed);
-				const size_t tickCount = PredictionTickCount(_engine, seconds);
+				const size_t tickCount = BallPredTracker::TicksForTime(seconds, PREDICTION_TICK_RATE);
 
 				std::lock_guard lock(_mutex);
 				const bool tilesChanged = RefreshDropshotTiles();
@@ -118,7 +112,7 @@ namespace RLGC::BallPrediction {
 				return config;
 			}
 
-			/** Copies the match's Dropshot tiles; returns true when they differ from those last predicted on. **/
+			/** Copies the match's Dropshot tiles; returns true when they differ from those last predicted on. */
 			bool RefreshDropshotTiles() {
 				if (!_dropshotTilesSource)
 					return false;
@@ -134,10 +128,10 @@ namespace RLGC::BallPrediction {
 			const GameMode _mode;
 			const EngineId _engine;
 
-			/** The match arena in Dropshot, null otherwise. Not owned. **/
+			/** The match arena in Dropshot, null otherwise. Not owned. */
 			const Arena* const _dropshotTilesSource;
 
-			/** Shared contexts can be reached from several observation threads. **/
+			/** Shared contexts can be reached from several observation threads. */
 			std::mutex _mutex;
 
 			std::unique_ptr<BallPredTracker> _tracker;

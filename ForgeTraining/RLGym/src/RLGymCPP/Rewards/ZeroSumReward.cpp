@@ -6,6 +6,14 @@ RLGC::ZeroSumReward::ZeroSumReward(Reward* child, float teamSpirit, float oppone
 RLGC::ZeroSumReward::ZeroSumReward(Reward* child, ZeroSumSettings settings)
 	: RewardWrapper(child), settings(settings) {}
 
+std::string RLGC::ZeroSumReward::DescribeSettings() const {
+	const std::string own = SettingsText({{"team spirit", settings.teamSpirit}, {"opponent scale", settings.opponentScale}}) +
+		(settings.agg == AggregationMethod::Max ? ", team max" : ", team mean");
+	const std::string inner = child->DescribeSettings();
+
+	return inner.empty() ? own : own + ", " + inner;
+}
+
 float RLGC::ZeroSumReward::AggregateTeam(const std::vector<float>& rewards, const GameState& state, Team team, AggregationMethod agg) {
 	float aggregate = 0.f;
 	int teamSize = 0;
@@ -39,6 +47,11 @@ void RLGC::ZeroSumReward::GetAllRewardsInto(const GameState& state, bool final, 
 	}
 
 	FillRewards(state, final, out);
+}
+
+float RLGC::ZeroSumReward::GetReward(const Player& player, const GameState& state, bool isFinal) {
+	throw std::logic_error("ZeroSumReward can't reward one player alone. Put the reward that wraps it inside the ZeroSumReward instead, "
+						   "or have the wrapper override GetAllRewardsInto.");
 }
 
 void RLGC::ZeroSumReward::FillRewards(const GameState& state, bool final, std::vector<float>& rewards) {

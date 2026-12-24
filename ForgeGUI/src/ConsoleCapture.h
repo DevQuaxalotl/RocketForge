@@ -3,8 +3,11 @@
 #include <QObject>
 #include <QString>
 
+#include <map>
+#include <mutex>
 #include <streambuf>
 #include <string>
+#include <thread>
 
 /**
  * ConsoleCapture
@@ -20,8 +23,11 @@
  *
  * The original rdbuf should be restored before this object is destroyed
  * (e.g. call std::cout.rdbuf(nullptr) in the owner's destructor).
+ * The run log tees onto this buffer, so reset it first.
  *
- * Thread safety: LineReceived is emitted on whichever thread writes to cout.
+ * Thread safety: any number of threads may write at once. A line is put together from one thread's writes,
+ * so two threads that print at the same time never end up in the same line.
+ * LineReceived is emitted on whichever thread writes to cout.
  * Connect it with Qt::QueuedConnection when the slot lives on the UI thread.
  */
 class ConsoleCapture : public QObject, public std::streambuf
@@ -38,58 +44,75 @@ signals:
 protected:
     /**
      * Called by the C++ runtime for single-character writes.
-     * Appends the character to the internal buffer; emits LineReceived
+     * Appends the character to the calling thread's line; emits LineReceived
      * whenever a newline is encountered.
      */
     int overflow(int c) override
     {
-        if (c != EOF) {
-            m_buffer += static_cast<char>(c);
-            if (c == '\n')
-                FlushLine();
-        }
+        if (c == EOF)
+            return c;
+
+        const char character = static_cast<char>(c);
+        xsputn(&character, 1);
         return c;
     }
 
     /**
      * Called by the C++ runtime for bulk string writes (e.g. std::cout << str).
-     * Processes each character individually so embedded newlines trigger a flush.
+     * Emits one line for every newline in the text.
      */
     std::streamsize xsputn(const char* s, std::streamsize n) override
     {
-        for (std::streamsize i = 0; i < n; ++i) {
-            m_buffer += s[i];
-            if (s[i] == '\n')
-                FlushLine();
+        std::string text = TakeUnfinishedLine();
+        text.append(s, static_cast<size_t>(n));
+
+        size_t start = 0;
+
+        for (size_t end = text.find('\n'); end != std::string::npos; end = text.find('\n', start)) {
+            EmitLine(text.substr(start, end - start));
+            start = end + 1;
         }
+
+        if (start < text.size()) {
+            const std::lock_guard lock(m_mutex);
+            m_unfinishedLines[std::this_thread::get_id()] = text.substr(start);
+        }
+
         return n;
     }
 
     /**
      * Called when the stream is explicitly flushed (e.g. std::cout << std::flush).
-     * Emits any partial line that has not yet ended with a newline.
+     * Emits the calling thread's partial line, if it has one that has not yet ended with a newline.
      */
     int sync() override
     {
-        if (!m_buffer.empty())
-            FlushLine();
+        const std::string line = TakeUnfinishedLine();
+        if (!line.empty())
+            EmitLine(line);
         return 0;
     }
 
 private:
-    /**
-     * Strips trailing CR/LF from the buffer, emits LineReceived, then clears
-     * the buffer for the next line.
-     */
-    void FlushLine()
-    {
-        QString line = QString::fromStdString(m_buffer);
-        if (line.endsWith('\n'))  line.chop(1);
+    /** Removes and returns what the calling thread has written since its last complete line. */
+    std::string TakeUnfinishedLine() {
+        const std::lock_guard lock(m_mutex);
+        const auto node = m_unfinishedLines.extract(std::this_thread::get_id());
+        return node ? node.mapped() : std::string();
+    }
+
+    /** Emits text without a trailing CR. Call it without the lock, since a connected slot may print too. */
+    void EmitLine(const std::string& text) {
+        QString line = QString::fromStdString(text);
         if (line.endsWith('\r'))  line.chop(1);
-        m_buffer.clear();
         emit LineReceived(line);
     }
 
-    /** Accumulates characters until a newline terminates the current line. */
-    std::string m_buffer;
+    std::mutex m_mutex;
+
+    /**
+     * Each writing thread's text since its last newline; a thread has an entry only while it has such text.
+     * A thread that ends in the middle of a line leaves its text here, and a later thread given the same id completes it.
+     */
+    std::map<std::thread::id, std::string> m_unfinishedLines;
 };

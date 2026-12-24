@@ -184,6 +184,15 @@ void RewardVisualizerWindow::InitFromSettings(const ForgeDebug::DebugSettings& s
     _hasCriticHeadSelection = s.hasCriticHeadSelection;
     _widget->SetShowCriticHeads(s.showCriticHeads);
     _widget->SetCriticHeadSelection(_criticHeadSelection, _hasCriticHeadSelection);
+
+    // Keeps the saved names that belong to other stages, which the first snapshot's roster lacks.
+    _desiredSelection.clear();
+
+    if (s.hasRewardSelection) {
+        for (const std::string& name : s.debugEnabledRewards)
+            _desiredSelection.append(QString::fromStdString(name));
+    }
+
     _widget->ResetSession();
 }
 

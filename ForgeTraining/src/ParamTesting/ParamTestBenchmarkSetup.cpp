@@ -5,7 +5,8 @@
 #include "Storage/BuildStorage.h"
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
 
 #include <stdexcept>
 
@@ -20,7 +21,7 @@ namespace {
 
 	fs::path LatestCheckpointPath(const BuildStorage& storage, const TrainingSegmentMetadata& segment)
 	{
-		return GGL::TrainingStorage::GetMostRecentCheckpointIn(storage.SegmentCheckpointsRoot(segment.folderName));
+		return RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(storage.SegmentCheckpointsRoot(segment.folderName));
 	}
 
 	uint64_t CheckpointTimesteps(const fs::path& checkpointPath)
@@ -29,27 +30,72 @@ namespace {
 			return 0;
 
 		const string filename = checkpointPath.filename().string();
-		if (!GGL::TrainingStorage::IsAllDigits(filename))
+		if (!RocketForge::CheckpointFolders::IsAllDigits(filename))
 			return 0;
 
 		return static_cast<uint64_t>(stoull(filename));
 	}
 
-	/** The model for the segment; the segment is marked eligible only once the model exists. */
-	ModelBenchmarkSelectedModelSettings MakeEligibleModel(
-		const ForgeSettings& settings,
-		BuildStorage& storage,
-		const string& label,
-		TrainingSegmentMetadata segment)
-	{
-		ModelBenchmarkSelectedModelSettings model = MakeBenchmarkModel(settings.agentName, BuildNameOrDefault(settings), label, storage, segment);
+	/** A model that could be benchmarked, with the segment it came from. */
+	struct Candidate {
+		ModelBenchmarkSelectedModelSettings model;
+		TrainingSegmentMetadata segment;
+		bool isArm = false;
+	};
 
-		if (!segment.eligibleBenchmark) {
-			segment.eligibleBenchmark = true;
-			storage.SaveSegment(segment);
+	Candidate MakeCandidate(
+		const ForgeSettings& settings,
+		const BuildStorage& storage,
+		const string& label,
+		const TrainingSegmentMetadata& segment,
+		bool isArm
+	) {
+		return {MakeBenchmarkModel(settings.agentName, BuildNameOrDefault(settings), label, storage, segment), segment, isArm};
+	}
+
+	/** Fills the setup with the candidates that play the first finished arm's game mode, and marks their segments eligible. */
+	void SelectOneGameMode(ParamTestBenchmarkSetup& setup, BuildStorage& storage, vector<Candidate>& candidates) {
+		vector<optional<RocketSim::GameMode>> modes;
+		optional<RocketSim::GameMode> armMode;
+
+		for (const Candidate& candidate : candidates) {
+			optional<RocketSim::GameMode>& mode = modes.emplace_back();
+
+			try {
+				mode = ResolveModelGameMode(candidate.model.agentName, candidate.model.trainingSetupPath);
+			} catch (const exception& error) {
+				setup.excludedArms.push_back(candidate.model.sourceLabel + ": " + error.what());
+				continue;
+			}
+
+			// The start segment comes first, but the arms are what the test compares.
+			if (candidate.isArm && !armMode)
+				armMode = mode;
 		}
 
-		return model;
+		setup.gameMode = armMode.value_or(RocketSim::GameMode::SOCCAR);
+
+		for (size_t i = 0; i < candidates.size(); i++) {
+			Candidate& candidate = candidates[i];
+			if (!modes[i])
+				continue;
+
+			if (armMode && *modes[i] != setup.gameMode) {
+				setup.excludedArms.push_back(
+					candidate.model.sourceLabel + ": plays " + RocketForge::FormatGameModeName(*modes[i]) +
+					", and the benchmark compares " + RocketForge::FormatGameModeName(setup.gameMode) + " models"
+				);
+				continue;
+			}
+
+			if (!candidate.segment.eligibleBenchmark) {
+				candidate.segment.eligibleBenchmark = true;
+				storage.SaveSegment(candidate.segment);
+			}
+
+			setup.models.push_back(std::move(candidate.model));
+			setup.finishedArms += candidate.isArm;
+		}
 	}
 }
 
@@ -87,6 +133,7 @@ ParamTestBenchmarkSetup BuildParamTestBenchmarkSetup(const ForgeSettings& settin
 	BuildStorage storage(ResolveAgentModelsFolder(settings.agentName), BuildNameOrDefault(settings));
 
 	ParamTestBenchmarkSetup setup;
+	vector<Candidate> candidates;
 
 	if (paramTest.start.mode == ParamTestStart::Mode::Segment) {
 		optional<TrainingSegmentMetadata> startSegment = storage.LoadSegmentById(paramTest.start.sourceSegmentId);
@@ -94,7 +141,8 @@ ParamTestBenchmarkSetup BuildParamTestBenchmarkSetup(const ForgeSettings& settin
 			setup.excludedArms.push_back(string(START_LABEL) + ": segment " + paramTest.start.sourceSegmentId + " was not found");
 		} else {
 			try {
-				setup.models.push_back(MakeEligibleModel(settings, storage, START_LABEL, *startSegment));
+				const bool isArm = false;
+				candidates.push_back(MakeCandidate(settings, storage, START_LABEL, *startSegment, isArm));
 			} catch (const runtime_error& error) {
 				setup.excludedArms.push_back(string(START_LABEL) + ": " + error.what());
 			}
@@ -127,16 +175,24 @@ ParamTestBenchmarkSetup BuildParamTestBenchmarkSetup(const ForgeSettings& settin
 			continue;
 		}
 
-		setup.models.push_back(MakeEligibleModel(settings, storage, arm.name, *finalSegment));
-		++setup.finishedArms;
+		const bool isArm = true;
+		candidates.push_back(MakeCandidate(settings, storage, arm.name, *finalSegment, isArm));
 	}
+
+	SelectOneGameMode(setup, storage, candidates);
 
 	return setup;
 }
 
 string ParamTestBenchmarkSetupBlocker(const ParamTestBenchmarkSetup& setup)
 {
-	return setup.finishedArms == 0 ? "no arm has finished yet, so there is nothing to benchmark" : string();
+	if (setup.finishedArms == 0)
+		return "no finished arm can be benchmarked";
+
+	if (!IsModelBenchmarkGameMode(setup.gameMode))
+		return "the benchmark doesn't play " + RocketForge::FormatGameModeName(setup.gameMode);
+
+	return {};
 }
 
 bool WriteParamTestBenchmarkSetup(const ParamTestBenchmarkSetup& setup, const fs::path& benchmarkSettingsPath, string* error)
@@ -153,19 +209,22 @@ bool WriteParamTestBenchmarkSetup(const ParamTestBenchmarkSetup& setup, const fs
 	if (fs::exists(benchmarkSettingsPath)) {
 		ModelBenchmarkSettingsLoadResult loaded = LoadModelBenchmarkSettings(benchmarkSettingsPath);
 		if (!loaded.ok) {
+			const std::string reason = loaded.errors.empty() ? "unknown error" : loaded.errors.front().ToString();
 			if (error)
-				*error = "could not read the existing " + benchmarkSettingsPath.string() + ": " + (loaded.errors.empty() ? "unknown error" : loaded.errors.front());
+				*error = "could not read the existing " + benchmarkSettingsPath.string() + ": " + reason;
+
 			return false;
 		}
 
 		benchmarkSettings = std::move(loaded.value);
 	}
 
+	benchmarkSettings.SwitchGameMode(setup.gameMode);
 	benchmarkSettings.selectedModels = setup.models;
 
 	error_code createError;
 	fs::create_directories(benchmarkSettingsPath.parent_path(), createError);
 
-	return GGL::JsonSaveToFile(benchmarkSettings, benchmarkSettingsPath, error);
+	return RocketForge::JsonSaveToFile(benchmarkSettings, benchmarkSettingsPath, error);
 }
 }

@@ -24,7 +24,7 @@ target_include_directories(
 		"${CMAKE_CURRENT_SOURCE_DIR}/include"
 		"${CMAKE_CURRENT_SOURCE_DIR}/local")
 
-target_link_libraries(RocketForgeParityProbe PRIVATE GigaLearnInfer Agents)
+target_link_libraries(RocketForgeParityProbe PRIVATE RocketForgeInference Agents)
 
 set_target_properties(
 	RocketForgeParityProbe

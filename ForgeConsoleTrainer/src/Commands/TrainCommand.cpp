@@ -9,10 +9,13 @@
 
 #include "ParamTesting/ParamTestExpansion.h"
 #include "Settings/ForgePresets.h"
+#include "Settings/MachineSettings.h"
+#include "StageQueue/StageQueueRunner.h"
 #include "StageRegistry.h"
+#include "TrainingSetup/HyperparameterOverrides.h"
 #include "TrainingSetup/VersionManagement.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -30,7 +33,11 @@ namespace {
 	const char* const STAGE_OPTION = "--stage";
 	const char* const NEW_OPTION = "--new";
 	const char* const FROM_STAGE_OPTION = "--from-stage";
+	const char* const TEACHER_AGENT_OPTION = "--teacher-agent";
+	const char* const TEACHER_CHECKPOINT_OPTION = "--teacher-checkpoint";
 	const char* const KEEP_RUN_ID_OPTION = "--keep-run-id";
+	const char* const DELETE_NEWER_OPTION = "--delete-newer";
+	const char* const EXEC_OPTION = "--exec";
 
 	string FormatMillions(uint64_t timesteps)
 	{
@@ -98,6 +105,11 @@ namespace {
 		stage.stageName = stageName;
 		stage.targetTotalTimesteps = UINT64_MAX;
 		stage.keepRunId = args.Has(KEEP_RUN_ID_OPTION);
+		if (auto teacher = args.Get(TEACHER_AGENT_OPTION)) {
+			stage.transfer.emplace();
+			stage.transfer->teacherAgent = *teacher;
+			stage.transfer->teacherCheckpoint = *args.Get(TEACHER_CHECKPOINT_OPTION);
+		}
 
 		const optional<string> sourceStage = args.Get(FROM_STAGE_OPTION);
 		if (sourceStage) {
@@ -117,19 +129,6 @@ namespace {
 		}
 
 		return stage;
-	}
-
-	/** The id of the highest-versioned segment of stageName in the build, or empty when it has none. */
-	string NewestSegmentId(const string& agentName, const string& buildName, const string& stageName)
-	{
-		const bool includeInactive = true;
-		const vector<GGL::SegmentVersionSummary> segments = ListBuildVersions(agentName, buildName, stageName, includeInactive);
-
-		const auto newest = max_element(segments.begin(), segments.end(), [](const auto& left, const auto& right) {
-			return tie(left.major, left.minor) < tie(right.major, right.minor);
-		});
-
-		return newest == segments.end() ? string() : newest->id;
 	}
 
 	/** Blank input, an unrecognised answer, or EOF all accept. */
@@ -160,22 +159,6 @@ namespace {
 		return text;
 	}
 
-	/** Loads the agent's settings; a missing file yields the example template (or defaults) in memory and writes nothing. */
-	ForgeSettings LoadSettingsOrTemplate(const string& agentName, const filesystem::path& settingsPath, bool& outFileExists)
-	{
-		outFileExists = filesystem::exists(settingsPath);
-
-		const filesystem::path loadPath = outFileExists ? settingsPath : GetExampleForgeSettingsPath(agentName);
-		if (!filesystem::exists(loadPath))
-			return MakeDefaultForgeSettings(agentName, "");
-
-		ForgeSettingsLoadResult result = LoadForgeSettings(loadPath);
-		if (!result.ok)
-			throw CliRuntimeError("could not load " + loadPath.string() + NumberedErrors(result.errors));
-
-		return result.value;
-	}
-
 	/** First queue run: creates the settings file from the example template, asking first when a person is at the terminal. */
 	bool CreateMissingSettingsFile(const string& agentName, const filesystem::path& settingsPath)
 	{
@@ -202,6 +185,78 @@ namespace {
 		return true;
 	}
 
+	/** The overrides of an execution settings file; throws CliUsageError when it's invalid, or missing and required. */
+	vector<StageParameterOverride> LoadExecutionFile(const filesystem::path& path, bool required) {
+		if (required && !filesystem::exists(path))
+			throw CliUsageError(string(EXEC_OPTION) + " file not found: " + path.string());
+
+		MachineSettingsLoadResult loaded = LoadMachineSettings(path);
+		if (!loaded.ok)
+			throw CliUsageError("invalid execution settings in " + path.string() + ":" + NumberedErrors(loaded.errors));
+
+		return std::move(loaded.value.executionOverrides);
+	}
+
+}
+
+string RocketForge::Cli::NewestSegmentId(const string& agentName, const string& buildName, const string& stageName) {
+	const bool includeInactive = true;
+	const vector<RocketForge::SegmentVersionSummary> segments = ListBuildVersions(agentName, buildName, stageName, includeInactive);
+
+	const auto newest = max_element(segments.begin(), segments.end(), [](const auto& left, const auto& right) {
+		return tie(left.major, left.minor) < tie(right.major, right.minor);
+	});
+
+	return newest == segments.end() ? string() : newest->id;
+}
+
+ForgeSettings RocketForge::Cli::LoadSettingsOrTemplate(const string& agentName, const filesystem::path& settingsPath, bool& outFileExists) {
+	outFileExists = filesystem::exists(settingsPath);
+
+	const filesystem::path loadPath = outFileExists ? settingsPath : GetExampleForgeSettingsPath(agentName);
+	if (!filesystem::exists(loadPath))
+		return MakeDefaultForgeSettings(agentName, "");
+
+	ForgeSettingsLoadResult result = LoadForgeSettings(loadPath);
+	if (!result.ok)
+		throw CliRuntimeError("could not load " + loadPath.string() + NumberedErrors(RocketForge::FormatJsonErrors(result.errors)));
+
+	return result.value;
+}
+
+vector<StageParameterOverride> RocketForge::Cli::ParseExecOption(const string& text) {
+	if (text.ends_with(".json") || filesystem::is_regular_file(text))
+		return LoadExecutionFile(text, true);
+
+	vector<StageParameterOverride> overrides = ParseBenchmarkOverrides(text, EXEC_OPTION, RocketForge::FindStageOrProcessSetting);
+
+	for (const StageParameterOverride& override : overrides) {
+		const string error = RocketForge::DescribeExecutionOverrideError(override);
+		if (!error.empty())
+			throw CliUsageError(string(EXEC_OPTION) + ": " + error);
+	}
+
+	return overrides;
+}
+
+vector<ResolvedExecutionOverride> RocketForge::Cli::ResolveExecutionOverrides(
+	const CliArgs& args,
+	const filesystem::path& machineSettingsPath
+) {
+	vector<ResolvedExecutionOverride> resolved;
+	for (StageParameterOverride& override : LoadExecutionFile(machineSettingsPath, false))
+		resolved.push_back({std::move(override), machineSettingsPath.filename().string()});
+
+	if (const optional<string> execText = args.Get(EXEC_OPTION)) {
+		for (StageParameterOverride& override : ParseExecOption(*execText)) {
+			erase_if(resolved, [&override](const ResolvedExecutionOverride& existing) {
+				return existing.override.group == override.group && existing.override.name == override.name;
+			});
+			resolved.push_back({std::move(override), EXEC_OPTION});
+		}
+	}
+
+	return resolved;
 }
 
 TrainRequest RocketForge::Cli::BuildTrainRequest(
@@ -213,11 +268,14 @@ TrainRequest RocketForge::Cli::BuildTrainRequest(
 	const optional<string> stageName = args.Get(STAGE_OPTION);
 
 	if (!stageName) {
-		for (const char* bootstrapOption : { NEW_OPTION, FROM_STAGE_OPTION, KEEP_RUN_ID_OPTION }) {
+		for (const char* bootstrapOption : { NEW_OPTION, FROM_STAGE_OPTION, KEEP_RUN_ID_OPTION, TEACHER_AGENT_OPTION, TEACHER_CHECKPOINT_OPTION }) {
 			if (args.Has(bootstrapOption) || args.Get(bootstrapOption))
 				throw CliUsageError(string(bootstrapOption) + " only applies to a one-off run: add --stage <name>");
 		}
 	}
+
+	if (args.Get(TEACHER_AGENT_OPTION).has_value() != args.Get(TEACHER_CHECKPOINT_OPTION).has_value())
+		throw CliUsageError("--teacher-agent and --teacher-checkpoint must be supplied together");
 
 	if (args.Has(NEW_OPTION) && args.Get(FROM_STAGE_OPTION))
 		throw CliUsageError("--new and --from-stage can't be combined");
@@ -231,10 +289,8 @@ TrainRequest RocketForge::Cli::BuildTrainRequest(
 
 	if (args.Has("--no-metrics"))
 		request.settings.globals.metricsEnabled = false;
-	if (args.Has("--performance-cores"))
-		request.settings.globals.performanceCoresOnly = true;
-	if (args.Has("--prune-source"))
-		request.settings.globals.pruneSourceCheckpoints = true;
+
+	request.settings.globals.deleteUnusedPolicies = args.Has(DELETE_NEWER_OPTION);
 
 	if (stageName) {
 		request.settings.stages = { MakeAdHocStage(args, *stageName, segments) };
@@ -324,9 +380,10 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 
 	bool settingsFileExists = false;
 	ForgeSettings loaded = LoadSettingsOrTemplate(agentName, settingsPath, settingsFileExists);
+	const ForgeSettings loadedFile = loaded;
 	loaded.agentName = agentName;
 
-	const string buildName = loaded.buildName.empty() ? string(GGL::DEFAULT_BUILD_NAME) : loaded.buildName;
+	const string buildName = loaded.buildName.empty() ? string(RocketForge::DEFAULT_BUILD_NAME) : loaded.buildName;
 
 	AdHocSegments segments;
 	if (adHoc) {
@@ -339,14 +396,38 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 	}
 
 	TrainRequest request = BuildTrainRequest(args, loaded, settingsPath, segments);
+	if (settingsFileExists)
+		request.persistence.loadedFile = loadedFile;
+
+	// Set after BuildTrainRequest so they reach the run but never persistedGlobals.
+	const vector<ResolvedExecutionOverride> executionOverrides = ResolveExecutionOverrides(args, GetMachineSettingsPath());
+
+	for (const ResolvedExecutionOverride& entry : executionOverrides) {
+		request.settings.globals.executionOverrides.push_back(entry.override);
+
+		if (RocketForge::IsGamesOverride(entry.override))
+			request.settings.globals.fitGamesToStages = entry.source != EXEC_OPTION;
+	}
 
 	const SegmentInspector inspect = [&](const string& inspectedAgent, const string&, const string& segmentId) {
 		return InspectSegmentFromDisk(inspectedAgent, buildName, segmentId);
 	};
 
-	vector<string> errors = ValidateForgeSettings(request.settings);
+	// Each stage is checked with what its source segment passes on (see CopyAgentLineage), as it will train.
+	// A lineage that can't be resolved is checked as written; the run reports why it can't start.
+	ForgeSettings validated = request.settings;
+
+	try {
+		ResolveTrainingSimulation(validated);
+	} catch (const exception&) {
+		validated = request.settings;
+	}
+
+	vector<string> errors = ValidateForgeSettings(validated);
 	const vector<string> buildErrors = ValidateParamTestAgainstBuild(request.settings, inspect);
+	const vector<string> planErrors = ValidateQueuePlan(request.settings);
 	errors.insert(errors.end(), buildErrors.begin(), buildErrors.end());
+	errors.insert(errors.end(), planErrors.begin(), planErrors.end());
 
 	if (!errors.empty())
 		throw CliUsageError("invalid settings in " + settingsPath.string() + ":" + NumberedErrors(errors));
@@ -357,6 +438,11 @@ int RocketForge::Cli::RunTrainCommand(const CliArgs& args)
 	} else {
 		resolved.push_back({ "preset", ResolvedPresetLabel(args, agentName) });
 		resolved.push_back({ "settings", settingsPath.string() });
+	}
+
+	for (const ResolvedExecutionOverride& entry : executionOverrides) {
+		const StageParameterOverride& override = entry.override;
+		resolved.push_back({"execution", override.group + "/" + override.name + "=" + override.value + " (" + entry.source + ")"});
 	}
 
 	PrintResolved(cout, resolved);
@@ -416,12 +502,15 @@ vector<CliCommand> RocketForge::Cli::TrainingCommands()
 		"                        (a new segment if the stage has none)\n"
 		"  --new                 With --stage: start a new segment from scratch instead of continuing\n"
 		"  --from-stage <name>   With --stage: start a new segment of the stage from that stage's newest segment in the build\n"
+		"  --teacher-agent <name> --teacher-checkpoint <folder>   With --stage: imitate this frozen teacher until stopped\n"
 		"  --keep-run-id         With --from-stage: keep the source run id instead of clearing it\n"
-		"  --prune-source        Delete the source checkpoints after copying them (stage bootstrap)\n"
 		"  --preview             Print the resolved values and one line per queue entry (for a param test, one block per arm),\n"
 		"                        then exit without touching storage\n"
 		"  --no-metrics          Disable training metrics for this run\n"
-		"  --performance-cores   Windows hybrid CPUs: run on the performance cores only, with power throttling off\n"
+		"  --delete-newer        When the run goes back to an older checkpoint, delete the skill benchmarks and saved opponents\n"
+		"                        that later training left and the run won't use; without this they are kept and logged\n"
+		"  --exec <items|file>   Execution settings for this run, which fit it to the machine:\n"
+		"                        \"<Group>/<Name>=<value>;...\" or a settings file, layered over forge_machine_settings.json\n"
 		"\n"
 		"Stopping: the first Ctrl+C saves and stops the whole queue; a second one terminates immediately.\n"
 		"In an interactive terminal, Q saves and stops the queue and S saves and skips the current stage;\n"
@@ -429,8 +518,9 @@ vector<CliCommand> RocketForge::Cli::TrainingCommands()
 		"On Linux, `kill -USR1 <pid>` does the same as S.\n"
 		"\n"
 		"Run `ForgeConsoleTrainer list stages` for the stage names.\n";
-	train.options.valueOptions = { "--agent", "--file", "--preset", STAGE_OPTION, FROM_STAGE_OPTION };
-	train.options.switches = { NEW_OPTION, KEEP_RUN_ID_OPTION, "--prune-source", "--preview", "--no-metrics", "--performance-cores" };
+	train.options.valueOptions =
+		{"--agent", "--file", "--preset", STAGE_OPTION, FROM_STAGE_OPTION, TEACHER_AGENT_OPTION, TEACHER_CHECKPOINT_OPTION, EXEC_OPTION};
+	train.options.switches = {NEW_OPTION, KEEP_RUN_ID_OPTION, "--preview", "--no-metrics", DELETE_NEWER_OPTION};
 	train.run = RunTrainCommand;
 
 	return { train };

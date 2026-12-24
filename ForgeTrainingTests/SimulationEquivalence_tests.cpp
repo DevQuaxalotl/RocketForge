@@ -288,7 +288,7 @@ namespace {
 		}
 	}
 
-	/** Shared by the direct v2 arena and the shared-API arena so both start from bit-identical states. **/
+	/** Shared by the direct v2 arena and the shared-API arena so both start from bit-identical states. */
 	template <typename ArenaT>
 	void PopulateSoccarArena(ArenaT& arena) {
 		auto* blueA = arena.AddCar(RocketSimV2::Team::BLUE, RocketSimV2::CAR_CONFIG_OCTANE);

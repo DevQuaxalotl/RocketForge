@@ -41,7 +41,7 @@ TEST(ForgeDebugSettings, RoundTripPreservesAllFields) {
     original.debug.hasCriticHeadSelection = true;
 
     fs::path path = DbgTempPath("roundtrip.json");
-    ASSERT_TRUE(GGL::JsonSaveToFile(original, path));
+    ASSERT_TRUE(RocketForge::JsonSaveToFile(original, path));
 
     ForgeDebugSettingsLoadResult loaded = LoadForgeDebugSettings(path);
     ASSERT_TRUE(loaded.ok);

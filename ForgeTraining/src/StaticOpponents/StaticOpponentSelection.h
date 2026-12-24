@@ -1,11 +1,12 @@
 #pragma once
 
-#include <GigaLearnInfer/Framework.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/Framework.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,7 +27,7 @@ namespace RocketForgeTraining
 		std::optional<RocketForge::AgentSetupSnapshot> agentSetup;
 
 		/** Serializes this entry to/from the "static_opponents" array of a selection file. */
-		void Serialize(GGL::JsonArchive& ar);
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
 
 	/**
@@ -42,6 +43,12 @@ namespace RocketForgeTraining
 		double skillRating = 0.0;
 		bool hasSkillRating = false;
 		bool selected = false;
+
+		/**
+		 * MMR per mode to start from when the source becomes a skill reference; a mode without one is calibrated.
+		 * It's an imported model's default_reference_mmr, or else the ratings that the source's checkpoint was measured at.
+		 */
+		std::map<std::string, float> defaultReferenceMmr;
 	};
 
 	/** Returns the stable identity persisted by debug and selection UIs for one entry. */
@@ -54,14 +61,6 @@ namespace RocketForgeTraining
 	std::vector<StaticOpponentCandidate> ListStaticOpponentCandidates(
 		const std::string& targetAgentName,
 		const std::string& targetBuildName);
-
-	/**
-	 * Returns the repo-relative folders (forward slashes, as rclone globs) holding each selected static opponent's model files,
-	 * for replicating an allowlist onto a machine that has none of them.
-	 * Covers imported-model and segment-sourced opponents alike,
-	 * and reports folders whether or not they exist locally, including entries that can't be resolved here.
-	 */
-	std::vector<std::string> ListStaticOpponentSyncPaths(const std::string& targetAgentName, const std::string& targetBuildName);
 
 	/** Loads the persisted per-agent static opponent allowlist. */
 	std::vector<StaticOpponentSelectionEntry> LoadStaticOpponentSelection(const std::string& targetAgentName);
@@ -79,6 +78,17 @@ namespace RocketForgeTraining
 		const std::string& targetAgentName,
 		const std::string& targetBuildName,
 		const std::vector<StaticOpponentSelectionEntry>& entries);
+
+	/**
+	 * Writes entries to a selection file at path, each resolved to its source's setup and latest checkpoint as a Build's own list is.
+	 * For a run that trains against static opponents without changing the Build's list.
+	 */
+	void SaveStaticOpponentSelectionToPath(
+		const std::filesystem::path& path,
+		const std::string& targetAgentName,
+		const std::string& targetBuildName,
+		const std::vector<StaticOpponentSelectionEntry>& entries
+	);
 
 	/** Validates the per-agent static opponent registry. No model folders are copied. */
 	void SyncStaticOpponentSelection(const std::string& targetAgentName);

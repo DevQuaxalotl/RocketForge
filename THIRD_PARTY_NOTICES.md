@@ -81,21 +81,21 @@ Bullet's `Extras/` and `examples/ThirdPartyLibs/` folders, which carry other lic
 
 | | |
 |---|---|
-| Location | `ForgeTraining/GigaLearn/libsrc/json/` |
+| Location | `ForgeTraining/ThirdParty/nlohmann_json/` |
 | Upstream | <https://github.com/nlohmann/json> |
 | License | MIT |
 | Copyright | Copyright (c) 2013-2022 Niels Lohmann |
-| License text | [`ForgeTraining/GigaLearn/libsrc/json/LICENSE.MIT`](ForgeTraining/GigaLearn/libsrc/json/LICENSE.MIT) |
+| License text | [`ForgeTraining/ThirdParty/nlohmann_json/LICENSE.MIT`](ForgeTraining/ThirdParty/nlohmann_json/LICENSE.MIT) |
 
 ### pybind11 2.12.0.dev1
 
 | | |
 |---|---|
-| Location | `ForgeTraining/GigaLearn/pybind11/` |
+| Location | `ForgeTraining/Python/pybind11/` |
 | Upstream | <https://github.com/pybind/pybind11> |
 | License | BSD 3-Clause |
 | Copyright | Copyright (c) 2016 Wenzel Jakob |
-| License text | [`ForgeTraining/GigaLearn/pybind11/LICENSE`](ForgeTraining/GigaLearn/pybind11/LICENSE) |
+| License text | [`ForgeTraining/Python/pybind11/LICENSE`](ForgeTraining/Python/pybind11/LICENSE) |
 
 pybind11's own test suite can fetch Eigen, Catch, and Boost,
 but RocketForge's build doesn't build those tests.
@@ -139,7 +139,7 @@ The Python pickle was converted to TorchScript, and the observation/action code 
 
 | | |
 |---|---|
-| Location | `ForgeTraining/GigaLearn/` (excluding the vendored libraries above) and `ForgeTraining/RLGym/src/` |
+| Location | `ForgeTraining/Learner/`, which grew from GigaLearnCPP, and `ForgeTraining/RLGym/src/` |
 | Upstream | <https://github.com/ZealanL/GigaLearnCPP-Leak> |
 | Author | ZealanL |
 | License | No license file upstream; used with the author's permission (see below) |
@@ -149,6 +149,18 @@ The upstream repository has no `LICENSE` file and names no license.
 The author, ZealanL, gave RocketForge permission to use it, by Discord direct message on 18 October 2026.
 That permission was given to RocketForge;
 it isn't a license, and RocketForge's MIT License doesn't extend to ZealanL's original code.
+
+### catsim-better-inputs (input delay measurement)
+
+| | |
+|---|---|
+| Location | `RLBotInputDelayMeter` in `RLBot/src/Runtime/RLBotTiming.h` and `RLBotTiming.cpp` |
+| Upstream | <https://github.com/adventure-gpt/catsim-better-inputs> |
+| License | MIT |
+| Copyright | Copyright (c) 2026 adventure-gpt |
+| License text | At the top of [`RLBot/src/Runtime/RLBotTiming.cpp`](RLBot/src/Runtime/RLBotTiming.cpp) |
+
+The meter follows the upstream `LagMeter`, written in C++ for the RLBot runner.
 
 ### RocketSimVis
 
@@ -177,10 +189,10 @@ Each submodule carries its own `LICENSE` file at its root.
 
 | | |
 |---|---|
-| Location | `ForgeTraining/RLGym/RocketSimV3/upstream` (branch `v3-rust`, pinned commit `ea2efa0`, crate version 0.2.12) |
+| Location | `ForgeTraining/RLGym/RocketSimV3/upstream` (branch `v3-rust`, pinned commit `f126327`, crate version 0.4.3) |
 | Upstream | <https://github.com/ZealanL/RocketSim> |
 | License | MIT |
-| Copyright | Copyright (c) 2025 VirxEC |
+| Copyright | Copyright (c) 2022 ZealanL, Copyright (c) 2025 VirxEC, Copyright (c) 2026 Cosmic Skye |
 | License text | `LICENSE` at the submodule root |
 
 RocketForge's own C ABI wrapper, `ForgeTraining/RLGym/RocketSimV3/bindings/`,
@@ -191,7 +203,7 @@ Where a crate offers a choice of licenses, RocketForge uses it under MIT.
 
 | Crate | Version | License | Copyright |
 |---|---|---|---|
-| [glam](https://github.com/bitshifter/glam-rs) | 0.33.5 | MIT OR Apache-2.0 | Copyright 2020 Cameron Hart |
+| [glam](https://github.com/bitshifter/glam-rs) | 0.34.3 | MIT OR Apache-2.0 | Copyright 2020 Cameron Hart |
 | [rustc-hash](https://github.com/rust-lang/rustc-hash) | 2.1.3 | Apache-2.0 OR MIT | The Rust Project Developers |
 | [arrayvec](https://github.com/bluss/arrayvec) | 0.7.8 | MIT OR Apache-2.0 | Copyright (c) Ulrik Sverdrup "bluss" 2015-2023 |
 | [byteorder](https://github.com/BurntSushi/byteorder) | 1.5.0 | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
@@ -278,7 +290,7 @@ The Qt SQLite driver plugin (`qsqlite`) embeds [SQLite](https://www.sqlite.org/c
 
 | | |
 |---|---|
-| Used by | GigaLearn embeds the interpreter through pybind11 to send training metrics to Weights & Biases. |
+| Used by | `ForgePython` embeds the interpreter through pybind11 to send training metrics to Weights & Biases and to run the render viewer. |
 | Upstream | <https://www.python.org> |
 | License | Python Software Foundation License Version 2 |
 | Copyright | Copyright (c) 2001 Python Software Foundation; All Rights Reserved |

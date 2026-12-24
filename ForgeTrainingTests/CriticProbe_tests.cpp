@@ -1,12 +1,16 @@
 #include <gtest/gtest.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 
 #include "TestSupport.h"
 
 #include <DebugRender/CriticProbe.h>
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/ModelManager.h>
-#include <GigaLearnInfer/Models.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Networks/HlGaussCheckpoint.h>
+#include <Storage/ImportedModelStorage.h>
+#include <RocketForgeInference/Inference/ModelManager.h>
+#include <RocketForgeInference/Networks/Model.h>
+#include <nlohmann/json.hpp>
 #include <RLGymCPP/Rewards/Reward.h>
 
 #include <cmath>
@@ -29,6 +33,8 @@ namespace {
 	class TinyAgent : public Agent {
 	public:
 		TinyAgent() {
+			// SaveModels builds standalone networks, which default to SwiGLU.
+			modelActivationType = ModelActivationType::SWIGLU;
 			sharedHead.layerSizes = {};
 			policy.layerSizes = { 8 };
 			critic.layerSizes = { 8 };
@@ -59,30 +65,26 @@ namespace {
 			out << json;
 		}
 
-		void SaveModels(const TinyAgent& agent, int numCriticOutputs) const {
-			GGL::ModelSet models;
-			const bool makeCritic = true;
-			GGL::ModelManager::MakeModels(
-				makeCritic, OBS_SIZE, NUM_ACTIONS, agent.sharedHead, agent.policy, agent.critic,
-				torch::Device(torch::kCPU), models, numCriticOutputs);
+		void SaveModels(const TinyAgent& agent, int numCriticOutputs, int criticNetworks = 1) const {
+			RocketForge::NetworkSet models(
+				{.policy = agent.policy, .critic = agent.critic, .sharedHead = agent.sharedHead},
+				{OBS_SIZE, NUM_ACTIONS, numCriticOutputs, criticNetworks},
+				torch::Device(torch::kCPU)
+			);
 			models.Save(folder);
-			models.Free();
 		}
 
-		std::vector<float> RawCriticOutputs(const TinyAgent& agent, int numCriticOutputs, const std::vector<float>& obs) const {
-			GGL::ModelSet models;
-			const bool makeCritic = true;
-			GGL::ModelManager::MakeModels(
-				makeCritic, OBS_SIZE, NUM_ACTIONS, agent.sharedHead, agent.policy, agent.critic,
-				torch::Device(torch::kCPU), models, numCriticOutputs);
-			const bool allowNotExist = false;
-			models.Load(folder, allowNotExist);
+		std::vector<float> RawCriticOutputs(const TinyAgent& agent, int numCriticOutputs, const std::vector<float>& obs, int criticNetworks = 1) const {
+			RocketForge::NetworkSet models(
+				{.policy = agent.policy, .critic = agent.critic, .sharedHead = agent.sharedHead},
+				{OBS_SIZE, NUM_ACTIONS, numCriticOutputs, criticNetworks},
+				torch::Device(torch::kCPU)
+			);
+			models.Load(folder);
 
-			const bool useHalfPrecision = false;
-			torch::Tensor outputs = GGL::ModelManager::InferCriticHeads(
-				torch::tensor(obs).reshape({ 1, OBS_SIZE }), models, useHalfPrecision).flatten();
-			std::vector<float> values = GGL::TENSOR_TO_VEC<float>(outputs);
-			models.Free();
+			torch::Tensor outputs =
+				RocketForge::ModelManager::InferCriticHeads(torch::tensor(obs).reshape({1, OBS_SIZE}), models).flatten();
+			std::vector<float> values = RocketForge::TENSOR_TO_VEC<float>(outputs);
 			return values;
 		}
 	};
@@ -166,8 +168,11 @@ TEST(CriticProbe, TryLoadRejectsHeadCountMismatch) {
 TEST(CriticProbe, EvaluateDenormalizesAndWeightsHeads) {
 	TinyAgent agent;
 	TempCheckpoint checkpoint("decomposed");
-	checkpoint.SaveModels(agent, 2);
-	checkpoint.WriteStats(TWO_HEAD_STATS);
+	const int criticNetworks = 2;
+	checkpoint.SaveModels(agent, 2, criticNetworks);
+	nlohmann::json stats = nlohmann::json::parse(TWO_HEAD_STATS);
+	stats["critic_networks"] = criticNetworks;
+	checkpoint.WriteStats(stats.dump());
 
 	NamedReward touch("touch");
 	std::vector<RLGC::WeightedReward> rewards;
@@ -178,7 +183,7 @@ TEST(CriticProbe, EvaluateDenormalizesAndWeightsHeads) {
 	ASSERT_TRUE(probe->IsDecomposed());
 
 	const std::vector<float> obs = { 0.1f, -0.2f, 0.3f, 0.f, 1.f };
-	const std::vector<float> normalized = checkpoint.RawCriticOutputs(agent, 2, obs);
+	const std::vector<float> normalized = checkpoint.RawCriticOutputs(agent, 2, obs, criticNetworks);
 	const ForgeDebug::CriticDebugData estimate = probe->Evaluate(obs, rewards);
 
 	// touch: mean 100, meanSq 10004 -> sigma 2; gone: uninitialized -> identity, no matching reward
@@ -192,6 +197,50 @@ TEST(CriticProbe, EvaluateDenormalizesAndWeightsHeads) {
 	// Weights are read from the list passed to Evaluate, so adaptive weight changes show up.
 	rewards[0].weight = 3.f;
 	ASSERT_TRUE(Near(probe->Evaluate(obs, rewards).total, 3.f * estimate.heads[0].raw));
+}
+
+TEST(CriticProbe, HistogramCheckpointSelectsTheSavedPhaseAndSupportsImport) {
+	TinyAgent agent;
+	TempCheckpoint checkpoint("histogram");
+
+	checkpoint.WriteStats(R"({"hl_gauss":true})");
+	const bool valueTrunk = false;
+
+	RocketForge::NetworkSet models(
+		{.policy = agent.policy, .critic = agent.critic, .sharedHead = agent.sharedHead},
+		{OBS_SIZE, NUM_ACTIONS, 1, 1, valueTrunk, 5},
+		torch::kCPU
+	);
+	{
+		torch::NoGradGuard noGrad;
+		ASSERT_NE(models.Critic(), nullptr);
+		ASSERT_NE(models.Histogram(), nullptr);
+		auto params = models.Critic()->parameters();
+		params[params.size() - 2].zero_();
+		params.back().fill_(4.f);
+		models.Histogram()->parameters().back().copy_(torch::arange(1, 6, torch::kFloat32).log());
+	}
+
+	models.Save(checkpoint.folder);
+
+	const std::vector<float> obs(OBS_SIZE);
+	const std::vector<RLGC::WeightedReward> rewards;
+
+	for (const bool live : {false, true}) {
+		RocketForge::HlGaussCheckpoint state{1, 5, 2.5f, 0.75f, 7, live};
+		ASSERT_TRUE(RocketForge::JsonSaveToFile(state, checkpoint.folder / "HLG_STATE.json"));
+		auto probe = CriticProbe::TryLoad(MakeConfig(agent, checkpoint.folder, rewards));
+		ASSERT_TRUE(probe);
+		ASSERT_NEAR(probe->Evaluate(obs, rewards).total, live ? 2. / 3 : 4., 2e-6);
+	}
+
+	const auto inspection = RocketForgeTraining::InspectImportSource(checkpoint.folder);
+	ASSERT_TRUE(inspection.files.usesHlGauss);
+	ASSERT_FALSE(inspection.files.CanResumeTraining());
+	ASSERT_NE(std::find(inspection.filesToCopy.begin(), inspection.filesToCopy.end(), "HLG_STATE.json"), inspection.filesToCopy.end());
+
+	std::filesystem::remove(checkpoint.folder / "HLG_STATE.json");
+	ASSERT_FALSE(CriticProbe::TryLoad(MakeConfig(agent, checkpoint.folder, rewards)));
 }
 
 TEST(CriticProbe, EvaluateSingleCriticScalesByReturnStd) {

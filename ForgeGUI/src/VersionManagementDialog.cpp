@@ -1,5 +1,6 @@
 #include "VersionManagementDialog.h"
 #include "ImportModelDialog.h"
+#include "RLBotModeRoutingWidget.h"
 #include <QApplication>
 #include <QTimer>
 #include "FormatUtils.h"
@@ -8,15 +9,21 @@
 #include "TrainingSetup/TrainingSetupWindow.h"
 #include "Widgets/AgentComboBox.h"
 
+#include <AgentModelPaths.h>
 #include <ForgeTraining.h>
 #include <Storage/BuildStorage.h>
 #include <Storage/ImportedModelStorage.h>
+#include <Storage/TrainingBuildLock.h>
 #include <TrainingSetup/SubmittalExport/SubmittalExport.h>
 #include <TrainingStage.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
 #include <StageRegistry.h>
 
-#include <QApplication>
+#include <QAction>
+#include <QMenu>
+#include <QToolButton>
 #include <QPainter>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -54,16 +61,21 @@
 
 #include <functional>
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <utility>
 
 namespace
 {
     constexpr int PreserveSelectedForegroundRole = Qt::UserRole + 1;
     constexpr int VersionNotesColumnWidth = 280;
+
+    // How often a change that waits for an open dialog checks whether it closed.
+    constexpr std::chrono::milliseconds DialogPollInterval{100};
 
     constexpr const char* AllBuildsLabel = "All Builds";
     constexpr const char* AllStagesLabel = "All Training Stages";
@@ -210,171 +222,7 @@ namespace
         return branchName;
     }
 
-    QString JoinSubmittalTags(const std::vector<std::string>& tags)
-    {
-        QStringList values;
-        for (const std::string& tag : tags)
-            values.append(QString::fromStdString(tag));
-        return values.join(", ");
-    }
-
-    std::vector<std::string> ParseSubmittalTags(const QString& text)
-    {
-        std::vector<std::string> tags;
-        for (const QString& value : text.split(',', Qt::SkipEmptyParts)) {
-            const QString tag = value.trimmed();
-            if (!tag.isEmpty())
-                tags.push_back(tag.toStdString());
-        }
-        return tags;
-    }
-
-    struct SubmittalExportDialogResult
-    {
-        RocketForgeTraining::SubmittalBotMetadata metadata;
-        std::filesystem::path outputParent;
-    };
-
-    std::optional<SubmittalExportDialogResult> PromptForSubmittalExport(
-        QWidget* parent,
-        const RocketForgeTraining::SubmittalBotMetadata& defaults)
-    {
-        QDialog dialog(parent);
-        dialog.setWindowTitle("Submittal Bot Details");
-        dialog.resize(620, 500);
-
-        auto* layout = new QVBoxLayout(&dialog);
-        auto* explanation = new QLabel(
-            "Choose the identity and metadata written to rlbot/bot.toml. "
-            "The export folder and Bob project will use the bot name.",
-            &dialog);
-        explanation->setWordWrap(true);
-        layout->addWidget(explanation);
-
-        QString selectedParent = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-        if (selectedParent.isEmpty())
-            selectedParent = QDir::homePath();
-
-        auto* form = new QFormLayout;
-        auto* nameEdit = new QLineEdit(QString::fromStdString(defaults.name), &dialog);
-        auto* folderRow = new QHBoxLayout;
-        auto* folderEdit = new QLineEdit(&dialog);
-        auto* browseFolderBtn = new QPushButton("Browse...", &dialog);
-        folderRow->addWidget(folderEdit, 1);
-        folderRow->addWidget(browseFolderBtn);
-        auto* agentIdEdit = new QLineEdit(QString::fromStdString(defaults.agentId), &dialog);
-        auto* developerEdit = new QLineEdit(QString::fromStdString(defaults.developer), &dialog);
-        auto* languageEdit = new QLineEdit(QString::fromStdString(defaults.language), &dialog);
-        auto* funFactEdit = new QLineEdit(QString::fromStdString(defaults.funFact), &dialog);
-        auto* sourceLinkEdit = new QLineEdit(QString::fromStdString(defaults.sourceLink), &dialog);
-        auto* tagsEdit = new QLineEdit(JoinSubmittalTags(defaults.tags), &dialog);
-        auto* descriptionEdit = new QPlainTextEdit(QString::fromStdString(defaults.description), &dialog);
-        auto* hivemindCheck = new QCheckBox("Team batching (hive mind)", &dialog);
-        hivemindCheck->setChecked(defaults.hivemind);
-        hivemindCheck->setToolTip(
-            "Run matching teammates together to share one model and batch their decisions. "
-            "Each car keeps its own controls. Different models must use different Agent IDs.");
-        auto* gpuCheck = new QCheckBox("GPU inference", &dialog);
-        gpuCheck->setChecked(defaults.useGPU);
-        gpuCheck->setToolTip(
-            "Windows with an NVIDIA GPU and shared CUDA LibTorch. "
-            "Leave unchecked for the RLBot bot pack, which only builds CPU packages (Windows and Linux).");
-
-        folderEdit->setReadOnly(true);
-        folderEdit->setToolTip("The complete package path. Use Browse to choose its parent folder.");
-        agentIdEdit->setToolTip("A unique RLBot identifier, usually Developer/BotName.");
-        tagsEdit->setPlaceholderText("Comma-separated tags, for example: 1v1, teamplay");
-        descriptionEdit->setFixedHeight(72);
-        descriptionEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-
-        form->addRow("Bot Name:", nameEdit);
-        form->addRow("Export To:", folderRow);
-        form->addRow("Agent ID:", agentIdEdit);
-        form->addRow("Developer:", developerEdit);
-        form->addRow("Description:", descriptionEdit);
-        form->addRow("Fun Fact:", funFactEdit);
-        form->addRow("Source Link:", sourceLinkEdit);
-        form->addRow("Language:", languageEdit);
-        form->addRow("Tags:", tagsEdit);
-        form->addRow("Team Inference:", hivemindCheck);
-        form->addRow("Device:", gpuCheck);
-        layout->addLayout(form);
-
-        auto* managedFields = new QLabel(
-            "Run commands and loadout/logo paths are managed automatically so the package stays portable.",
-            &dialog);
-        managedFields->setWordWrap(true);
-        layout->addWidget(managedFields);
-
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-        layout->addWidget(buttons);
-
-        bool agentIdEdited = false;
-        auto updateExportPath = [&]() {
-            const QString folderName = QString::fromStdString(
-                RocketForgeTraining::MakeSubmittalExportFolderName(nameEdit->text().trimmed().toStdString()));
-            folderEdit->setText(QDir::toNativeSeparators(QDir(selectedParent).filePath(folderName)));
-        };
-        updateExportPath();
-
-        QObject::connect(agentIdEdit, &QLineEdit::textEdited, [&](const QString&) {
-            agentIdEdited = true;
-        });
-        QObject::connect(nameEdit, &QLineEdit::textEdited, [&](const QString& text) {
-            const std::string botName = text.trimmed().toStdString();
-            updateExportPath();
-            if (!agentIdEdited) {
-                agentIdEdit->setText(QString::fromStdString(
-                    RocketForgeTraining::MakeSubmittalAgentId(botName)));
-            }
-        });
-        QObject::connect(browseFolderBtn, &QPushButton::clicked, [&]() {
-            const QString selected = QFileDialog::getExistingDirectory(
-                &dialog,
-                "Select Parent Folder for Submittal Export",
-                selectedParent,
-                QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
-            if (selected.isEmpty())
-                return;
-            selectedParent = QDir::cleanPath(selected);
-            updateExportPath();
-        });
-        QObject::connect(buttons->button(QDialogButtonBox::Ok), &QPushButton::clicked, [&]() {
-            if (nameEdit->text().trimmed().isEmpty()) {
-                QMessageBox::information(&dialog, "Submittal Bot Details", "Bot name is required.");
-                return;
-            }
-            if (agentIdEdit->text().trimmed().isEmpty()) {
-                QMessageBox::information(&dialog, "Submittal Bot Details", "Agent ID is required.");
-                return;
-            }
-            dialog.accept();
-        });
-        QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-
-        if (dialog.exec() != QDialog::Accepted)
-            return std::nullopt;
-
-        RocketForgeTraining::SubmittalBotMetadata metadata;
-        metadata.name = nameEdit->text().trimmed().toStdString();
-        metadata.agentId = agentIdEdit->text().trimmed().toStdString();
-        metadata.developer = developerEdit->text().trimmed().toStdString();
-        metadata.description = descriptionEdit->toPlainText().trimmed().toStdString();
-        metadata.funFact = funFactEdit->text().trimmed().toStdString();
-        metadata.sourceLink = sourceLinkEdit->text().trimmed().toStdString();
-        metadata.language = languageEdit->text().trimmed().toStdString();
-        metadata.tags = ParseSubmittalTags(tagsEdit->text());
-        metadata.hivemind = hivemindCheck->isChecked();
-        metadata.useGPU = gpuCheck->isChecked();
-
-        return SubmittalExportDialogResult{
-            std::move(metadata),
-            std::filesystem::path(selectedParent.toStdWString())
-        };
-    }
-
-    bool HasTrainingSetupSnapshotFile(const GGL::SegmentVersionSummary& version)
-    {
+    bool HasTrainingSetupSnapshotFile(const RocketForge::SegmentVersionSummary& version) {
         if (version.rootPath.empty())
             return false;
 
@@ -386,8 +234,7 @@ namespace
         return branchName.empty() ? "main" : branchName;
     }
 
-    QString FormatVersionStatus(bool importedModelFolderRow, const GGL::SegmentVersionSummary& version)
-    {
+    QString FormatVersionStatus(bool importedModelFolderRow, const RocketForge::SegmentVersionSummary& version) {
         if (importedModelFolderRow)
             return "Imported";
         return version.available ? "Active" : "Inactive";
@@ -411,35 +258,24 @@ namespace
     {
         if (metadata.has_value() && metadata->latestTimesteps > 0)
             return metadata->latestTimesteps;
-        if (!modelFolder.empty() && GGL::TrainingStorage::IsAllDigits(modelFolder.filename().string()))
+        if (!modelFolder.empty() && RocketForge::CheckpointFolders::IsAllDigits(modelFolder.filename().string()))
             return static_cast<uint64_t>(std::stoull(modelFolder.filename().string()));
         return 0;
-    }
-
-    bool ImportedModelCanResume(const RocketForgeTraining::ImportedModelTrainingFileStatus& files)
-    {
-        return files.hasPolicy
-            && files.hasCritic
-            && files.hasRunningStats
-            && files.hasPolicyOptim
-            && files.hasCriticOptim
-            && (!files.hasSharedHead || files.hasSharedHeadOptim)
-            && (!files.hasAuxCritic || files.hasAuxCriticOptim);
     }
 
     void RefreshImportedModelMetadataFromFolder(
         RocketForgeTraining::ImportedModelMetadata& metadata,
         const std::filesystem::path& importedModelRoot)
     {
-        const std::filesystem::path modelFolder = GGL::TrainingStorage::ResolveModelFolder(importedModelRoot);
+        const std::filesystem::path modelFolder = RocketForge::CheckpointFolders::ResolveModelFolder(importedModelRoot);
         if (modelFolder.empty())
             return;
 
         metadata.files = RocketForgeTraining::InspectImportedModelTrainingFiles(modelFolder);
         metadata.canUseForInference = metadata.files.hasPolicy;
         metadata.canUseForTrainingWarmStart = metadata.files.hasPolicy;
-        metadata.canUseForTrainingResume = ImportedModelCanResume(metadata.files);
-        if (metadata.latestTimesteps == 0 && GGL::TrainingStorage::IsAllDigits(modelFolder.filename().string()))
+        metadata.canUseForTrainingResume = metadata.files.CanResumeTraining();
+        if (metadata.latestTimesteps == 0 && RocketForge::CheckpointFolders::IsAllDigits(modelFolder.filename().string()))
             metadata.latestTimesteps = static_cast<uint64_t>(std::stoull(modelFolder.filename().string()));
     }
 
@@ -624,16 +460,32 @@ VersionManagementDialog::VersionManagementDialog(
     m_activeBtn = new QPushButton("Deactivate Segment", this);
     m_readOnlyLabel = new QLabel("Active training segment is protected", this);
     m_readOnlyLabel->setWordWrap(true);
-    m_rlbotBtn = new QPushButton("Export to RLBot", this);
+    m_rlbotBtn = new QToolButton(this);
+    m_rlbotBtn->setObjectName("rlbotExportSplitButton");
+    m_rlbotBtn->setText("Export to RLBot");
+    m_rlbotBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_rlbotBtn->setPopupMode(QToolButton::MenuButtonPopup);
+    m_rlbotBtn->setToolTip("Export one selected segment directly to RLBot, or select multiple segments (or use the dropdown) "
+                           "to configure a multi-mode RLBot bot.");
+
+    m_rlbotMenu = new QMenu(m_rlbotBtn);
+    m_rlbotMultiModeAction = m_rlbotMenu->addAction("Export Multi-Mode to RLBot...");
+    m_rlbotBatchSeparateAction = m_rlbotMenu->addAction("Export Selected Separately");
+    m_rlbotBtn->setMenu(m_rlbotMenu);
+
+    m_unreadableFilesLabel = new QLabel(this);
+    m_unreadableFilesLabel->setWordWrap(true);
+    m_unreadableFilesLabel->setVisible(false);
+
     m_submittalBtn = new QPushButton("Export for Submittal...", this);
-    m_submittalBtn->setToolTip(
-        "Choose the bot name and metadata, then package the selected model and minimum source needed "
-        "for Bob the Bot Builder to build a standalone RLBot bot on another computer.");
+    m_submittalBtn->setToolTip("Package one segment (or multiple selected segments with mode routing) and minimum source needed "
+                               "for Bob the Bot Builder to build a standalone RLBot bot on another computer.");
     actionsLayout->addWidget(CreateActionGroup("Storage", { refreshBtn, m_importExternalModelBtn, m_deleteBtn, m_pruneBtn }, actionsWidget));
     actionsLayout->addWidget(CreateActionGroup("Metadata", { m_editNotesBtn, m_moveBranchBtn }, actionsWidget));
     actionsLayout->addWidget(CreateActionGroup("Availability", { m_activeBtn, m_rlbotBtn }, actionsWidget));
     actionsLayout->addWidget(CreateActionGroup("Export", { m_submittalBtn }, actionsWidget));
     actionsLayout->addWidget(m_readOnlyLabel);
+    actionsLayout->addWidget(m_unreadableFilesLabel);
     actionsLayout->addStretch();
     contentLayout->addWidget(actionsWidget);
     layout->addLayout(contentLayout, 1);
@@ -650,7 +502,9 @@ VersionManagementDialog::VersionManagementDialog(
     connect(m_editNotesBtn, &QPushButton::clicked, this, &VersionManagementDialog::EditNotes);
     connect(m_moveBranchBtn, &QPushButton::clicked, this, &VersionManagementDialog::MoveBranch);
     connect(m_activeBtn, &QPushButton::clicked, this, &VersionManagementDialog::ToggleActive);
-    connect(m_rlbotBtn, &QPushButton::clicked, this, &VersionManagementDialog::ExportRLBot);
+    connect(m_rlbotBtn, &QToolButton::clicked, this, &VersionManagementDialog::ExportRLBot);
+    connect(m_rlbotMultiModeAction, &QAction::triggered, this, &VersionManagementDialog::ExportRLBotMultiMode);
+    connect(m_rlbotBatchSeparateAction, &QAction::triggered, this, &VersionManagementDialog::ExportRLBotSelectedSeparately);
     connect(m_submittalBtn, &QPushButton::clicked, this, &VersionManagementDialog::ExportForSubmittal);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &VersionManagementDialog::OnSelectionChanged);
     connect(m_hideInactiveCheck, &QCheckBox::toggled, this, [this](bool) { ApplyRowFilters(); });
@@ -676,6 +530,15 @@ void VersionManagementDialog::SetContext(
     const QString& buildName,
     const QString& stageName)
 {
+    if (QApplication::activeModalWidget()) {
+        const bool alreadyWaiting = m_deferredContext != nullptr;
+        m_deferredContext = [this, agentName, buildName, stageName]() { SetContext(agentName, buildName, stageName); };
+        if (!alreadyWaiting)
+            QTimer::singleShot(DialogPollInterval, this, &VersionManagementDialog::ApplyDeferredContext);
+        return;
+    }
+
+    m_deferredContext = nullptr;
     (void)stageName;
 
     QSignalBlocker agentBlocker(m_agentCombo);
@@ -706,6 +569,12 @@ void VersionManagementDialog::SetContext(
     RefreshPreservingColumnWidths();
 }
 
+void VersionManagementDialog::ApplyDeferredContext() {
+    // SetContext puts the change back, and starts another wait, when a dialog is still open.
+    if (const std::function<void()> apply = std::exchange(m_deferredContext, nullptr))
+        apply();
+}
+
 void VersionManagementDialog::SetTrainingContext(
     bool trainingActive,
     const QString& activeAgentName,
@@ -723,6 +592,10 @@ void VersionManagementDialog::SetTrainingContext(
     UpdateActionButtons();
 }
 
+void VersionManagementDialog::SetSavePreparation(std::function<bool(const QString& agentName)> prepareSaves) {
+    m_prepareSaves = std::move(prepareSaves);
+}
+
 void VersionManagementDialog::Refresh()
 {
     ModelCatalog::Instance().Refresh(CurrentAgentName());
@@ -735,7 +608,7 @@ void VersionManagementDialog::ApplyCatalogUpdate()
     if (QApplication::activeModalWidget()) {
         if (!m_catalogUpdateDeferred) {
             m_catalogUpdateDeferred = true;
-            QTimer::singleShot(100, this, [this]() {
+            QTimer::singleShot(DialogPollInterval, this, [this]() {
                 m_catalogUpdateDeferred = false;
                 ApplyCatalogUpdate();
             });
@@ -747,6 +620,9 @@ void VersionManagementDialog::ApplyCatalogUpdate()
     const std::vector<int> widths = m_versions.empty() ? std::vector<int>{} : CaptureColumnWidths();
     m_catalog = ModelCatalog::Instance().Get(CurrentAgentName());
     m_table->setToolTip({});
+    m_unreadableFilesLabel->setVisible(!m_catalog->problems.empty());
+    m_unreadableFilesLabel->setText(QString("Files that couldn't be read: %1. Hover for details.").arg(m_catalog->problems.size()));
+    m_unreadableFilesLabel->setToolTip(m_catalog->ProblemText());
     RefreshBuilds();
     RefreshStages();
     RefreshFromCatalog();
@@ -769,9 +645,9 @@ void VersionManagementDialog::RefreshFromCatalog()
     const std::string stageFilter = CurrentStageName() == AllStagesLabel ? std::string() : CurrentStageName().toStdString();
 
     const bool includeInactive = true;
-    std::vector<GGL::SegmentVersionSummary> versions = m_catalog->Versions(buildFilter, stageFilter, includeInactive);
+    std::vector<RocketForge::SegmentVersionSummary> versions = m_catalog->Versions(buildFilter, stageFilter, includeInactive);
 
-    for (GGL::SegmentVersionSummary& version : versions) {
+    for (RocketForge::SegmentVersionSummary& version : versions) {
         std::filesystem::path rootPath = version.rootPath;
         std::string buildName = version.buildName.empty() ? buildFilter : version.buildName;
         if (buildName.empty()) {
@@ -795,7 +671,7 @@ void VersionManagementDialog::RefreshFromCatalog()
         return m_sortController.CompareRows(ia, ib) < 0;
     });
 
-    std::vector<GGL::SegmentVersionSummary> sortedVersions;
+    std::vector<RocketForge::SegmentVersionSummary> sortedVersions;
     std::vector<std::string> sortedBuilds;
     std::vector<std::string> sortedStages;
     std::vector<bool> sortedImportedModelRows;
@@ -948,6 +824,9 @@ void VersionManagementDialog::DeleteVersion()
             return;
     }
 
+    if (!StagesExist(rows))
+        return;
+
     const bool hasImportedModelRows = std::any_of(rows.begin(), rows.end(), [this](int row) {
         return IsImportedModelFolderRow(row);
     });
@@ -960,14 +839,16 @@ void VersionManagementDialog::DeleteVersion()
         prompt = "Delete imported model " + QString::fromStdString(m_versions[rows.front()].id)
             + "?\n\nThis permanently deletes that imported model folder.";
     } else if (rows.size() == 1) {
-        prompt = "Delete segment " + QString::fromStdString(m_versions[rows.front()].id)
-            + "?\n\nThis permanently deletes that segment folder.";
+        prompt = "Delete segment " + QString::fromStdString(m_versions[rows.front()].id) +
+            "?\n\nThis permanently deletes that segment folder, and the saved opponents and skill benchmarks that only it uses.";
     } else if (hasImportedModelRows) {
-        prompt = QString("Delete %1 selected items?\n\nThis permanently deletes those segment and imported model folders.")
-            .arg(rows.size());
+        prompt = QString("Delete %1 selected items?\n\nThis permanently deletes those segment and imported model folders, "
+                         "and the saved opponents and skill benchmarks that only those segments use.")
+                     .arg(rows.size());
     } else {
-        prompt = QString("Delete %1 selected segments?\n\nThis permanently deletes those segment folders.")
-            .arg(rows.size());
+        prompt = QString("Delete %1 selected segments?\n\nThis permanently deletes those segment folders, "
+                         "and the saved opponents and skill benchmarks that only they use.")
+                     .arg(rows.size());
     }
 
     if (QMessageBox::warning(
@@ -976,6 +857,10 @@ void VersionManagementDialog::DeleteVersion()
             prompt,
             QMessageBox::Yes | QMessageBox::Cancel,
             QMessageBox::Cancel) != QMessageBox::Yes)
+        return;
+
+    std::vector<std::unique_ptr<RocketForgeTraining::TrainingBuildLock>> buildLocks;
+    if (!LockBuilds(rows, "Delete Version", buildLocks))
         return;
 
     for (int row : rows) {
@@ -1021,6 +906,9 @@ void VersionManagementDialog::PruneOldModels()
             return;
     }
 
+    if (!StagesExist(rows))
+        return;
+
     const QString prompt = rows.size() == 1
         ? "Delete all but the latest saved model for " + QString::fromStdString(m_versions[rows.front()].id) + "?"
         : QString("Delete all but the latest saved model for %1 selected segments?").arg(rows.size());
@@ -1031,6 +919,10 @@ void VersionManagementDialog::PruneOldModels()
             prompt,
             QMessageBox::Yes | QMessageBox::Cancel,
             QMessageBox::Cancel) != QMessageBox::Yes)
+        return;
+
+    std::vector<std::unique_ptr<RocketForgeTraining::TrainingBuildLock>> buildLocks;
+    if (!LockBuilds(rows, "Prune Old Models", buildLocks))
         return;
 
     for (int row : rows) {
@@ -1050,6 +942,9 @@ void VersionManagementDialog::ImportExternalModel()
 
     const RocketForgeTraining::ImportedModelImportConfig config = dialog.ImportConfig();
     const QString agentName = QString::fromStdString(config.targetAgentName);
+
+    if (m_prepareSaves && !m_prepareSaves(agentName))
+        return;
 
     try {
         const RocketForgeTraining::ImportedModelImportResult result = RocketForgeTraining::ImportExternalModel(config);
@@ -1079,8 +974,117 @@ void VersionManagementDialog::ImportExternalModel()
     }
 }
 
-void VersionManagementDialog::ExportRLBot()
-{
+bool VersionManagementDialog::HasAnyExportableSegment() const {
+    if (!m_catalog)
+        return false;
+
+    for (const auto& [buildName, summaries] : m_catalog->storage.summariesByBuild) {
+        (void)buildName;
+
+        for (const RocketForge::SegmentVersionSummary& version : summaries) {
+            if (version.latestTimesteps > 0 || version.modelCount > 0)
+                return true;
+        }
+    }
+
+    return false;
+}
+
+std::vector<ExportSegmentChoice> VersionManagementDialog::CollectExportableSegments(bool requireDurableCheckpoints) const {
+    std::vector<ExportSegmentChoice> choices;
+    if (!m_catalog)
+        return choices;
+
+    RocketSim::GameMode defaultMode = RocketSim::GameMode::SOCCAR;
+    int defaultMaxTeamSize = 3;
+
+    try {
+        if (std::unique_ptr<Agent> agent = AgentRegistry::Create(CurrentAgentName().toStdString())) {
+            defaultMode = agent->gameMode;
+            defaultMaxTeamSize = std::max(1, agent->maxTeamSize);
+        }
+    } catch (...) {
+    }
+
+    std::map<std::pair<std::string, std::string>, nlohmann::json> setupBySegment;
+
+    for (const CatalogModel& model : m_catalog->models) {
+        if (model.sourceLabel != "RocketForge" || model.agentSetup.is_null() || !model.agentSetup.is_object())
+            continue;
+        setupBySegment[{model.version.buildName, model.version.id}] = model.agentSetup;
+    }
+
+    for (const auto& [buildName, summaries] : m_catalog->storage.summariesByBuild) {
+        for (const RocketForge::SegmentVersionSummary& version : summaries) {
+            if (requireDurableCheckpoints) {
+                if (version.modelCount == 0)
+                    continue;
+            } else if (version.latestTimesteps == 0 && version.modelCount == 0) {
+                continue;
+            }
+
+            ExportSegmentChoice choice = {};
+            choice.buildName = buildName;
+            choice.versionId = version.id;
+            choice.stageName = version.stageName;
+            choice.latestTimesteps = version.latestTimesteps;
+            choice.gameMode = defaultMode;
+            choice.maxTeamSize = defaultMaxTeamSize;
+
+            const auto setupIt = setupBySegment.find({buildName, version.id});
+
+            if (setupIt != setupBySegment.end()) {
+                if (const std::optional<RocketForge::AgentSetupSnapshot> parsed =
+                        RocketForge::AgentSetupSnapshotFromJson(setupIt->second)) {
+                    choice.gameMode = parsed->gameMode;
+                    choice.maxTeamSize = std::max(1, parsed->maxTeamSize);
+                }
+            }
+
+            QString label = QString("%1 / %2").arg(QString::fromStdString(buildName), QString::fromStdString(version.id));
+            if (!version.stageName.empty())
+                label += QString(" - %1").arg(QString::fromStdString(version.stageName));
+            label += QString(" (%1, %2 <=%3v%3)")
+                         .arg(ForgeGUI::FormatTimesteps(version.latestTimesteps))
+                         .arg(QString::fromStdString(RocketForge::FormatGameModeName(choice.gameMode)))
+                         .arg(choice.maxTeamSize);
+            choice.displayLabel = label.toStdString();
+            choices.push_back(std::move(choice));
+        }
+    }
+
+    return choices;
+}
+
+void VersionManagementDialog::ExportRLBot() {
+    const std::vector<int> rows = SelectedRows();
+
+    if (rows.empty()) {
+        ExportRLBotMultiMode();
+        return;
+    }
+
+    const bool hasProtectedOrImported =
+        std::any_of(rows.begin(), rows.end(), [this](int row) { return IsActiveTrainingRow(row) || IsImportedModelFolderRow(row); });
+
+    if (hasProtectedOrImported) {
+        ExportRLBotMultiMode();
+        return;
+    }
+
+    const bool allExported = std::all_of(rows.begin(), rows.end(), [this](int row) {
+        return row >= 0 && row < (int)m_versions.size() && m_versions[row].eligibleRLBot;
+    });
+
+    if (rows.size() > 1 && !allExported) {
+        ExportRLBotMultiMode();
+        return;
+    }
+
+    ExportRLBotSelectedSeparately();
+}
+
+void VersionManagementDialog::ExportRLBotSelectedSeparately() {
     const std::vector<int> rows = SelectedRows();
     if (rows.empty()) {
         QMessageBox::information(this, "Export to RLBot", "Select a version first.");
@@ -1121,54 +1125,114 @@ void VersionManagementDialog::ExportRLBot()
     RefreshPreservingColumnWidths();
 }
 
-void VersionManagementDialog::ExportForSubmittal()
-{
-    const std::vector<int> rows = SelectedRows();
-    if (rows.size() != 1) {
-        QMessageBox::information(this, "Export for Submittal", "Select one training segment first.");
+void VersionManagementDialog::ExportRLBotMultiMode() {
+    const bool requireDurableCheckpoints = false;
+    const std::vector<ExportSegmentChoice> available = CollectExportableSegments(requireDurableCheckpoints);
+
+    if (available.empty()) {
+        QMessageBox::information(this, "Multi-Mode RLBot Export", "No saved training segments with checkpoints are available to export.");
         return;
     }
 
-    const int row = rows.front();
-    if (row < 0 || row >= (int)m_versions.size() || row >= (int)m_versionBuildNames.size())
-        return;
-    if (IsImportedModelFolderRow(row)) {
-        QMessageBox::information(
-            this,
-            "Export for Submittal",
-            "Submittal export is only available for saved training segments.");
-        return;
-    }
-    if (m_versions[row].modelCount == 0) {
-        QMessageBox::information(
-            this,
-            "Export for Submittal",
-            "The selected segment does not have a full model checkpoint to package.");
-        return;
+    std::vector<RocketForgeTraining::ExportSegmentRef> initialSelected;
+
+    for (int row : SelectedRows()) {
+        if (row < 0 || row >= (int)m_versions.size() || row >= (int)m_versionBuildNames.size())
+            continue;
+        if (IsImportedModelFolderRow(row))
+            continue;
+        initialSelected.push_back({m_versionBuildNames[row], m_versions[row].id});
     }
 
     const std::string agentName = CurrentAgentName().toStdString();
-    const std::string buildName = m_versionBuildNames[row];
-    const std::string versionId = m_versions[row].id;
+    const std::vector<RocketForgeTraining::LocalMultiModeRLBotExportInfo> existingExports =
+        RocketForgeTraining::ListMultiModeRLBotExports(agentName);
+
+    RLBotMultiModeExportDialog dialog(CurrentAgentName(), available, initialSelected, existingExports, this);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    try {
+        if (!dialog.RemovedExportName().isEmpty()) {
+            const std::string removedName = dialog.RemovedExportName().toStdString();
+            const bool removed = RocketForgeTraining::RemoveMultiModeRLBotExport(agentName, removedName);
+            const QString message = removed ? "Removed multi-mode RLBot export \"" + dialog.RemovedExportName() + "\"."
+                                            : "Multi-mode RLBot export \"" + dialog.RemovedExportName() + "\" was already removed.";
+            QMessageBox::information(this, "Multi-Mode RLBot Export", message);
+            return;
+        }
+
+        const RocketForgeTraining::LocalMultiModeRLBotExportInfo info =
+            RocketForgeTraining::ExportMultiModeToRLBot(agentName, dialog.ExportName().toStdString(), dialog.ExportSpec());
+        QMessageBox::information(
+            this,
+            "Multi-Mode RLBot Export",
+            "Exported multi-mode RLBot bot \"" + QString::fromStdString(info.botName) + "\" to:\n\n" +
+                QString::fromStdWString(info.exportRoot.wstring())
+        );
+    } catch (const std::exception& e) {
+        QMessageBox::critical(this, "Multi-Mode RLBot Export", QString::fromStdString(e.what()));
+    } catch (...) {
+        QMessageBox::critical(this, "Multi-Mode RLBot Export", "Unknown multi-mode RLBot export error.");
+    }
+}
+
+void VersionManagementDialog::ExportForSubmittal() {
+    const std::vector<int> rows = SelectedRows();
+
+    if (rows.empty()) {
+        QMessageBox::information(this, "Export for Submittal", "Select one or more training segments first.");
+        return;
+    }
+
+    for (int row : rows) {
+        if (row < 0 || row >= (int)m_versions.size() || row >= (int)m_versionBuildNames.size())
+            return;
+
+        if (IsImportedModelFolderRow(row)) {
+            QMessageBox::information(this, "Export for Submittal", "Submittal export is only available for saved training segments.");
+            return;
+        }
+
+        if (m_versions[row].modelCount == 0) {
+            QMessageBox::information(this, "Export for Submittal", "Every selected segment must have a full model checkpoint to package.");
+            return;
+        }
+    }
+
+    const std::string agentName = CurrentAgentName().toStdString();
+    const std::string primaryBuildName = m_versionBuildNames[rows.front()];
+    const std::string primaryVersionId = m_versions[rows.front()].id;
+    const bool startInMultiMode = rows.size() > 1;
+    const bool requireDurableCheckpoints = true;
+    const std::vector<ExportSegmentChoice> availableSegments = CollectExportableSegments(requireDurableCheckpoints);
+
+    std::vector<RocketForgeTraining::ExportSegmentRef> initialSelected;
+
+    for (int row : rows)
+        initialSelected.push_back({m_versionBuildNames[row], m_versions[row].id});
+
     RocketForgeTraining::SubmittalBotMetadata defaultMetadata;
     try {
-        defaultMetadata = RocketForgeTraining::GetDefaultSubmittalBotMetadata(
-            agentName,
-            buildName,
-            versionId);
+        if (startInMultiMode) {
+            RocketForgeTraining::MultiModeExportSpec seedSpec = {};
+            seedSpec.defaultSegment = initialSelected.front();
+            defaultMetadata = RocketForgeTraining::GetDefaultMultiModeSubmittalBotMetadata(agentName, seedSpec);
+        } else {
+            defaultMetadata = RocketForgeTraining::GetDefaultSubmittalBotMetadata(agentName, primaryBuildName, primaryVersionId);
+        }
     } catch (const std::exception& e) {
         QMessageBox::critical(this, "Export for Submittal", QString::fromStdString(e.what()));
         return;
     }
 
-    const std::optional<SubmittalExportDialogResult> exportOptions =
-        PromptForSubmittalExport(this, defaultMetadata);
-    if (!exportOptions.has_value())
+    SubmittalExportDialog dialog(defaultMetadata, availableSegments, initialSelected, startInMultiMode, this);
+    if (dialog.exec() != QDialog::Accepted)
         return;
 
-    const std::filesystem::path& outputParent = exportOptions->outputParent;
-    const std::filesystem::path packageRoot = outputParent /
-        RocketForgeTraining::MakeSubmittalExportFolderName(exportOptions->metadata.name);
+    const RocketForgeTraining::SubmittalBotMetadata metadata = dialog.Metadata();
+    const std::filesystem::path outputParent = dialog.OutputParent();
+    const std::filesystem::path packageRoot = outputParent / RocketForgeTraining::MakeSubmittalExportFolderName(metadata.name);
 
     bool overwrite = false;
     if (std::filesystem::exists(packageRoot)) {
@@ -1186,14 +1250,16 @@ void VersionManagementDialog::ExportForSubmittal()
 
     QApplication::setOverrideCursor(Qt::WaitCursor);
     try {
-        const RocketForgeTraining::SubmittalExportResult result =
-            RocketForgeTraining::ExportVersionForSubmittal(
-                agentName,
-                buildName,
-                versionId,
-                outputParent,
-                exportOptions->metadata,
-                overwrite);
+        const RocketForgeTraining::SubmittalExportResult result = dialog.IsMultiModeEnabled()
+            ? RocketForgeTraining::ExportMultiModeForSubmittal(agentName, dialog.RoutingSpec(), outputParent, metadata, overwrite)
+            : RocketForgeTraining::ExportVersionForSubmittal(
+                  agentName,
+                  primaryBuildName,
+                  primaryVersionId,
+                  outputParent,
+                  metadata,
+                  overwrite
+              );
         QApplication::restoreOverrideCursor();
         QMessageBox::information(
             this,
@@ -1218,7 +1284,7 @@ void VersionManagementDialog::EditNotes()
         return;
     }
     const int row = rows.front();
-    if (!CanMutateRow(row))
+    if (!CanMutateRow(row) || !StagesExist(rows))
         return;
 
     const auto& version = m_versions[row];
@@ -1243,6 +1309,10 @@ void VersionManagementDialog::EditNotes()
         return;
     }
 
+    std::vector<std::unique_ptr<RocketForgeTraining::TrainingBuildLock>> buildLocks;
+    if (!LockBuilds(rows, "Edit Version Notes", buildLocks))
+        return;
+
     WithStageForRow(row, [&](RocketForge::TrainingStage* stage) {
         RocketForgeTraining::SetVersionNotes(stage, version.id, notes->toStdString());
     });
@@ -1265,13 +1335,20 @@ void VersionManagementDialog::MoveBranch()
         return;
     }
 
+    if (!StagesExist(rows))
+        return;
+
     std::set<std::string> branchSet;
-    for (const GGL::SegmentVersionSummary& version : m_versions)
+    for (const RocketForge::SegmentVersionSummary& version : m_versions)
         branchSet.insert(version.branchName.empty() ? std::string("main") : version.branchName);
     std::vector<std::string> branches(branchSet.begin(), branchSet.end());
 
     std::optional<QString> branchName = PromptForBranchMove(this, branches);
     if (!branchName.has_value())
+        return;
+
+    std::vector<std::unique_ptr<RocketForgeTraining::TrainingBuildLock>> buildLocks;
+    if (!LockBuilds(rows, "Move To Branch", buildLocks))
         return;
 
     const std::string targetBranch = branchName->trimmed().toStdString();
@@ -1307,9 +1384,17 @@ void VersionManagementDialog::ToggleActive()
         return;
     }
 
+    if (!StagesExist(rows))
+        return;
+
     const bool makeActive = std::any_of(rows.begin(), rows.end(), [this](int row) {
         return row >= 0 && row < (int)m_versions.size() && !m_versions[row].available;
     });
+
+    std::vector<std::unique_ptr<RocketForgeTraining::TrainingBuildLock>> buildLocks;
+    if (!LockBuilds(rows, "File Management", buildLocks))
+        return;
+
     for (int row : rows) {
         if (m_versions[row].available == makeActive)
             continue;
@@ -1374,23 +1459,28 @@ void VersionManagementDialog::OpenTrainingSetup()
         return;
     }
 
-    WithStageForRow(row, [&](RocketForge::TrainingStage* stage) {
+    try {
+        const std::filesystem::path versionRoot = std::filesystem::path(m_versions[row].rootPath);
+        std::string loadError;
         std::optional<RocketForge::TrainingSetupSnapshot> snapshot =
-            RocketForgeTraining::LoadTrainingSetupSnapshot(stage, versionId);
+            RocketForge::LoadTrainingSetupSnapshot(versionRoot / RocketForge::TrainingSetupSnapshot::FILE_NAME, &loadError);
+
         if (!snapshot.has_value()) {
-            QMessageBox::information(this, "Training Setup", "No saved training setup was found for that version.");
+            QMessageBox::information(
+                this,
+                "Training Setup",
+                loadError.empty() ? QString("No saved training setup was found for that version.")
+                                  : "The saved training setup can't be read.\n\n" + QString::fromStdString(loadError)
+            );
             return;
         }
 
-        // Close any existing window. WA_DeleteOnClose will destroy it and the
-        // destroyed() connection below will null m_trainingSetupWindow.
         if (m_trainingSetupWindow)
             m_trainingSetupWindow->close();
 
         // Resolve the checkpoint subfolder and the version root for saving/loading cached results.
-        const std::filesystem::path versionRoot = std::filesystem::path(m_versions[row].rootPath);
         const std::filesystem::path checkpointRoot = versionRoot / "checkpoints";
-        const std::filesystem::path checkpointPath = GGL::TrainingStorage::GetMostRecentCheckpointIn(checkpointRoot);
+        const std::filesystem::path checkpointPath = RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(checkpointRoot);
         const QString checkpointPathStr = QString::fromStdString(checkpointPath.string());
         const QString versionPathStr    = QString::fromStdString(versionRoot.string());
 
@@ -1405,10 +1495,6 @@ void VersionManagementDialog::OpenTrainingSetup()
             this);
         // Free the window when the user closes it via the OS close button.
         m_trainingSetupWindow->setAttribute(Qt::WA_DeleteOnClose);
-        // Null our pointer when Qt destroys the object (via WA_DeleteOnClose or parent deletion).
-        connect(m_trainingSetupWindow, &QObject::destroyed, this, [this]() {
-            m_trainingSetupWindow = nullptr;
-        });
         m_trainingSetupWindow->setWindowTitle(
             QString("Training Setup - %1 / %2 / %3")
                 .arg(
@@ -1419,7 +1505,9 @@ void VersionManagementDialog::OpenTrainingSetup()
                     QString::fromStdString(versionId)));
         m_trainingSetupWindow->show();
         m_trainingSetupWindow->raise();
-    });
+    } catch (const std::exception& e) {
+        QMessageBox::critical(this, "Training Setup", QString::fromStdString(e.what()));
+    }
 }
 
 void VersionManagementDialog::OnSelectionChanged()
@@ -1587,9 +1675,9 @@ void VersionManagementDialog::AddImportedModelRows(
                 if (!stageFilter.empty() && sourceStageName != stageFilter)
                     continue;
 
-                const std::filesystem::path modelFolder = GGL::TrainingStorage::ResolveModelFolder(entry.path());
+                const std::filesystem::path modelFolder = RocketForge::CheckpointFolders::ResolveModelFolder(entry.path());
 
-                GGL::SegmentVersionSummary summary = {};
+                RocketForge::SegmentVersionSummary summary = {};
                 summary.id = metadata && !metadata->displayName.empty()
                     ? metadata->displayName
                     : folderName;
@@ -1741,6 +1829,60 @@ bool VersionManagementDialog::CanMutateRow(int row)
     return false;
 }
 
+bool VersionManagementDialog::StagesExist(const std::vector<int>& rows) {
+    const std::vector<std::string> stages = RocketForge::StageRegistry::GetAvailableStages();
+
+    for (int row : rows) {
+        if (IsImportedModelFolderRow(row) || std::find(stages.begin(), stages.end(), m_versionStageNames[row]) != stages.end())
+            continue;
+
+        const QString message = QString("The training stage \"%1\" no longer exists in this program, "
+                                        "so its segments can't be changed here. It may have been renamed or removed.")
+                                    .arg(QString::fromStdString(m_versionStageNames[row]));
+        QMessageBox::warning(this, "File Management", message);
+        return false;
+    }
+
+    return true;
+}
+
+bool VersionManagementDialog::LockBuilds(
+    const std::vector<int>& rows,
+    const QString& title,
+    std::vector<std::unique_ptr<RocketForgeTraining::TrainingBuildLock>>& locks
+) {
+    std::set<std::string> buildNames;
+
+    for (int row : rows) {
+        if (!IsImportedModelFolderRow(row))
+            buildNames.insert(m_versionBuildNames[row]);
+    }
+
+    const bool trainsShownAgent = m_trainingActive && m_activeAgentName == CurrentAgentName();
+    if (trainsShownAgent)
+        buildNames.erase(m_activeBuildName.toStdString());
+
+    const std::filesystem::path models = RocketForgeTraining::ResolveAgentModelsFolder(CurrentAgentName().toStdString());
+
+    for (const std::string& buildName : buildNames) {
+        try {
+            locks.push_back(
+                std::make_unique<RocketForgeTraining::TrainingBuildLock>(RocketForgeTraining::BuildStorage(models, buildName).BuildRoot())
+            );
+        } catch (const std::exception& error) {
+            QMessageBox::warning(
+                this,
+                title,
+                QString("Build %1 can't be changed now, so nothing was changed.\n\n%2")
+                    .arg(QString::fromStdString(buildName), QString::fromUtf8(error.what()))
+            );
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int VersionManagementDialog::CompareVersionColumn(int lhsRow, int rhsRow, VersionColumn column) const
 {
     const auto& a = m_versions[lhsRow];
@@ -1825,14 +1967,6 @@ std::string VersionManagementDialog::RowKey(int row) const
         + "|" + m_versions[row].id;
 }
 
-bool VersionManagementDialog::IsViewingActiveTrainingStage() const
-{
-    return m_trainingActive
-        && CurrentAgentName() == m_activeAgentName
-        && CurrentBuildName() == m_activeBuildName
-        && CurrentStageName() == m_activeStageName;
-}
-
 void VersionManagementDialog::UpdateContextLabel()
 {
 }
@@ -1885,7 +2019,7 @@ void VersionManagementDialog::RefreshBranches()
 
     const QString previous = m_branchCombo->currentText();
     std::set<std::string> branches;
-    for (const GGL::SegmentVersionSummary& version : m_versions)
+    for (const RocketForge::SegmentVersionSummary& version : m_versions)
         branches.insert(BranchNameOrDefault(version.branchName));
 
     QSignalBlocker blocker(m_branchCombo);
@@ -1922,11 +2056,15 @@ void VersionManagementDialog::UpdateActionButtons()
     const bool allowMutations = hasSelection && !containsActiveTrainingRow;
     const bool allowSingleRowMutation = allowMutations && singleSelection;
     const bool allowSegmentMutations = allowMutations && !containsImportedModelFolderRow;
-    const bool allowSubmittalExport = singleSelection &&
-        !containsImportedModelFolderRow &&
-        rows.front() >= 0 &&
-        rows.front() < (int)m_versions.size() &&
-        m_versions[rows.front()].modelCount > 0;
+    bool allSelectedHaveDurableModels = hasSelection;
+
+    for (int row : rows) {
+        if (row < 0 || row >= (int)m_versions.size() || m_versions[row].modelCount == 0)
+            allSelectedHaveDurableModels = false;
+    }
+
+    const bool hasAnyExportableSegment = HasAnyExportableSegment();
+    const bool allowSubmittalExport = hasSelection && !containsImportedModelFolderRow && allSelectedHaveDurableModels;
 
     if (m_importExternalModelBtn)
         m_importExternalModelBtn->setEnabled(!m_trainingActive);
@@ -1936,25 +2074,38 @@ void VersionManagementDialog::UpdateActionButtons()
     m_editNotesBtn->setEnabled(allowSingleRowMutation);
     m_moveBranchBtn->setEnabled(allowSegmentMutations);
     m_activeBtn->setEnabled(allowSegmentMutations);
-    m_rlbotBtn->setEnabled(allowSegmentMutations);
+    m_rlbotBtn->setEnabled(allowSegmentMutations || hasAnyExportableSegment);
+
+    if (m_rlbotMultiModeAction)
+        m_rlbotMultiModeAction->setEnabled(hasAnyExportableSegment);
+
+    if (m_rlbotBatchSeparateAction) {
+        m_rlbotBatchSeparateAction->setEnabled(allowSegmentMutations);
+        m_rlbotBatchSeparateAction->setText(allRLBot ? "Remove Selected from RLBot" : "Export Selected Separately");
+    }
+
     m_submittalBtn->setEnabled(allowSubmittalExport);
     m_readOnlyLabel->setVisible(containsActiveTrainingRow);
 
     if (!hasSelection) {
         m_activeBtn->setText("Deactivate Segment");
         m_moveBranchBtn->setText("Move Branch...");
-        m_rlbotBtn->setText("Export to RLBot");
+        m_rlbotBtn->setText(hasAnyExportableSegment ? "Multi-Mode RLBot..." : "Export to RLBot");
+        m_submittalBtn->setText("Export for Submittal...");
         return;
     }
 
     m_moveBranchBtn->setText(singleSelection ? "Move Branch..." : "Move Selected Branches...");
     m_activeBtn->setText(allActive ? "Deactivate Segment" : "Activate Segment");
-    m_rlbotBtn->setText(allRLBot ? "Remove from RLBot" : "Export to RLBot");
-}
 
-void VersionManagementDialog::WithStage(const std::function<void(RocketForge::TrainingStage*)>& fn)
-{
-    WithStageForRow(SelectedRow(), fn);
+    if (!allowSegmentMutations)
+        m_rlbotBtn->setText(hasAnyExportableSegment ? "Multi-Mode RLBot..." : "Export to RLBot");
+    else if (allRLBot)
+        m_rlbotBtn->setText("Remove from RLBot");
+    else
+        m_rlbotBtn->setText(singleSelection ? "Export to RLBot" : "Multi-Mode RLBot...");
+
+    m_submittalBtn->setText("Export for Submittal...");
 }
 
 void VersionManagementDialog::WithStageForRow(int row, const std::function<void(RocketForge::TrainingStage*)>& fn)
@@ -1967,19 +2118,18 @@ void VersionManagementDialog::WithStageForRow(int row, const std::function<void(
         return;
     }
 
-    auto stage = RocketForgeTraining::CreateTrainingStage(
-        CurrentAgentName().toStdString(),
-        stageName,
-        RocketForgeTraining::GlobalSettings{},
-        RocketForgeTraining::StageSettings{});
-    if (!stage) {
-        QMessageBox::critical(this, "File Management", "Failed to create training stage.");
-        return;
-    }
-    if (row >= 0 && row < (int)m_versionBuildNames.size())
-        stage->learnerConfig.runtime.buildName = m_versionBuildNames[row];
-
     try {
+        const std::unique_ptr<RocketForge::TrainingStage> stage = RocketForgeTraining::CreateTrainingStage(
+            CurrentAgentName().toStdString(),
+            stageName,
+            RocketForgeTraining::GlobalSettings{},
+            RocketForgeTraining::StageSettings{}
+        );
+        if (!stage)
+            throw std::runtime_error("Failed to create training stage.");
+
+        if (row >= 0 && row < (int)m_versionBuildNames.size())
+            stage->learnerConfig.runtime.buildName = m_versionBuildNames[row];
         fn(stage.get());
     } catch (const std::exception& e) {
         QMessageBox::critical(this, "File Management", QString::fromStdString(e.what()));

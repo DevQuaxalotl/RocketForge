@@ -7,7 +7,7 @@
 #include "ModelBenchmark/ModelBenchmarkWorker.h"
 
 #include <ForgeTraining.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <RocketSim/Engine.h>
 #include <StageRegistry.h>
 #include <Storage/BuildStorage.h>
@@ -42,12 +42,12 @@ namespace {
 			stageName = TOOL_STAGE;
 			timestepsPerIteration = TIMESTEPS_PER_ITERATION;
 			learnerConfig.numGames = 2;
-			learnerConfig.deviceType = GGL::LearnerDeviceType::CPU;
-			learnerConfig.ppo.tsPerItr = TIMESTEPS_PER_ITERATION;
-			learnerConfig.ppo.batchSize = TIMESTEPS_PER_ITERATION;
-			learnerConfig.ppo.microBatchSize = TIMESTEPS_PER_ITERATION;
-			learnerConfig.ppo.epochs = 1;
-			learnerConfig.ppo.maxEpisodeDuration = 1.0;
+			learnerConfig.PPO().useEntropyController.reset();
+			learnerConfig.compute.deviceType = RocketForge::LearnerDeviceType::CPU;
+			learnerConfig.rollout.timestepsPerIteration = TIMESTEPS_PER_ITERATION;
+			learnerConfig.rollout.batchSize = TIMESTEPS_PER_ITERATION;
+			learnerConfig.rollout.microBatchSize = TIMESTEPS_PER_ITERATION;
+			learnerConfig.PPO().epochs = 1;
 			learnerConfig.tsPerSave = TIMESTEPS_PER_ITERATION;
 			learnerConfig.skillTracker.enabled = false;
 			learnerConfig.sendMetrics = false;
@@ -58,7 +58,7 @@ namespace {
 	void RegisterToolFixtures(const fs::path& modelsRoot) {
 		g_modelsRoot = modelsRoot;
 
-		AgentRegistry::Register(TOOL_AGENT, [] {
+		AgentRegistry::RegisterOrReplace(TOOL_AGENT, [] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = TOOL_AGENT;
 			agent->trainingEngineVersion = 2;
@@ -68,9 +68,11 @@ namespace {
 			agent->critic.layerSizes = { 16 };
 			return agent;
 		});
-		RocketForge::StageRegistry::Register(TOOL_STAGE, [](std::unique_ptr<Agent> agent) {
-			return RocketForge::TrainingStage::Create<ToolTestStage>(std::move(agent));
-		}, {});
+		RocketForge::StageRegistry::RegisterOrReplace(
+			TOOL_STAGE,
+			[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<ToolTestStage>(std::move(agent)); },
+			{}
+		);
 	}
 
 	/** Trains one fixture iteration and returns the new segment's id, or empty when training didn't complete. */

@@ -56,17 +56,17 @@ namespace RocketForge
 		/** Live render time scale (1 = realtime), shared with the caller: viewer speed keys write it. Null uses a loop-local scale. */
 		std::atomic<float>* timeScale = nullptr;
 
-		/** Console/test callers may omit the 3D viewer or request CPU inference. **/
+		/** Console/test callers may omit the 3D viewer or request CPU inference. */
 		bool renderScene = true;
 		bool useGPU = true;
 
-		/** Applies pending GUI game controls each frame, even while paused or without reward collection. **/
+		/** Applies pending GUI game controls each frame, even while paused or without reward collection. */
 		std::function<void()> pollControls;
 
-		/** Returns a newly requested player index, or -1 when unchanged. **/
+		/** Returns a newly requested player index, or -1 when unchanged. */
 		std::function<int()> consumePlayerIndex;
 
-		/** Polled each frame; loop exits promptly when it returns true. */
+		/** Polled between the steps of loading the model and on every frame; the render ends once it returns true. */
 		std::function<bool()> shouldStop;
 	};
 

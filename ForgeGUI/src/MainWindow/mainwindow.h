@@ -16,12 +16,15 @@
 #include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 #include "Settings/ForgeDebugSettings.h"
+#include "Settings/MachineSettings.h"
+#include "StageQueue/QueueFileChanges.h"
 
 QT_BEGIN_NAMESPACE
 namespace Ui { class MainWindow; }
 QT_END_NAMESPACE
 
 namespace ForgeGUI { class RemoteSyncPanel; }
+namespace RocketForge { class RunLog; }
 
 class ConsoleCapture;
 class TrainingQueueWidget;
@@ -37,6 +40,7 @@ class ImpactAnalysisWidget;
 class VersionManagementDialog;
 class TrainingMonitorWindow;
 class SkillRatingsPanel;
+class TransferDashboardCards;
 struct TrainingMonitorSnapshot;
 class QAction;
 class QCheckBox;
@@ -109,12 +113,10 @@ private slots:
     void OnDeletePresetClicked();
     void OnQueueChanged();
     void OnResetProgressRequested();
-    void OnPruneToggleClicked(bool checked);
     void OnStaticOpponentsClicked();
     void OnSkillReferencesClicked();
     void OnRewardTableClicked();
-    void SaveSettingsNow();
-    void FlushPendingSettingsSave();
+    void OnMachineSettingsClicked();
 
     /**************** Run control (MainWindowRunControl.cpp) ****************/
     void OnStartTrainingClicked();
@@ -130,6 +132,7 @@ private slots:
     void OnDebugRenderFinished();
     void OnDebugRenderFailed(const QString& error, bool simulatorUnavailable);
     void OnModelBenchmarkRunningChanged(bool running);
+    void OnModelBenchmarkEnded(bool gamesUnsaved);
     void OnRemoteSyncRunningChanged(bool running, ForgeGUI::RemoteSyncKind kind);
     void OnRemoteSyncFinished(ForgeGUI::RemoteSyncKind kind, ForgeGUI::RemoteSyncOutcome outcome, int exitCode);
     void UpdateRemoteSyncPanelState();
@@ -168,13 +171,13 @@ private:
     void LoadOrCreateForgeSettings();
     RocketForgeTraining::ForgeSettings BuildForgeSettingsFromUI() const;
 
-    /** Saves any pending edit, then shows agentName with its selected preset and records it as the selected agent. */
+    /** Shows agentName with its selected preset and records it as the selected agent, without saving the preset shown before. */
     void LoadTrainingAgent(const QString& agentName);
 
     /** Reads the current agent's selected preset from the app state and loads it. */
     void LoadSelectedPresetForAgent();
 
-    /** Saves any pending edit to the current preset, then shows presetName. */
+    /** Saves the edits to the current preset, then shows presetName. Stays when they can't be saved and the user keeps them. */
     void SelectPreset(const QString& presetName);
 
     /** Records presetName as the agent's selected preset and loads it, without saving the preset shown before. */
@@ -182,8 +185,29 @@ private:
 
     void RefreshPresetCombo();
 
-    /** Saves the pending edits of the Training and Param Testing tabs, so the preset files hold what both tabs show. */
-    void FlushPresetEdits();
+    /** Saves the shown queue to its preset. False, with the reason logged and put in error, when the save was refused. */
+    bool SaveSettingsNow(QString* error = nullptr);
+
+    /** Saves the queue's edits that haven't reached its preset yet. True when there were none. */
+    bool FlushPendingSettingsSave(QString* error = nullptr);
+
+    /** Shows why edits could not be saved and asks whether to drop them. False to stay. */
+    bool ConfirmDroppingEdits(const QString& text, const QString& error);
+
+    /** Saves the queue's edits before another one is shown, and asks whether to drop them when that fails. False to stay. */
+    bool ConfirmLeavingEdits();
+
+    /** Saves the edits of the Training and Param Testing tabs, so the preset files hold what both tabs show. */
+    bool FlushPresetEdits(QString* error = nullptr);
+
+    /**
+     * Offers to convert the agent's saves when an older RocketForge wrote them, and reloads the tab if it shows that agent.
+     * Returns false when they can't be used, so what the user started must stop.
+     */
+    bool PrepareAgentSaves(const QString& agentName);
+
+    /** Offers the conversion for the agent just shown, once in a session, after the window has finished updating. */
+    void ScheduleSaveConversionOffer();
 
     /** Enables the preset picker and queue editing for the active run state and the preset's kind. */
     void UpdatePresetControls();
@@ -200,14 +224,35 @@ private:
     /** Renames the current preset's file to newName and shows it. OnRenamePresetClicked asks for the name. False with error set on failure. */
     bool RenameCurrentPresetNow(const QString& newName, QString* error);
 
-    /** Writes settings to the current preset under the build's writer lock. False with error set when it could not. */
-    bool WriteSettingsToPreset(const RocketForgeTraining::ForgeSettings& settings, QString* error);
+    /**
+     * Writes settings to the current preset, holding the build and the preset's file.
+     * Progress another program recorded in the file since it was loaded is taken over and shown; other changes are asked about.
+     * False with error set when nothing was written, such as while the file can't be read.
+     */
+    bool WriteSettingsToPreset(RocketForgeTraining::ForgeSettings settings, QString* error);
+
+    enum class PresetFileChange { None, Adopted, Refused };
+
+    /**
+     * Settles what another program changed in the current preset's file before settings replace it.
+     * Adopted when its recorded progress was merged into settings; Refused, with error set, when settings must not be written.
+     */
+    PresetFileChange ResolvePresetFileChange(RocketForgeTraining::ForgeSettings& settings, QString* error);
+
+    /** Records the preset's file and the queue shown for it, so a later save can tell the user's edits from another program's. */
+    void RememberPresetFile();
+
+    /** Asks before a switch to newBuild forgets the queue's recorded progress. True without asking when there is none. */
+    bool ConfirmForgettingProgress(const QString& newBuild);
 
     /** Asks for a preset name; false when the user cancels or leaves it empty. */
     bool AskPresetName(const QString& title, const QString& initialName, QString* presetName);
 
     QString CurrentBuildName() const;
     void RefreshBuildCombo(const QString& preferredBuild = {});
+
+    /** The build to show for a preset: the one it names, or the agent's first build when the preset never chose one. */
+    static QString BuildToShow(const RocketForgeTraining::ForgeSettings& settings);
     void UpdateStaticOpponentsButtonText();
     void SyncFileManagementContext();
 
@@ -246,6 +291,12 @@ private:
     /** Clears the active stage once it completes or is skipped. */
     void EndActiveStage();
 
+    /** Swaps the PPO cards for the transfer cards, or back, and relabels the shared cards' rows to match. */
+    void ShowTransferLayout(bool transferRun);
+
+    /** Shows the active stage's teacher in Run Info, or hides the row when the stage isn't a transfer. */
+    void UpdateTeacherRunInfo();
+
     double CurrentRunTrainingSeconds() const;
     double CurrentSessionTrainingSeconds() const;
     void UpdateTrainingDurationDisplays();
@@ -260,6 +311,7 @@ private:
 
     Ui::MainWindow*    ui        = nullptr;
     ConsoleCapture*    m_capture = nullptr;
+    std::unique_ptr<RocketForge::RunLog> m_runLog;
     TrainingLogParser* m_parser  = nullptr;
     TrainingWorker*    m_worker  = nullptr;
     QThread*           m_thread  = nullptr;
@@ -310,11 +362,29 @@ private:
     /** Set when the current preset is a param test: the Training tab shows its expanded stages and never saves it. */
     std::optional<RocketForgeTraining::ParamTestSettings> m_loadedParamTest;
 
+    /** The loaded file's global settings, which hold more than the Training tab has controls for. */
+    RocketForgeTraining::GlobalSettings m_loadedGlobals;
+
+    /** Why the main preset's file can't be read, or empty. The queue is locked and never saved while it is set. */
+    QString m_settingsLoadError;
+
+    /** Unset while the current preset has no readable file. */
+    std::optional<RocketForgeTraining::QueueEditBase> m_queueEditBase;
+
+    /** Set from an edit until the preset is saved or loaded, so an edit whose save was refused isn't forgotten. */
+    bool m_queueEditsUnsaved = false;
+
     /** forge_app_state.json, which holds the selected agent and each agent's selected preset. */
     std::filesystem::path m_appStatePath = RocketForgeTraining::GetAppStatePath();
 
+    /** forge_machine_settings.json, this machine's execution settings for every run. */
+    std::filesystem::path m_machineSettingsPath = RocketForgeTraining::GetMachineSettingsPath();
+
     QAction* m_renamePresetAction = nullptr;
     QAction* m_deletePresetAction = nullptr;
+
+    /** Agents whose save conversion was offered this session; only an action that needs the saves asks again. */
+    QSet<QString> m_saveConversionOffered;
 
     bool    m_stopRequested = false;
 
@@ -324,11 +394,13 @@ private:
     QString m_runBenchmarkSetupError;
 
     bool    m_closeAfterTraining = false;
+    bool m_closeAfterBenchmark = false;
     QString m_runOutcome = "Idle";
     QString m_lastTrainingError;
 
     /**************** Dashboard cards ****************/
     std::unique_ptr<SkillRatingsPanel> m_skillRatings;
+    std::unique_ptr<TransferDashboardCards> m_transferCards;
 
     /** Report key -> the iteration metric label it updates. */
     QMap<QString, QLabel*>     m_iterationMetricLabels;
@@ -343,6 +415,8 @@ private:
     QLabel*                    m_progressSegmentTimeValueLabel = nullptr;
     QLabel*                    m_totalTimeValueLabel = nullptr;
     QLabel*                    m_sessionTimeValueLabel = nullptr;
+    QLabel* m_runInfoTeacherNameLabel = nullptr;
+    QLabel* m_runInfoTeacherValueLabel = nullptr;
 
     /**************** Training monitor ****************/
     TrainingMonitorWindow* m_monitorWindow         = nullptr;

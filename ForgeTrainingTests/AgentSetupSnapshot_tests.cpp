@@ -6,13 +6,14 @@
 #include "ForgeTraining.h"
 #include "StageRegistry.h"
 #include "StaticOpponents/StaticOpponentSelectionInternal.h"
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 #include "TrainingSetup/VersionManagement.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -39,14 +40,12 @@ namespace
 		agent.maxTeamSize = 3;
 		agent.useBallPrediction = true;
 		agent.addLayerNorm = false;
-		agent.otimType = GGL::ModelOptimType::ADAMW;
-		agent.modelActivationType = GGL::ModelActivationType::TANH;
+		agent.modelActivationType = RocketForge::ModelActivationType::TANH;
 		agent.sharedHead.layerSizes = { 128, 64 };
 		agent.sharedHead.addOutputLayer = false;
 		agent.policy.layerSizes = { 256, 128 };
-		agent.policy.activationType = GGL::ModelActivationType::LEAKY_RELU;
+		agent.policy.activationType = RocketForge::ModelActivationType::LEAKY_RELU;
 		agent.critic.layerSizes = { 512, 256 };
-		agent.critic.optimType = GGL::ModelOptimType::RMSPROP;
 		return agent;
 	}
 
@@ -101,22 +100,36 @@ TEST(AgentSetupSnapshot, CaptureApplyAndJsonRoundTrip)
 	ASSERT_TRUE(SameAgentSetupSnapshot(captured, CaptureAgentSetupSnapshot(target)));
 }
 
-TEST(AgentSetupSnapshot, RetiredPredictionRateOnlyFeedsTheSetupHash)
-{
+TEST(AgentSetupSnapshot, RetiredPredictionRateIsIgnored) {
 	const AgentSetupSnapshot captured = CaptureAgentSetupSnapshot(MakeConfiguredAgent());
 
 	const nlohmann::json snapshotJson = AgentSetupSnapshotToJson(captured);
 	EXPECT_TRUE(snapshotJson.find("ball_pred_tick_rate") == snapshotJson.end());
-
-	const nlohmann::json hashJson = AgentSetupSnapshotToHashJson(captured);
-	ASSERT_TRUE(hashJson.contains("ball_pred_tick_rate"));
-	EXPECT_EQ(hashJson.at("ball_pred_tick_rate").dump(), "0.0");
+	EXPECT_FALSE(AgentSetupSnapshotToHashJson(captured).contains("ball_pred_tick_rate"));
 
 	nlohmann::json legacyJson = snapshotJson;
 	legacyJson["ball_pred_tick_rate"] = 60.f;
 	const std::optional<AgentSetupSnapshot> legacy = AgentSetupSnapshotFromJson(legacyJson);
 	ASSERT_TRUE(legacy.has_value());
 	EXPECT_TRUE(SameAgentSetupSnapshot(captured, legacy.value()));
+	EXPECT_EQ(AgentSetupSnapshotToJson(legacy.value()), snapshotJson);
+}
+
+// The optimizer type moved to the stage's training groups; setups saved before that still name it per network.
+TEST(AgentSetupSnapshot, LegacyOptimizerTypesLoadAndAreNotADifference)
+{
+	const AgentSetupSnapshot captured = CaptureAgentSetupSnapshot(MakeConfiguredAgent());
+	const nlohmann::json snapshotJson = AgentSetupSnapshotToJson(captured);
+	EXPECT_TRUE(snapshotJson.find("optim_type") == snapshotJson.end());
+
+	nlohmann::json legacyJson = snapshotJson;
+	legacyJson["optim_type"] = 5;
+	for (const char* network : { "shared_head", "policy", "critic" })
+		legacyJson[network]["optim_type"] = 3;
+
+	const std::optional<AgentSetupSnapshot> legacy = AgentSetupSnapshotFromJson(legacyJson);
+	ASSERT_TRUE(legacy.has_value());
+	EXPECT_TRUE(DiffAgentSetupSnapshots(legacy.value(), captured).empty());
 	EXPECT_EQ(AgentSetupSnapshotToJson(legacy.value()), snapshotJson);
 }
 
@@ -144,9 +157,7 @@ TEST(StaticOpponentSelection, PersistsExactSourceAgentSetup)
 	nlohmann::json savedJson;
 	std::ifstream(selectionPath) >> savedJson;
 	ASSERT_EQ(savedJson.value("schema_version", 0), 2);
-	ASSERT_EQ(
-		savedJson["static_opponents"][0].value("runtime", std::string()),
-		std::string("source_agent"));
+	ASSERT_FALSE(savedJson["static_opponents"][0].contains("runtime"));
 	ASSERT_TRUE(savedJson["static_opponents"][0].contains("agent_setup"));
 
 	const auto loaded = RocketForgeTraining::StaticOpponentSelectionInternal::LoadSelectionFromPath(
@@ -316,18 +327,9 @@ TEST(TrainingSetupSnapshot, SetupHashAndDiffIgnoreMetricsTransportFields)
 
 	current.hyperparameters[5].value = "false";
 
-	const std::vector<TrainingSetupDiff> diffs = DiffTrainingSetupSnapshots(saved, current);
-	bool sawSkillTracker = false;
-	for (const TrainingSetupDiff& diff : diffs) {
-		if (diff.field == "Metrics / Skill Tracker Enabled") {
-			sawSkillTracker = true;
-			ASSERT_EQ(diff.savedValue, std::string("true"));
-			ASSERT_EQ(diff.currentValue, std::string("false"));
-		}
-	}
-
-	ASSERT_FALSE(BuildStorage::MakeSetupHash(current) == baseline);
-	ASSERT_TRUE(sawSkillTracker);
+	// Still hashed, so segments saved while it counted as a setup change keep their hashes.
+	ASSERT_NE(BuildStorage::MakeSetupHash(current), baseline);
+	ASSERT_TRUE(DiffTrainingSetupSnapshots(saved, current).empty());
 }
 
 TEST(AgentSetupSnapshot, SegmentSetupHashRequiresExactCurrentHash)
@@ -381,9 +383,7 @@ TEST(AgentSetupSnapshot, SegmentSetupHashUsesSavedSnapshotForStaleMetricHash)
 	segment.stageName = current.stageName;
 	segment.setupHash = "legacy-hash";
 
-	ASSERT_TRUE(GGL::JsonSaveToFile(
-		saved,
-		storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(saved, storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME));
 
 	const std::string currentHash = BuildStorage::MakeSetupHash(current);
 	ASSERT_FALSE(currentHash == segment.setupHash);
@@ -394,6 +394,38 @@ TEST(AgentSetupSnapshot, SegmentSetupHashUsesSavedSnapshotForStaleMetricHash)
 		segment,
 		current,
 		BuildStorage::MakeSetupHash(current)));
+
+	fs::remove_all(root);
+}
+
+TEST(AgentSetupSnapshot, SegmentContinuesAcrossAnOverriddenMicroBatch) {
+	fs::path root = TempAgentRoot("overridden_micro_batch");
+	BuildStorage storage(root / "Models", "Build");
+	storage.EnsureBuildExists();
+
+	TrainingSetupSnapshot saved = {};
+	saved.agentName = "snapshot-agent";
+	saved.stageName = "snapshot-stage";
+	saved.versionId = "v1.00";
+	saved.hyperparameters.push_back({"Training", "Micro Batch Size", "50000"});
+	saved.hyperparameters.push_back({"Training", "Batch Size", "100000"});
+
+	TrainingSegmentMetadata segment = {};
+	segment.segmentId = saved.versionId;
+	segment.folderName = storage.MakeSegmentFolderName(segment.segmentId, saved.stageName);
+	segment.stageName = saved.stageName;
+	segment.setupHash = BuildStorage::MakeSetupHash(saved);
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(saved, storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME));
+
+	TrainingSetupSnapshot current = saved;
+	current.hyperparameters[0].value = "100000";
+	const std::string currentHash = BuildStorage::MakeSetupHash(current);
+
+	EXPECT_NE(currentHash, segment.setupHash);
+	EXPECT_TRUE(storage.SegmentSetupHashMatches(segment, current, currentHash));
+
+	current.hyperparameters[1].value = "200000";
+	EXPECT_FALSE(storage.SegmentSetupHashMatches(segment, current, BuildStorage::MakeSetupHash(current)));
 
 	fs::remove_all(root);
 }
@@ -520,7 +552,7 @@ TEST(TrainingSetupSnapshot, DiffReportsSavedToCurrentValues)
 
 TEST(AgentSetupSnapshot, CreateTrainingStageAppliesOverrideBeforeLearnerConfig)
 {
-	AgentRegistry::Register("test-agent-setup-override", []() {
+	AgentRegistry::RegisterOrReplace("test-agent-setup-override", []() {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = "test-agent-setup-override";
 		agent->tickSkip = 8;
@@ -529,12 +561,11 @@ TEST(AgentSetupSnapshot, CreateTrainingStageAppliesOverrideBeforeLearnerConfig)
 		return agent;
 	});
 
-	RocketForge::StageRegistry::Register(
+	RocketForge::StageRegistry::RegisterOrReplace(
 		"test-agent-setup-stage",
-		[](std::unique_ptr<Agent> agent) {
-			return TrainingStage::Create<TrainingStage>(std::move(agent));
-		},
-		RocketForge::StageCompatInfo{});
+		[](std::unique_ptr<Agent> agent) { return TrainingStage::Create<TrainingStage>(std::move(agent)); },
+		RocketForge::StageCompatInfo{}
+	);
 
 	Agent savedAgent;
 	savedAgent.agentName = "test-agent-setup-override";
@@ -561,16 +592,14 @@ TEST(AgentSetupSnapshot, CreateTrainingStageAppliesOverrideBeforeLearnerConfig)
 	ASSERT_EQ(stage->learnerConfig.actionDelay, 4);
 	ASSERT_EQ(stage->agent->obsBuilderName, std::string("AdvancedObs"));
 	ASSERT_EQ(stage->agent->actionParserName, std::string("DefaultAction"));
-	ASSERT_EQ(stage->learnerConfig.ppo.policy.layerSizes.size(), size_t(2));
-	ASSERT_EQ(stage->learnerConfig.ppo.policy.layerSizes[0], 64);
+	ASSERT_EQ(stage->learnerConfig.networks.policy.layerSizes.size(), size_t(2));
+	ASSERT_EQ(stage->learnerConfig.networks.policy.layerSizes[0], 64);
 }
 
 namespace {
 	class OptimizerOverrideStage : public TrainingStage {
 	public:
-		OptimizerOverrideStage() : TrainingStage(MakeAgent()) {
-			AgentRegistry::Register(AGENT_NAME, MakeAgent);
-		}
+		OptimizerOverrideStage() : TrainingStage(MakeAgent()) { AgentRegistry::RegisterOrReplace(AGENT_NAME, MakeAgent); }
 
 	private:
 		static constexpr const char* AGENT_NAME = "test-optimizer-snapshot-agent";
@@ -600,29 +629,32 @@ TEST(OptimizerTypeOverride, SnapshotRecordsItAndTheHashDiffers)
 	TrainingSetupSnapshot plain = MakeTrainingSetupSnapshot(&plainStage);
 	TrainingSetupSnapshot overridden = MakeTrainingSetupSnapshot(&overriddenStage);
 
-	ASSERT_TRUE(overridden.agentSetup.has_value());
-	ASSERT_EQ(overridden.agentSetup->optimType, GGL::ModelOptimType::MUON);
+	const auto criticOptimizer = [](const TrainingSetupSnapshot& snapshot) {
+		for (const TrainingSetupParameter& parameter : snapshot.hyperparameters)
+			if (parameter.group == "Training" && parameter.name == "Critic Optimizer")
+				return parameter.value;
+		return std::string();
+	};
+	ASSERT_EQ(criticOptimizer(overridden), "MUON");
 	ASSERT_FALSE(BuildStorage::MakeSetupHash(overridden) == BuildStorage::MakeSetupHash(plain));
 }
 
 TEST(OptimizerTypeOverride, ReappliesAfterASavedAgentSetupIsRestored)
 {
-	AgentRegistry::Register("test-optimizer-override-agent", []() {
+	AgentRegistry::RegisterOrReplace("test-optimizer-override-agent", []() {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = "test-optimizer-override-agent";
 		return agent;
 	});
 
-	RocketForge::StageRegistry::Register(
+	RocketForge::StageRegistry::RegisterOrReplace(
 		"test-optimizer-override-stage",
-		[](std::unique_ptr<Agent> agent) {
-			return TrainingStage::Create<TrainingStage>(std::move(agent));
-		},
-		RocketForge::StageCompatInfo{});
+		[](std::unique_ptr<Agent> agent) { return TrainingStage::Create<TrainingStage>(std::move(agent)); },
+		RocketForge::StageCompatInfo{}
+	);
 
 	Agent savedAgent;
 	savedAgent.agentName = "test-optimizer-override-agent";
-	savedAgent.otimType = GGL::ModelOptimType::ADAM;
 
 	StageSettings settings = {};
 	settings.stageName = "test-optimizer-override-stage";
@@ -636,10 +668,7 @@ TEST(OptimizerTypeOverride, ReappliesAfterASavedAgentSetupIsRestored)
 		settings);
 
 	ASSERT_TRUE(stage != nullptr);
-	ASSERT_EQ(stage->agent->otimType, GGL::ModelOptimType::MUON);
-	ASSERT_EQ(stage->learnerConfig.ppo.policy.optimType, GGL::ModelOptimType::MUON);
-	ASSERT_EQ(stage->learnerConfig.ppo.critic.optimType, GGL::ModelOptimType::MUON);
-	ASSERT_EQ(stage->learnerConfig.ppo.sharedHead.optimType, GGL::ModelOptimType::MUON);
+	ASSERT_EQ(stage->learnerConfig.training.defaultOptimizer, RocketForge::ModelOptimType::MUON);
 }
 
 TEST(AgentSetupSnapshot, RLBotExportWritesSavedSetupOverride)
@@ -685,11 +714,9 @@ TEST(AgentSetupSnapshot, RLBotExportWritesSavedSetupOverride)
 	setup.stageName = segment.stageName;
 	setup.versionId = segment.segmentId;
 	setup.agentSetup = CaptureAgentSetupSnapshot(savedAgent);
-	ASSERT_TRUE(GGL::JsonSaveToFile(
-		setup,
-		storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME));
 
-	AgentRegistry::Register("base-agent", [modelsRoot]() {
+	AgentRegistry::RegisterOrReplace("base-agent", [modelsRoot]() {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = "base-agent";
 		agent->modelPath = modelsRoot;
@@ -789,7 +816,7 @@ TEST(AgentSetupSnapshot, RLBotExportRefreshesAfterContinuedTraining)
 	storage.SaveSegment(segment);
 	WriteTextFile(storage.SegmentCheckpointsRoot(segment.folderName) / "2000000" / "POLICY.lt", "policy");
 
-	AgentRegistry::Register("base-agent", [modelsRoot]() {
+	AgentRegistry::RegisterOrReplace("base-agent", [modelsRoot]() {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = "base-agent";
 		agent->modelPath = modelsRoot;
@@ -851,7 +878,7 @@ TEST(VersionSummary, ReportsNewerAutosave)
 	WriteTextFile(storage.SegmentCheckpointsRoot(segment.folderName) / "1000" / "POLICY.lt", "policy");
 	WriteTextFile(storage.SegmentTempCheckpointsRoot(segment.folderName) / "5000" / "POLICY.lt", "policy");
 
-	AgentRegistry::Register("summary-agent", [modelsRoot]() {
+	AgentRegistry::RegisterOrReplace("summary-agent", [modelsRoot]() {
 		auto registered = std::make_unique<Agent>();
 		registered->agentName = "summary-agent";
 		registered->modelPath = modelsRoot;
@@ -865,7 +892,7 @@ TEST(VersionSummary, ReportsNewerAutosave)
 	stage.learnerConfig.runtime.buildName = buildName;
 
 	const bool includeInactive = true;
-	std::vector<GGL::SegmentVersionSummary> versions = RocketForgeTraining::ListVersions(&stage, includeInactive);
+	std::vector<RocketForge::SegmentVersionSummary> versions = RocketForgeTraining::ListVersions(&stage, includeInactive);
 	ASSERT_EQ(versions.size(), size_t(1));
 	ASSERT_EQ(versions[0].latestTimesteps, uint64_t(5000));
 	ASSERT_TRUE(versions[0].latestIsAutosave);
@@ -890,7 +917,7 @@ TEST(AgentSetupSnapshot, RLBotExportSupportsStoredImportedStages)
 	WriteTextFile(agentRoot / "rlbot" / "RLBot.exe", "rlbot-binary");
 
 	const std::string agentName = "stored-imported-export-agent";
-	AgentRegistry::Register(agentName, [agentName, modelsRoot]() {
+	AgentRegistry::RegisterOrReplace(agentName, [agentName, modelsRoot]() {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = agentName;
 		// Exercise an agent whose compiled default points at one deep checkpoint.
@@ -926,9 +953,7 @@ TEST(AgentSetupSnapshot, RLBotExportSupportsStoredImportedStages)
 		setup.stageName = segment.stageName;
 		setup.versionId = segment.segmentId;
 		setup.agentSetup = CaptureAgentSetupSnapshot(savedAgent);
-		ASSERT_TRUE(GGL::JsonSaveToFile(
-			setup,
-			storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME));
+		ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME));
 
 		RocketForgeTraining::ExportVersionToRLBot(agentName, build.first, segment.segmentId);
 
@@ -958,7 +983,7 @@ TEST(AgentSetupSnapshot, RLBotExportTakesTheEngineFromTheSegmentNotTheCompiledAg
 	WriteTextFile(agentRoot / "rlbot" / "RLBot.exe", "rlbot-binary");
 
 	const std::string agentName = "rlbot-export-engine-agent";
-	AgentRegistry::Register(agentName, [agentName, modelsRoot]() {
+	AgentRegistry::RegisterOrReplace(agentName, [agentName, modelsRoot]() {
 		auto agent = std::make_unique<Agent>();
 		agent->agentName = agentName;
 		agent->trainingEngineVersion = 3;
@@ -1041,7 +1066,7 @@ namespace
 			storage.SaveSegment(segment);
 
 			fs::path capturedModelsRoot = modelsRoot;
-			AgentRegistry::Register("base-agent", [capturedModelsRoot]() { return MakeBaseAgent(capturedModelsRoot); });
+			AgentRegistry::RegisterOrReplace("base-agent", [capturedModelsRoot]() { return MakeBaseAgent(capturedModelsRoot); });
 
 			stage.learnerConfig.runtime.buildName = buildName;
 		}
@@ -1106,50 +1131,260 @@ TEST(AgentSetupSnapshot, RLBotRefreshRemovesStaleAutosaveSnapshot)
 	fs::remove_all(fixture.root);
 }
 
-TEST(AgentSetupSnapshot, OmitsDecomposedCriticWhenOff)
-{
-	Agent agent = MakeConfiguredAgent();
-	agent.decomposedCritic = false;
+// The next save replaces the autosave, so the export can't point at it.
+TEST(AgentSetupSnapshot, RLBotRefreshCopiesAnAutosave) {
+	AutosaveExportFixture fixture("rlbot_refresh_autosave");
+	const BuildStorage& storage = fixture.storage;
+	const std::string& folderName = fixture.segment.folderName;
+	WriteTextFile(storage.SegmentCheckpointsRoot(folderName) / "1000000" / "POLICY.lt", "policy");
+	RocketForgeTraining::ExportVersionToRLBot(&fixture.stage, fixture.segment.segmentId);
 
-	nlohmann::json j = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(agent));
+	const fs::path exportRoot = storage.SegmentRoot(folderName) / "rlbot";
 
-	ASSERT_FALSE(j.contains("decomposed_critic"));
+	for (const uint64_t timesteps : {2000000, 3000000}) {
+		const std::string name = std::to_string(timesteps);
+		const fs::path autosave = storage.SegmentTempCheckpointsRoot(folderName) / name;
+		WriteTextFile(autosave / "POLICY.lt", "autosave " + name);
+		RocketForgeTraining::RefreshRLBotExportAfterCheckpoint(&fixture.stage, fixture.segment.segmentId, timesteps, autosave, folderName);
+		fs::remove_all(autosave);
+
+		const fs::path model = fs::path("model_snapshot") / name;
+		EXPECT_EQ(ReadTextFile(exportRoot / model / "POLICY.lt"), "autosave " + name);
+		EXPECT_NE(ReadTextFile(exportRoot / "run.bat").find("MODEL_ROOT=" + fs::path(model).make_preferred().string()), std::string::npos);
+	}
+
+	EXPECT_FALSE(fs::exists(exportRoot / "model_snapshot" / "2000000")) << "only the newest copy is kept";
+	fs::remove_all(fixture.root);
 }
 
-TEST(AgentSetupSnapshot, RoundTripsDecomposedCritic)
-{
+// A new segment can get a deleted one's number, and would load the opponents saved under it.
+TEST(AgentSetupSnapshot, DeletingASegmentDeletesTheOpponentsOnlyItUses) {
+	AutosaveExportFixture fixture("delete_policies");
+	const BuildStorage& storage = fixture.storage;
+
+	const auto policyFolder = [&](const fs::path& root, const std::string& segmentId) { return root / (segmentId + "_100"); };
+
+	const auto addSegment = [&](const std::string& id, const std::string& parent) {
+		TrainingSegmentMetadata segment = fixture.segment;
+		segment.segmentId = id;
+		segment.parentSegmentId = parent;
+		segment.folderName = storage.MakeSegmentFolderName(id, AutosaveExportFixture::STAGE_NAME);
+		storage.SaveSegment(segment);
+
+		const std::string stats = R"({"source_version_id": ")" + id + R"(", "timesteps": 100})";
+		WriteTextFile(policyFolder(storage.RecentPolicyVersionsRoot(), id) / "STATS.json", stats);
+		WriteTextFile(policyFolder(storage.SkillBenchmarksRoot(), id) / "STATS.json", stats);
+	};
+
+	const auto keptSegments = [&] {
+		std::vector<std::string> kept;
+
+		for (const std::string id : {"v1.00", "v1.01", "v1.02"}) {
+			const bool hasOpponent = fs::exists(policyFolder(storage.RecentPolicyVersionsRoot(), id));
+			EXPECT_EQ(fs::exists(policyFolder(storage.SkillBenchmarksRoot(), id)), hasOpponent) << id;
+			if (hasOpponent)
+				kept.push_back(id);
+		}
+
+		return kept;
+	};
+
+	addSegment("v1.00", "");
+	addSegment("v1.01", "v1.00");
+	addSegment("v1.02", "v1.01");
+
+	RocketForgeTraining::DeleteVersion(&fixture.stage, "v1.01");
+	EXPECT_EQ(keptSegments(), (std::vector<std::string>{"v1.00", "v1.01", "v1.02"})) << "v1.02 still loads its parent's";
+
+	RocketForgeTraining::DeleteVersion(&fixture.stage, "v1.02");
+	EXPECT_EQ(keptSegments(), (std::vector<std::string>{"v1.00"})) << "nothing uses either any more";
+	fs::remove_all(fixture.root);
+}
+
+TEST(AgentSetupSnapshot, OmitsCombinedCriticValueHeads) {
 	Agent agent = MakeConfiguredAgent();
-	agent.decomposedCritic = true;
+	agent.criticValueHeads = CriticValueHeads::Combined;
 
 	nlohmann::json j = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(agent));
-	std::optional<AgentSetupSnapshot> loaded = AgentSetupSnapshotFromJson(j);
 
+	ASSERT_FALSE(j.contains("critic_value_heads"));
+}
+
+TEST(AgentSetupSnapshot, RoundTripsPerRewardCriticValueHeads) {
+	Agent agent = MakeConfiguredAgent();
+	agent.criticValueHeads = CriticValueHeads::PerReward;
+
+	nlohmann::json j = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(agent));
+	ASSERT_EQ(j.at("critic_value_heads"), "PerReward");
+
+	std::optional<AgentSetupSnapshot> loaded = AgentSetupSnapshotFromJson(j);
 	ASSERT_TRUE(loaded.has_value());
-	ASSERT_TRUE(loaded->decomposedCritic);
+	ASSERT_EQ(loaded->criticValueHeads, CriticValueHeads::PerReward);
 
 	Agent applied = MakeConfiguredAgent();
 	ApplyAgentSetupSnapshot(applied, loaded.value());
-	ASSERT_TRUE(applied.decomposedCritic);
+	ASSERT_EQ(applied.criticValueHeads, CriticValueHeads::PerReward);
 }
 
-TEST(AgentSetupSnapshot, DiffReportsDecomposedCritic)
-{
+TEST(AgentSetupSnapshot, RejectsTheRetiredDecomposedCriticKey) {
+	nlohmann::json j = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(MakeConfiguredAgent()));
+	j["decomposed_critic"] = true;
+
+	ASSERT_FALSE(AgentSetupSnapshotFromJson(j).has_value());
+}
+
+TEST(AgentSetupSnapshot, RejectsAnUnknownCarPresetOrAWrongFieldType) {
+	const nlohmann::json saved = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(MakeConfiguredAgent()));
+
+	nlohmann::json unknownCar = saved;
+	unknownCar["car_config"] = "no-such-car";
+	ASSERT_FALSE(AgentSetupSnapshotFromJson(unknownCar).has_value());
+
+	nlohmann::json wrongType = saved;
+	wrongType["tick_skip"] = "eight";
+	ASSERT_FALSE(AgentSetupSnapshotFromJson(wrongType).has_value());
+}
+
+TEST(AgentSetupSnapshot, DiffReportsCriticValueHeads) {
 	Agent savedAgent = MakeConfiguredAgent();
 	Agent currentAgent = savedAgent;
-	currentAgent.decomposedCritic = true;
+	currentAgent.criticValueHeads = CriticValueHeads::PerReward;
 
-	std::vector<AgentSetupDiff> diffs = DiffAgentSetupSnapshots(
-		CaptureAgentSetupSnapshot(savedAgent),
-		CaptureAgentSetupSnapshot(currentAgent));
+	std::vector<AgentSetupDiff> diffs =
+		DiffAgentSetupSnapshots(CaptureAgentSetupSnapshot(savedAgent), CaptureAgentSetupSnapshot(currentAgent));
 
-	bool sawDecomposedCritic = false;
+	bool sawCriticValueHeads = false;
 	for (const AgentSetupDiff& diff : diffs) {
-		if (diff.field == "Decomposed Critic") {
-			sawDecomposedCritic = true;
-			ASSERT_EQ(diff.savedValue, std::string("false"));
-			ASSERT_EQ(diff.currentValue, std::string("true"));
+		if (diff.field == "Critic Value Heads") {
+			sawCriticValueHeads = true;
+			ASSERT_EQ(diff.savedValue, std::string("Combined"));
+			ASSERT_EQ(diff.currentValue, std::string("PerReward"));
 		}
 	}
 
-	ASSERT_TRUE(sawDecomposedCritic);
+	ASSERT_TRUE(sawCriticValueHeads);
+}
+
+TEST(AgentSetupSnapshot, ASetupSavedWithoutABehaviorVersionIsVersion1) {
+	nlohmann::json j = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(MakeConfiguredAgent()));
+	j.erase("behavior_version");
+
+	const std::optional<AgentSetupSnapshot> loaded = AgentSetupSnapshotFromJson(j);
+	ASSERT_TRUE(loaded.has_value());
+	EXPECT_EQ(loaded->behaviorVersion, FIRST_BEHAVIOR_VERSION);
+}
+
+TEST(AgentSetupSnapshot, TheBehaviorVersionRoundTripsAndReachesTheAgent) {
+	for (const int version : {FIRST_BEHAVIOR_VERSION, BEHAVIOR_VERSION_2}) {
+		SCOPED_TRACE(version);
+		Agent source = MakeConfiguredAgent();
+		source.behaviorVersion = version;
+		const nlohmann::json j = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(source));
+		EXPECT_EQ(j.at("behavior_version"), version);
+
+		const std::optional<AgentSetupSnapshot> loaded = AgentSetupSnapshotFromJson(j);
+		ASSERT_TRUE(loaded.has_value());
+		EXPECT_EQ(loaded->behaviorVersion, version);
+
+		Agent target;
+		target.behaviorVersion = version == FIRST_BEHAVIOR_VERSION ? BEHAVIOR_VERSION_2 : FIRST_BEHAVIOR_VERSION;
+		ApplyAgentSetupSnapshot(target, loaded.value());
+		EXPECT_EQ(target.behaviorVersion, version);
+	}
+}
+
+TEST(AgentSetupSnapshot, RejectsABehaviorVersionThisBuildDoesNotKnow) {
+	const nlohmann::json saved = AgentSetupSnapshotToJson(CaptureAgentSetupSnapshot(MakeConfiguredAgent()));
+
+	for (const int version : {FIRST_BEHAVIOR_VERSION - 1, LATEST_BEHAVIOR_VERSION + 1}) {
+		SCOPED_TRACE(version);
+		nlohmann::json j = saved;
+		j["behavior_version"] = version;
+
+		AgentSetupSnapshot loaded;
+		const std::vector<JsonError> errors = JsonLoad(j, loaded);
+		const bool namesTheVersion =
+			std::any_of(errors.begin(), errors.end(), [](const JsonError& error) { return error.path.ends_with("behavior_version"); });
+		EXPECT_TRUE(namesTheVersion);
+		EXPECT_FALSE(AgentSetupSnapshotFromJson(j).has_value());
+	}
+}
+
+TEST(AgentSetupSnapshot, HashJsonNamesTheBehaviorVersionOnlyAfterVersion1) {
+	AgentSetupSnapshot setup = CaptureAgentSetupSnapshot(MakeConfiguredAgent());
+
+	setup.behaviorVersion = FIRST_BEHAVIOR_VERSION;
+	EXPECT_TRUE(AgentSetupSnapshotToJson(setup).contains("behavior_version"));
+	EXPECT_FALSE(AgentSetupSnapshotToHashJson(setup).contains("behavior_version"));
+
+	setup.behaviorVersion = BEHAVIOR_VERSION_2;
+	EXPECT_EQ(AgentSetupSnapshotToHashJson(setup).at("behavior_version"), BEHAVIOR_VERSION_2);
+}
+
+TEST(AgentSetupSnapshot, CopyAgentLineageCarriesTheBehaviorVersion) {
+	AgentSetupSnapshot source = CaptureAgentSetupSnapshot(MakeConfiguredAgent());
+	source.behaviorVersion = FIRST_BEHAVIOR_VERSION;
+	const Agent current;
+	AgentSetupSnapshot destination = CaptureAgentSetupSnapshot(current);
+	ASSERT_EQ(destination.behaviorVersion, LATEST_BEHAVIOR_VERSION);
+
+	CopyAgentLineage(destination, source);
+
+	EXPECT_EQ(destination.behaviorVersion, FIRST_BEHAVIOR_VERSION);
+	EXPECT_EQ(destination.maxTeamSize, current.maxTeamSize);
+}
+
+TEST(AgentSetupSnapshot, DiffComparesHeadActivationsAsTheyTrain) {
+	Agent inheriting;
+	inheriting.modelActivationType = RocketForge::ModelActivationType::RELU;
+	Agent naming = inheriting;
+	naming.sharedHead.activationType = RocketForge::ModelActivationType::RELU;
+	naming.policy.activationType = RocketForge::ModelActivationType::RELU;
+	naming.critic.activationType = RocketForge::ModelActivationType::RELU;
+
+	EXPECT_TRUE(DiffAgentSetupSnapshots(CaptureAgentSetupSnapshot(naming), CaptureAgentSetupSnapshot(inheriting)).empty());
+
+	// An inheriting head trains with its own agent's default, so a different default is a difference in the head too.
+	Agent tanhDefault = inheriting;
+	tanhDefault.modelActivationType = RocketForge::ModelActivationType::TANH;
+	const std::vector<AgentSetupDiff> diffs =
+		DiffAgentSetupSnapshots(CaptureAgentSetupSnapshot(naming), CaptureAgentSetupSnapshot(tanhDefault));
+
+	const auto policyActivation =
+		std::find_if(diffs.begin(), diffs.end(), [](const AgentSetupDiff& diff) { return diff.field == "Policy Activation"; });
+	ASSERT_NE(policyActivation, diffs.end());
+	EXPECT_EQ(policyActivation->savedValue, "RELU");
+	EXPECT_EQ(policyActivation->currentValue, "TANH");
+}
+
+TEST(AgentSetupSnapshot, SegmentWithAnEqualHashStillNoticesAChangedStageSetup) {
+	const fs::path root = TempAgentRoot("changed_stage_setup");
+	BuildStorage storage(root / "Models", "Build");
+	storage.EnsureBuildExists();
+
+	TrainingSetupSnapshot saved = {};
+	saved.agentName = "snapshot-agent";
+	saved.stageName = "snapshot-stage";
+	saved.versionId = "v1.00";
+	saved.stageSetup = {{"End Conditions", {{"NoTouchCondition", "seconds 15"}}}};
+
+	TrainingSegmentMetadata segment = {};
+	segment.segmentId = saved.versionId;
+	segment.folderName = storage.MakeSegmentFolderName(segment.segmentId, saved.stageName);
+	segment.stageName = saved.stageName;
+	segment.setupHash = BuildStorage::MakeSetupHash(saved);
+	const fs::path setupPath = storage.SegmentRoot(segment.folderName) / TrainingSetupSnapshot::FILE_NAME;
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(saved, setupPath));
+
+	TrainingSetupSnapshot current = saved;
+	EXPECT_TRUE(storage.SegmentSetupHashMatches(segment, current, segment.setupHash));
+
+	current.stageSetup["End Conditions"]["NoTouchCondition"] = "seconds 10";
+	EXPECT_FALSE(storage.SegmentSetupHashMatches(segment, current, segment.setupHash));
+
+	saved.stageSetup.clear();
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(saved, setupPath));
+	EXPECT_TRUE(storage.SegmentSetupHashMatches(segment, current, segment.setupHash)) << "older segments must not split";
+
+	fs::remove_all(root);
 }

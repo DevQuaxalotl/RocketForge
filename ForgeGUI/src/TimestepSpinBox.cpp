@@ -2,6 +2,7 @@
 #include "FormatUtils.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include <QColor>
 #include <QIcon>
@@ -22,6 +23,7 @@ namespace
 	constexpr int StepButtonRightMargin = 3;
 	constexpr int StepButtonTextMargin = 18;
 	constexpr int FramePadding = 24;
+	constexpr double LOWEST_STEP_MILLIONS = 1.0;
 	constexpr const char* WidestValueText = "999.99M";
 
 	QIcon MakeStepChevronIcon(bool up)
@@ -79,7 +81,14 @@ TimestepSpinBox::TimestepSpinBox(QWidget* parent)
 
 QString TimestepSpinBox::textFromValue(double millions) const
 {
-	return ForgeGUI::FormatTimesteps(static_cast<quint64>(millions * 1'000'000.0));
+	const auto steps = std::llround(millions * 1'000'000.0);
+	const QString compact = ForgeGUI::FormatTimesteps(steps);
+	bool ok;
+	const double parsed = ForgeGUI::ParseTimestepsToMillions(compact, ok);
+	if (ok && std::llround(parsed * 1'000'000.0) == steps)
+		return compact;
+	// Editing a rounded label would silently move the checkpoint target.
+	return QString::number(millions, 'f', decimals()) + "M";
 }
 
 double TimestepSpinBox::valueFromText(const QString& text) const
@@ -106,7 +115,13 @@ void TimestepSpinBox::stepBy(int steps)
 		else                     step = 10'000.0; // > 10B → 10B steps
 	}
 
-	setValue(v + steps * step);
+	double next = v + steps * step;
+
+	// Only a typed value should be under 1M, unless the box gives its lowest value a meaning of its own, such as "No limit".
+	if (specialValueText().isEmpty())
+		next = std::max(next, std::min(v, LOWEST_STEP_MILLIONS));
+
+	setValue(next);
 }
 
 QSize TimestepSpinBox::sizeHint() const

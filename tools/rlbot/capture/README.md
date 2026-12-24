@@ -40,7 +40,7 @@ Submission exports never include recordings.
 ## Replay a recording
 
 Replay with the same agent and checkpoint that played the match,
-using a build that has the same collision meshes and ball-prediction support.
+using a build that has the same collision meshes, ball-prediction support, and action timing.
 
 1. Replay the recording on the CPU:
 
@@ -55,6 +55,7 @@ using a build that has the same collision meshes and ball-prediction support.
    The GPU replay needs CUDA; it never falls back to the CPU.
 
 The replay picks the agent named in the recording, and applies the recorded agent setup unless you pass `--agent-setup`.
+It also times actions with the recording's `--input-delay` setting unless you pass one.
 It refuses a different setup or checkpoint.
 It reads the checkpoint only from the path you pass, never from a path inside the recording.
 
@@ -139,6 +140,39 @@ the recorded game states stay fixed, so a different action in the replay doesn't
 - Each recording stores the simulator family, the public agent setup, the device, and checksums of the checkpoint files.
   CRC32 checksums and file sizes catch accidental changes; they aren't a cryptographic authenticity check.
 
+## Score how well a simulator follows a match
+
+A replay keeps the recorded game states fixed.
+To test physics instead, score how closely a simulator follows the recorded packets:
+
+```powershell
+RLBot.exe --score-tracking "C:/rlbot-captures/my-match/callbacks.rfcapture"
+```
+
+Only the development runner has this mode.
+At every packet the simulator starts from the cars and ball as the runner reads them,
+then steps to the next packet with the inputs that packet reports the game applied.
+It's compared with that packet before anything is taken from it.
+A packet doesn't report what a car touches, so wheel and surface contact carry on from the simulator.
+Two other trackers are scored alongside:
+
+- **Shadow:** the [shadow arena](../../../Documentation/Features/RLBot.md#shadow-arena) the runner plays with when it is on.
+  It carries its own flags and timers from packet to packet, so its flags can differ from the packet where RocketSim's conventions do,
+  such as has-jumped after a dodge without a first jump.
+- **Held:** the previous packet, as the baseline a simulator has to beat.
+
+The report gives the mean, median and 99th percentile error in position, velocity, angular velocity and rotation,
+for the bot's cars and the other cars, split between packets one tick apart and packets after a longer gap, and for the ball.
+For cars it also gives how often the simulator and the packet disagree on being on the ground,
+having jumped, having double jumped and having flipped.
+Packets during a countdown, after a goal, and from a demolished car aren't scored.
+
+| Option | Effect |
+|---|---|
+| `--engine 2\|3` | The simulator to score. The default is the one the recording's agent trained on. |
+| `--csv <file>` | Also write every scored sample, one row each. |
+| `--allow-incomplete` | Score the verified start of an interrupted recording. |
+
 ## Recording overhead
 
 Each car's recorder has a 16 MiB queue, and it writes to disk at least every 250 ms while the disk keeps up.
@@ -154,6 +188,13 @@ Turn recording off for competitive matches and for performance measurements.
 
 - `RLBotCapture.RoundTripPreservesPolicyControlsAndTiming` records and replays through the production runtime,
   with synthetic checkpoints, action macros, missing players, and callbacks without a ball.
+- `RLBotTrackingScore` scores a match played in the simulator itself, which a simulator should follow almost exactly,
+  and checks that packets between episodes aren't scored.
+- `RLBotShadowArena` checks that the shadow arena reports a jumping and flipping car as the simulator does where the packet differs,
+  takes a jump or flip latch the packet has set at once, keeps one only the simulator has set, and starts over after a break.
+  It also checks that a look-ahead predicts where a car will be a few ticks on, without changing the shadow arena itself.
+- `RLBotSelfTest` checks that `--check` plays every team size, or every route of a multi-mode bot,
+  and stops on a broken observation, model or control, and that `--bench` runs at the game's speed.
 - `RLBot.CaptureReports` covers corrupt recordings, missing callbacks, interrupted files, row matching, tolerances, and report escaping.
 
 No live match or real checkpoint ships as a test fixture.

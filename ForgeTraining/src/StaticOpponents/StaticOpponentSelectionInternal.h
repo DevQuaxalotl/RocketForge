@@ -5,7 +5,6 @@
 
 #include "Storage/BuildStorage.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
@@ -131,6 +130,12 @@ namespace RocketForgeTraining::StaticOpponentSelectionInternal
 
 	/** FillHandWrittenEntry over every entry, dropping the ones that cannot be resolved. */
 	std::vector<StaticOpponentSelectionEntry> FillHandWrittenEntries(const std::vector<StaticOpponentSelectionEntry>& entries);
+
+	/**
+	 * Fills in the candidate's skill rating from what skill tests measured for the checkpoint in modelFolder, when they did.
+	 * The measured ratings are also its default reference MMR, unless it already has one or they are on an older MMR scale.
+	 */
+	void AddMeasuredRatings(StaticOpponentCandidate& candidate, const std::filesystem::path& modelFolder);
 
 	void AppendDirectStaticCandidates(
 		const std::string& targetAgentName,

@@ -64,4 +64,21 @@ namespace ForgeGUI
         layout->addWidget(nameLabel, row, 0);
         layout->addWidget(value, row, 1);
     }
+
+    QLabel* MetricRowNameLabel(const QLabel* value) {
+        auto* grid = value && value->parentWidget() ? qobject_cast<QGridLayout*>(value->parentWidget()->layout()) : nullptr;
+        const int index = grid ? grid->indexOf(value) : -1;
+
+        if (index < 0)
+            return nullptr;
+
+        int row = 0;
+        int column = 0;
+        int rowSpan = 0;
+        int columnSpan = 0;
+        grid->getItemPosition(index, &row, &column, &rowSpan, &columnSpan);
+        QLayoutItem* nameItem = column > 0 ? grid->itemAtPosition(row, column - 1) : nullptr;
+
+        return nameItem ? qobject_cast<QLabel*>(nameItem->widget()) : nullptr;
+    }
 }

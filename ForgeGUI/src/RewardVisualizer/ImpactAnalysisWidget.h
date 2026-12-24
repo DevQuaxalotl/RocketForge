@@ -9,6 +9,7 @@ class SegmentComboBox;
 class RewardImpactWidget;
 class QComboBox;
 class QLabel;
+class TrainingDashboardTests;
 
 /**
  * Dedicated "Impact Analysis" tab. Lets the user pick an agent, build, and segment,
@@ -28,6 +29,12 @@ public:
     /** Switch to the training agent. */
     void FollowTrainingAgent(const QString& agentName);
 
+    /** While another run is active, no analysis can start and a running one is cancelled, since both would use the same worker threads. */
+    void SetExternalRunActive(bool active);
+
+    /** Ends the analysis thread for good, waiting for the step a running analysis is on. */
+    void StopAndWait();
+
 private slots:
     void OnAgentChanged();
     void OnBuildChanged();
@@ -35,6 +42,8 @@ private slots:
     void OnStageChanged();
 
 private:
+    friend class TrainingDashboardTests;
+
     /** Re-resolve paths for the current selection and push them into the results widget. */
     void PushContext();
 

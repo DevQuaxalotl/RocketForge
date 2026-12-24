@@ -1,8 +1,9 @@
 #pragma once
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <string>
+#include <vector>
 
 namespace RocketForgeTraining {
 
@@ -19,6 +20,14 @@ namespace RocketForgeTraining {
 		std::string name;
 		std::string value;
 
-		void Serialize(GGL::JsonArchive& ar);
+		bool operator==(const StageParameterOverride&) const = default;
+
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
+
+	/** base followed by later, where an entry of later replaces any entry of base with the same kind, group and name. */
+	std::vector<StageParameterOverride> LayerParameterOverrides(
+		std::vector<StageParameterOverride> base,
+		const std::vector<StageParameterOverride>& later
+	);
 }

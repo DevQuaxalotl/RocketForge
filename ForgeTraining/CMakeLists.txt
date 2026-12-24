@@ -2,6 +2,8 @@
 
 project("ForgeTraining")
 
+option(ROCKETFORGE_WITH_PYTHON "Enable W&B metrics and RocketSimVis in training applications" ON)
+
 # Add all headers and code files
 file(GLOB_RECURSE FILES_SRC "src/*.cpp" "src/*.h")
 add_library(ForgeTraining STATIC ${FILES_SRC})
@@ -18,15 +20,20 @@ add_subdirectory(RLGym)
 get_property(_rocketsim_v3_cargo GLOBAL PROPERTY ROCKETSIM_V3_CARGO_EXECUTABLE)
 target_compile_definitions(ForgeTraining PRIVATE ROCKETFORGE_CARGO_EXECUTABLE="${_rocketsim_v3_cargo}")
 
-# Include Debugger (depends on RLGym, must be before GigaLearn which uses it)
+# Reward debugging and the viewer consume RLGym state.
 add_subdirectory(ForgeDebugger)
 
-# Include GigaLearn (links ForgeDebugger internally via its own CMakeLists.txt)
-add_subdirectory(GigaLearn)
+add_subdirectory(Learner)
+add_subdirectory(Python)
 
-target_link_libraries(ForgeTraining PUBLIC GigaLearn)
-target_link_libraries(ForgeTraining PUBLIC GigaLearnInfer)
+target_link_libraries(ForgeTraining PUBLIC RocketForgeLearner)
+target_link_libraries(ForgeTraining PRIVATE ForgePython)
 target_link_libraries(ForgeTraining PUBLIC ForgeDebugger)
 
 target_compile_definitions(ForgeTraining PRIVATE PROJECT_ROOT="${CMAKE_SOURCE_DIR}")
+
+# The run log's crash handler writes a stack trace through dbghelp.
+if(WIN32)
+    target_link_libraries(ForgeTraining PUBLIC dbghelp)
+endif()
 target_compile_definitions(ForgeTraining PUBLIC TRAINING_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")

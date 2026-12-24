@@ -1,5 +1,7 @@
 #pragma once
 
+#include "TrainingSetup/MultiModeExportConfig.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -21,6 +23,12 @@ namespace RocketForgeTraining
 
 		/** Group matching teammates into one RLBot inference process. */
 		bool hivemind = true;
+
+		/**
+		 * Whether any exported agent turns on useShadowArena.
+		 * The export sets it: a package registers a plain agent, so its launch command has to carry the setting.
+		 */
+		bool useShadowArena = false;
 
 		/**
 		 * Select the Windows CUDA submission build; CPU also supports Linux.
@@ -74,4 +82,28 @@ namespace RocketForgeTraining
 		const std::filesystem::path& outputParent,
 		const SubmittalBotMetadata& metadata,
 		bool overwrite = false);
+
+	/** Loads metadata defaults shown before exporting a multi-mode submittal package. */
+	SubmittalBotMetadata GetDefaultMultiModeSubmittalBotMetadata(const std::string& agentName, const MultiModeExportSpec& spec);
+
+	/**
+	 * Packages multiple saved segments into one Bob-compatible bot that selects its model by game mode and team size.
+	 * Metadata comes from the agent's rlbot/bot.toml.
+	 */
+	SubmittalExportResult ExportMultiModeForSubmittal(
+		const std::string& agentName,
+		const MultiModeExportSpec& spec,
+		const std::filesystem::path& outputParent,
+		bool useGPU,
+		bool overwrite
+	);
+
+	/** Packages multiple saved segments into one multi-mode Bob package using explicitly chosen bot.toml metadata. */
+	SubmittalExportResult ExportMultiModeForSubmittal(
+		const std::string& agentName,
+		const MultiModeExportSpec& spec,
+		const std::filesystem::path& outputParent,
+		const SubmittalBotMetadata& metadata,
+		bool overwrite = false
+	);
 }

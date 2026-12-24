@@ -14,6 +14,10 @@ set_target_properties(ForgeDebugger PROPERTIES CXX_STANDARD 20)
 # ForgeDebugger only needs RLGym for Reward.h types
 target_link_libraries(ForgeDebugger PUBLIC RLGym)
 
+if(NOT ROCKETFORGE_WITH_PYTHON)
+    return()
+endif()
+
 # Track individual resources so a no-op build performs no copy or write.
 set(_vis_source "${CMAKE_CURRENT_SOURCE_DIR}/RocketSimVis")
 set(_vis_destination "${CMAKE_BINARY_DIR}/ForgeDebugger/RocketSimVis")

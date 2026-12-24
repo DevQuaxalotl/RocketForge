@@ -21,9 +21,9 @@ void AnalysisWorker::Start(int runId,
                            const QString& versionPath,
                            int timesteps)
 {
-    // Reset the cancel flag for this run. Subsequent Cancel() calls during this
-    // Start() will be observed inside RunRewardAnalysis via the isCancelled callback.
-    m_cancelFlag.store(false);
+    const auto isCancelled = [this, runId] { return runId <= m_lastCancelledRunId.load(); };
+    if (isCancelled())
+        return;
 
     const string agentNameStd   = agentName.toStdString();
     const string stageNameStd   = stageName.toStdString();
@@ -31,8 +31,7 @@ void AnalysisWorker::Start(int runId,
     const string versionPathStd = versionPath.toStdString();
 
     try {
-        unique_ptr<TrainingStage> stage(
-            RocketForgeTraining::CreateTrainingStage(agentNameStd, stageNameStd, {}, {}));
+        const unique_ptr<TrainingStage> stage = CreateRewardAnalysisStage(agentNameStd, stageNameStd, versionPathStd);
         if (!stage) {
             const QString message = QString("Unknown agent/stage: %1 / %2").arg(agentName).arg(stageName);
             emit analysisFailed(runId, message);
@@ -46,11 +45,12 @@ void AnalysisWorker::Start(int runId,
             [this, runId](int done, int total, const string& label) {
                 emit progressUpdated(runId, done, total, QString::fromStdString(label));
             },
-            [this]() { return m_cancelFlag.load(); });
+            isCancelled
+        );
 
         // Discard the result silently if the user cancelled. The widget already
         // returned to the ready page when it called Cancel().
-        if (m_cancelFlag.load())
+        if (isCancelled())
             return;
 
         string saveError;
@@ -65,7 +65,6 @@ void AnalysisWorker::Start(int runId,
     }
 }
 
-void AnalysisWorker::Cancel()
-{
-    m_cancelFlag.store(true);
+void AnalysisWorker::Cancel(int lastRunId) {
+    m_lastCancelledRunId.store(lastRunId);
 }

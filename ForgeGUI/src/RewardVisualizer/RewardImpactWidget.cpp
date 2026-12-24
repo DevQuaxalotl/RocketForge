@@ -31,9 +31,7 @@ namespace
 
 constexpr float ZERO_GUARD = 1e-6f;
 constexpr int HINT_MAX_WIDTH = 720;
-/** Maximum time to wait for the worker thread to finish on shutdown. **/
-constexpr int WORKER_SHUTDOWN_TIMEOUT_MS = 5000;
-/** Stylesheets cached at file scope so we don't allocate per cell. **/
+/** Stylesheets cached at file scope so we don't allocate per cell. */
 const QString POSITIVE_BAR_STYLE = QString("QProgressBar::chunk { background-color: %1; }").arg(ForgeGUI::Theme::POSITIVE.name());
 const QString NEGATIVE_BAR_STYLE = QString("QProgressBar::chunk { background-color: %1; }").arg(ForgeGUI::Theme::NEGATIVE.name());
 
@@ -96,9 +94,15 @@ RewardImpactWidget::RewardImpactWidget(const QString& agentName,
     tsRow->addStretch();
     readyLayout->addLayout(tsRow);
 
-    QPushButton* runBtn = new QPushButton("Run Analysis", m_readyPage);
-    connect(runBtn, &QPushButton::clicked, this, &RewardImpactWidget::OnRunClicked);
-    readyLayout->addWidget(runBtn, 0, Qt::AlignLeft);
+    m_runButton = new QPushButton("Run Analysis", m_readyPage);
+    connect(m_runButton, &QPushButton::clicked, this, &RewardImpactWidget::OnRunClicked);
+    readyLayout->addWidget(m_runButton, 0, Qt::AlignLeft);
+
+    m_blockedLabel = new QLabel(m_readyPage);
+    m_blockedLabel->setWordWrap(true);
+    m_blockedLabel->setMaximumWidth(HINT_MAX_WIDTH);
+    m_blockedLabel->hide();
+    readyLayout->addWidget(m_blockedLabel);
 
     QLabel* readyHint = new QLabel(
         "Plays the selected model on the chosen stage for each team size, then ranks every reward by its impact "
@@ -178,18 +182,42 @@ RewardImpactWidget::RewardImpactWidget(const QString& agentName,
 
 RewardImpactWidget::~RewardImpactWidget()
 {
+    StopAndWait();
+}
+
+void RewardImpactWidget::StopAndWait() {
+    if (!m_workerThread)
+        return;
+
     // Shutdown sequence:
-    // 1. Cancel() unblocks RunRewardAnalysis between episodes (sets atomic flag).
+    // 1. Cancel() makes RunRewardAnalysis return after its current step.
     // 2. quit() asks the event loop to exit after the current slot returns.
-    // 3. wait() blocks until the thread's run() returns.
+    // 3. wait() blocks until the thread's run() returns, without a limit: destroying a running QThread ends the process.
     // The QThread::finished -> deleteLater connection then frees the worker.
-    if (m_worker) m_worker->Cancel();
-    if (m_workerThread) {
-        m_workerThread->quit();
-        m_workerThread->wait(WORKER_SHUTDOWN_TIMEOUT_MS);
-        delete m_workerThread;
-        m_workerThread = nullptr;
-    }
+    m_worker->Cancel(m_currentRunId);
+    m_workerThread->quit();
+    m_workerThread->wait();
+    delete m_workerThread;
+    m_workerThread = nullptr;
+    m_worker = nullptr;
+}
+
+void RewardImpactWidget::SetExternalRunActive(bool active) {
+    if (active == m_externalRunActive)
+        return;
+
+    m_externalRunActive = active;
+    m_runButton->setEnabled(!active);
+
+    const bool cancelsAnalysis = active && m_stack->currentWidget() == m_runningPage;
+    if (cancelsAnalysis)
+        OnCancelClicked();
+
+    m_blockedLabel->setText(
+        cancelsAnalysis ? "The analysis was cancelled because another run started. You can run it again once that run ends."
+                        : "Another run is active. You can run an analysis once it ends."
+    );
+    m_blockedLabel->setVisible(active);
 }
 
 void RewardImpactWidget::SetContext(const QString& agentName,
@@ -198,10 +226,11 @@ void RewardImpactWidget::SetContext(const QString& agentName,
                                     const QString& checkpointPath,
                                     const QString& versionPath)
 {
-    // Cancel() is a non-blocking atomic-flag set. Bump the run id so a signal still queued from
+    // Cancel() doesn't wait for the run to end. Bump the run id so a signal still queued from
     // an in-flight run can't land after we repoint and clobber the new context (the On* slots
     // all filter stale runIds).
-    if (m_worker) m_worker->Cancel();
+    if (m_worker)
+        m_worker->Cancel(m_currentRunId);
     ++m_currentRunId;
 
     m_agentName      = agentName;
@@ -263,7 +292,9 @@ void RewardImpactWidget::OnRunClicked()
 
 void RewardImpactWidget::OnCancelClicked()
 {
-    if (m_worker) m_worker->Cancel();
+    if (m_worker)
+        m_worker->Cancel(m_currentRunId);
+    ++m_currentRunId; // a result that is already on its way must not open
     ShowReady();
 }
 
@@ -292,10 +323,6 @@ void RewardImpactWidget::OnAnalysisComplete(int runId, RewardAnalysisResult resu
         ShowReady();
         return;
     }
-
-    // Update the cached checkpoint path in case it changed (e.g. new checkpoint was created).
-    if (!result.checkpointPath.empty())
-        m_checkpointPath = QString::fromStdString(result.checkpointPath);
 
     m_result = std::move(result);  // qualified to avoid clash with QWidget::move
 
@@ -346,7 +373,7 @@ void RewardImpactWidget::UpdateSummaryLabel(const TeamSizeImpactResult& data)
                 "Total discounted return: %5 +/- %6")
             .arg(m_result.timestepsPerTeamSize)
             .arg(data.episodesRun)
-            .arg(m_result.gaeGamma, 0, 'f', 2)
+            .arg(m_result.gaeGamma, 0, 'f', 3)
             .arg(static_cast<int>(data.meanEpisodeLength))
             .arg(data.meanTotalDiscountedReturn, 0, 'f', 1)
             .arg(data.stdTotalDiscountedReturn, 0, 'f', 1));

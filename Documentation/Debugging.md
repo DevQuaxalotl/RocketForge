@@ -90,6 +90,9 @@ It shows, for one player:
 
 Use **Player** to choose whose rewards you see,
 and **Display** and **Norm** to change how the bars are scaled.
+0 is always an empty bar, and a penalty always points left.
+Except in `Raw x Weight`, a full bar is the most the reward, its category or any reward can pay.
+An event keeps its value on screen until its bar fades.
 **Force Debug All** turns on debug output for every reward, not only the rewards that have it enabled.
 
 Watch for these problems:
@@ -99,6 +102,9 @@ Watch for these problems:
 - A reward with the wrong sign, which teaches the bot to avoid what you wanted.
 - A reward that's tiny or huge next to the others, so that it's either ignored or drowns everything else out.
 - A critic estimate that doesn't change when the situation obviously changes, for example just before a goal.
+
+With several PPO critic networks, the displayed estimate is the mean of all of them,
+averaged separately for each reward head when the critic is decomposed.
 
 ### Watch the critic's value
 
@@ -132,6 +138,8 @@ the analysis shows whether the goal reward is still outweighed by continuous rew
 1. Optional: change **Timesteps per team size**.
    More timesteps give steadier numbers but take longer.
 1. Click **Run Analysis**.
+   The button is off while training, a benchmark, a debug render or a remote sync is running,
+   and starting one of them cancels a running analysis.
 
 The results are saved in the segment's folder, so they're still there the next time you open the tab.
 
@@ -171,6 +179,42 @@ For every flag, see [`action-trace`](CLI/ConsoleTrainer.md#action-trace).
 While training runs, the ForgeGUI **Training** tab shows a dashboard of speed, losses, and skill rating;
 see [Training dashboard](Features/TrainingDashboard.md).
 With metrics on, the same numbers, plus each reward's average, go to Weights & Biases.
+
+The console prints the numbers the dashboard shows on every iteration.
+The groups that change slowly or matter only when you tune, such as `Entropy Controller/`, `Goal Critic/`, `Optimizer/Fisher`, `Reach/`, `SIL/` and `Optimizer/Wiener`,
+print on the first iteration and then every 10th.
+The recent opponent and goal replay metrics (`Opponents/`, `Goal Replay/`) and the `Debug/` internals aren't printed.
+Weights & Biases receives the rest on every iteration, and the `Debug/` metrics only with debug metrics on.
+The [run log](#find-a-runs-log) holds what the console printed.
+
+## Find a run's log
+
+The GUI, and the console trainer's long-running commands, write everything they print to a log file, so you can read what happened before a crash.
+The commands are `train`, `debug`, `training-benchmark`, `model-benchmark`, `reward-analysis`, `action-trace`, `check-graphs` and `tune-machine`.
+Quick commands such as `list` and `reward-table` don't write one.
+
+Each run writes its own file in the `Logs` folder in the project root:
+
+```text
+Logs/forge-gui-20261215-142530-4812.log
+Logs/forge-console-20261215-142530-5120.log
+```
+
+The name is the app (`gui` or `console`), the start time, and the process id.
+RocketForge keeps the 10 newest logs of each app and deletes older ones when a run starts.
+To keep a log, copy it somewhere else.
+
+The log holds everything written to the console output and the error output, and what the embedded Python (such as Weights & Biases) prints.
+Every line is on disk as soon as it is printed, so the file ends where the program did.
+When the program crashes, the log ends with what went wrong, and on Windows a stack trace.
+
+The log doesn't hold:
+
+- Output from programs RocketForge starts, such as the RocketSimVis viewer, pip, or rclone during remote sync.
+- A kill that gives the program no chance to react, such as a power loss, ending the task in Task Manager, or the system running out of memory.
+
+To turn the log off, set the environment variable `ROCKETFORGE_DISABLE_RUN_LOG` to `1`.
+The remote training image sets it, because its run log is already saved as `training.log` (see [Remote training](RemoteTraining/RemoteTraining.md)).
 
 ## Related pages
 

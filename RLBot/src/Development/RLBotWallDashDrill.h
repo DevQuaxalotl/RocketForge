@@ -12,7 +12,7 @@ namespace RLGC { struct GameState; }
 /**
  * Development-only drill state setter for replaying wall-dash starts through
  * the live RLBot process without putting the setup logic on the inference path.
- **/
+ */
 class RLBotWallDashDrill {
 public:
     struct StepResult {

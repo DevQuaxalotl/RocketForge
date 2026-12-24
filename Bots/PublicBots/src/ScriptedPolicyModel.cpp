@@ -4,30 +4,29 @@
 
 namespace
 {
-	GGL::ModelConfig MakeScriptedConfig(int obsSize, int numActions)
-	{
-		GGL::PartialModelConfig partial = {};
+	RocketForge::ModelConfig MakeScriptedConfig(int obsSize, int numActions) {
+		RocketForge::PartialModelConfig partial = {};
 		partial.layerSizes = { 1 };
-		GGL::ModelConfig config(partial);
+		RocketForge::ModelConfig config(partial);
 		config.numInputs = obsSize;
 		config.numOutputs = numActions;
 		return config;
 	}
 }
 
-GGL::ScriptedPolicyModel::ScriptedPolicyModel(
+RocketForge::ScriptedPolicyModel::ScriptedPolicyModel(
 	std::string artifactName,
 	int obsSize,
 	int numActions,
 	torch::Device device,
 	ScriptedPolicyInput inputLayout,
-	int attentionEntities)
-	: Model(),
-	artifactName(std::move(artifactName)),
-	inputLayout(inputLayout),
-	attentionEntities(attentionEntities)
-{
-	modelName = "policy";
+	int attentionEntities
+) :
+		Model(),
+		artifactName(std::move(artifactName)),
+		inputLayout(inputLayout),
+		attentionEntities(attentionEntities) {
+	modelName = RocketForge::POLICY_MODEL_NAME;
 	this->device = device;
 	config = MakeScriptedConfig(obsSize, numActions);
 
@@ -38,8 +37,7 @@ GGL::ScriptedPolicyModel::ScriptedPolicyModel(
 	}
 }
 
-torch::Tensor GGL::ScriptedPolicyModel::Forward(torch::Tensor input, bool)
-{
+torch::Tensor RocketForge::ScriptedPolicyModel::Forward(torch::Tensor input) {
 	if (!loaded)
 		throw std::runtime_error("ScriptedPolicyModel: policy has not been loaded");
 	if (input.dim() != 2 || input.size(1) != config.numInputs)
@@ -72,18 +70,39 @@ torch::Tensor GGL::ScriptedPolicyModel::Forward(torch::Tensor input, bool)
 	return logits;
 }
 
-torch::Tensor GGL::ScriptedPolicyModel::ForwardFeatures(torch::Tensor input, bool halfPrec)
-{
-	return Forward(std::move(input), halfPrec);
+std::vector<RocketForge::ModelParameter> RocketForge::ScriptedPolicyModel::Parameters() const {
+	std::vector<RocketForge::ModelParameter> result;
+	if (loaded)
+		for (const auto& parameter : module.parameters())
+			result.push_back({parameter, RocketForge::ParameterRole::Hidden});
+	return result;
 }
 
-void GGL::ScriptedPolicyModel::Save(std::filesystem::path)
-{
+torch::Tensor RocketForge::ScriptedPolicyModel::ForwardTrunk(torch::Tensor input, int headDepth) {
+	TrunkWidth(headDepth);
+	return Forward(std::move(input));
+}
+
+int RocketForge::ScriptedPolicyModel::TrunkWidth(int headDepth) const {
+	TORCH_CHECK(headDepth == 1, "Scripted model ", modelName, " only exposes its complete policy forward");
+	return config.numOutputs;
+}
+
+torch::Tensor RocketForge::ScriptedPolicyModel::ForwardHead(torch::Tensor trunk, int headDepth) {
+	TrunkWidth(headDepth);
+	return trunk;
+}
+
+std::vector<torch::Tensor> RocketForge::ScriptedPolicyModel::HeadParameters(int headDepth) const {
+	TrunkWidth(headDepth);
+	return {};
+}
+
+void RocketForge::ScriptedPolicyModel::Save(std::filesystem::path) {
 	throw std::runtime_error("ScriptedPolicyModel: inference-only policies cannot be saved as trainable models");
 }
 
-void GGL::ScriptedPolicyModel::Load(std::filesystem::path folder, bool allowNotExist)
-{
+void RocketForge::ScriptedPolicyModel::Load(std::filesystem::path folder, bool allowNotExist) {
 	const std::filesystem::path path = folder / artifactName;
 	if (!std::filesystem::exists(path)) {
 		if (allowNotExist)
@@ -96,7 +115,18 @@ void GGL::ScriptedPolicyModel::Load(std::filesystem::path folder, bool allowNotE
 	loaded = true;
 }
 
-torch::Tensor GGL::ScriptedPolicyModel::CopyParams() const
-{
+std::unique_ptr<RocketForge::Model> RocketForge::ScriptedPolicyModel::MakeClone() const {
+	auto copy =
+		std::make_unique<ScriptedPolicyModel>(artifactName, config.numInputs, config.numOutputs, device, inputLayout, attentionEntities);
+
+	if (loaded) {
+		copy->module = module.clone();
+		copy->loaded = true;
+	}
+
+	return copy;
+}
+
+torch::Tensor RocketForge::ScriptedPolicyModel::CopyParams() const {
 	throw std::runtime_error("ScriptedPolicyModel: inference-only policies do not expose trainable parameters");
 }

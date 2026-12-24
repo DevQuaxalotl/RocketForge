@@ -2,9 +2,11 @@
 
 #include "Settings/ForgeSettings.h"
 #include "StaticOpponents/StaticOpponentSelection.h"
+#include "TrainingSetup/HyperparameterOverrides.h"
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 #include "TrainingSetup/VersionManagement.h"
 
+#include <RocketForgeLearner/LearnerConfig.h>
 #include <RocketSim/Engine.h>
 
 #include <filesystem>
@@ -21,13 +23,29 @@ namespace RocketForge {
 namespace RocketForgeTraining {
 
 	/**
-	 * Starts the embedded Python interpreter (leaving the GIL released) and RocketSim.
+	 * Initializes RocketSim for training and debug rendering.
 	 * Runs once per process; later calls from any thread return immediately.
 	 */
 	void InitializeTraining();
 
+	/**
+	 * Whether a queue entry for stageName trains against static opponents.
+	 * Returns setting when it is set; otherwise returns what the stage itself enables, and false when the agent or stage can't be created.
+	 */
+	bool StageTrainsAgainstStaticOpponents(const std::string& agentName, const std::string& stageName, const std::optional<bool>& setting);
+
+	/** The warm start that stageName itself sets, or the default one when the agent or stage can't be created. */
+	RocketForge::WarmStartConfig StageWarmStart(const std::string& agentName, const std::string& stageName);
+
 	/** Creates a TrainingStage, applying both global and per-stage settings to learnerConfig. */
 	std::unique_ptr<RocketForge::TrainingStage> CreateTrainingStage(const std::string& agentName, const std::string& stageName, const GlobalSettings& globals, const StageSettings& stage);
+
+	/**
+	 * Applies the settings that belong to the whole process. Call it before anything uses RLGC::g_ThreadPool, which starts once.
+	 * Restricting the process to its performance cores can't be undone, and only the first call does it.
+	 * Thread settings that come too late change nothing and are logged.
+	 */
+	void ApplyProcessSettings(const RocketForge::ProcessSettings& settings);
 
 	/** Status of a training run. */
 	enum class RunStatus {
@@ -39,9 +57,6 @@ namespace RocketForgeTraining {
 	/** Result of a training run. */
 	struct RunResult {
 		RunStatus status = RunStatus::Completed;
-
-		/** Valid only when status == Error. */
-		int failedStageIndex = -1;
 
 		std::string errorMessage;
 
@@ -76,6 +91,12 @@ namespace RocketForgeTraining {
 
 		/** Where a finished param test writes its Model Benchmark setup; empty writes none. */
 		std::filesystem::path paramTestBenchmarkSetupPath;
+
+		/**
+		 * The settings file as the caller read it. The run holds the file only once it starts,
+		 * so it refuses to replace one that changed since. Unset skips the check.
+		 */
+		std::optional<ForgeSettings> loadedFile;
 	};
 
 	/**

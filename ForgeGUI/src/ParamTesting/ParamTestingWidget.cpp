@@ -11,9 +11,10 @@
 #include <Settings/ForgePresets.h>
 #include <StageQueue/StageQueueRunner.h>
 #include <StageRegistry.h>
+#include <Storage/SettingsFileLock.h>
 #include <Storage/TrainingBuildLock.h>
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 
 #include <QCheckBox>
 #include <QColor>
@@ -329,11 +330,10 @@ ParamTestingWidget::ParamTestingWidget(QWidget* parent)
 	m_benchmarkGamesSpin->setValue(1000);
 	m_benchmarkGamesSpin->setMinimumWidth(140);
 	m_setupBenchmarkButton = new QPushButton("Set Up Benchmark", benchmarkGroup);
-	m_setupBenchmarkButton->setToolTip("Write the finished arms into the Model Benchmark setup.");
 
 	benchmarkLayout->addWidget(m_runBenchmarkCheck);
 	benchmarkLayout->addSpacing(12);
-	benchmarkLayout->addWidget(new QLabel("Games per Mode:", benchmarkGroup));
+	benchmarkLayout->addWidget(new QLabel("Games per Team Size:", benchmarkGroup));
 	benchmarkLayout->addWidget(m_benchmarkGamesSpin);
 	benchmarkLayout->addStretch();
 	benchmarkLayout->addWidget(m_setupBenchmarkButton);
@@ -634,8 +634,8 @@ void ParamTestingWidget::LoadPreset(const QString& agentName, const QString& pre
 				m_settings->agentName = agentName.toStdString();
 			} else {
 				QStringList errors;
-				for (const std::string& loadError : loaded.errors)
-					errors << QString::fromStdString(loadError);
+				for (const RocketForge::JsonError& loadError : loaded.errors)
+					errors << QString::fromStdString(loadError.ToString());
 
 				m_loadError = errors.join("\n");
 			}
@@ -667,7 +667,7 @@ void ParamTestingWidget::LoadPreset(const QString& agentName, const QString& pre
 void ParamTestingWidget::RefreshStartPickers()
 {
 	m_catalog = m_agentName.isEmpty() ? std::make_shared<const ModelCatalogSnapshot>() : ModelCatalog::Instance().Get(m_agentName);
-	m_startSegmentCombo->setToolTip({});
+	m_startSegmentCombo->setToolTip(m_catalog->ProblemText());
 
 	{
 		QSignalBlocker blocker(m_buildCombo);
@@ -724,18 +724,23 @@ void ParamTestingWidget::RefreshStartSegmentCombo()
 
 	const QString stageFilter = m_startStageCombo->currentText() == AllStagesLabel ? QString() : m_startStageCombo->currentText();
 	const bool includeInactive = false;
-	std::vector<GGL::SegmentVersionSummary> versions =
+	std::vector<RocketForge::SegmentVersionSummary> versions =
 		m_catalog->Versions(m_buildCombo->currentText().toStdString(), stageFilter.toStdString(), includeInactive);
 
-	std::sort(versions.begin(), versions.end(), [](const GGL::SegmentVersionSummary& a, const GGL::SegmentVersionSummary& b) {
-		if (a.updatedAt != b.updatedAt)
-			return a.updatedAt > b.updatedAt;
-		if (a.latestTimesteps != b.latestTimesteps)
-			return a.latestTimesteps > b.latestTimesteps;
-		return a.id > b.id;
-	});
+	std::sort(
+		versions.begin(),
+		versions.end(),
+		[](const RocketForge::SegmentVersionSummary& a, const RocketForge::SegmentVersionSummary& b) {
+			if (a.updatedAt != b.updatedAt)
+				return a.updatedAt > b.updatedAt;
+			if (a.latestTimesteps != b.latestTimesteps)
+				return a.latestTimesteps > b.latestTimesteps;
+			return a.id > b.id;
+		}
 
-	for (const GGL::SegmentVersionSummary& version : versions) {
+	);
+
+	for (const RocketForge::SegmentVersionSummary& version : versions) {
 		if (version.modelCount <= 0)
 			continue;
 
@@ -1250,7 +1255,11 @@ void ParamTestingWidget::UpdateInputState()
 
 	const bool anyArmProgress = loaded && std::any_of(EditedParamTest().arms.begin(), EditedParamTest().arms.end(), ArmHasProgress);
 	m_resetAllButton->setEnabled(!readOnly && anyArmProgress);
-	m_setupBenchmarkButton->setEnabled(!readOnly);
+	m_setupBenchmarkButton->setEnabled(!readOnly && !m_benchmarkRunning);
+	m_setupBenchmarkButton->setToolTip(
+		m_benchmarkRunning ? "A model benchmark is running, and it keeps its own setup."
+						   : "Write the finished arms into the Model Benchmark setup."
+	);
 
 	const bool anotherRun = m_externalRunActive || !m_runningPreset.isEmpty();
 	m_runButton->setEnabled(!readOnly && !anotherRun && m_validationErrors.isEmpty());
@@ -1277,17 +1286,21 @@ void ParamTestingWidget::UpdateInputState()
 
 bool ParamTestingWidget::WriteSettings(ForgeSettings& settings, const std::optional<std::string>& resetArmName, QString* error)
 {
-	std::unique_ptr<TrainingBuildLock> settingsLock;
+	std::unique_ptr<TrainingBuildLock> buildLock;
+	std::unique_ptr<SettingsFileLock> settingsLock;
 
 	try {
 		// A run in this process holds its build's lock throughout but only ever writes its own preset,
-		// so another preset of that build is saved without the lock.
+		// so another preset of that build is saved without that lock.
 		const std::filesystem::path buildRoot = ForgeGUI::TrainingBuildRoot(settings);
 		const bool isRunningPreset = m_runningAgent == m_agentName && m_runningPreset == m_presetName;
 		const bool ownRunHoldsBuild = !m_runningBuildRoot.empty() && !isRunningPreset && buildRoot == m_runningBuildRoot;
 
-		if (!ownRunHoldsBuild)
-			settingsLock = std::make_unique<TrainingBuildLock>(buildRoot);
+		// Taking the lock would create the folder of a build that this agent doesn't have.
+		if (!ownRunHoldsBuild && std::filesystem::exists(buildRoot))
+			buildLock = std::make_unique<TrainingBuildLock>(buildRoot);
+
+		settingsLock = std::make_unique<SettingsFileLock>(GetPresetSettingsPath(m_agentName.toStdString(), m_presetName.toStdString()));
 	} catch (const std::exception& lockError) {
 		*error = QString::fromUtf8(lockError.what());
 		return false;
@@ -1320,7 +1333,7 @@ bool ParamTestingWidget::WriteSettings(ForgeSettings& settings, const std::optio
 			}
 		}
 
-		if (GGL::JsonSaveToFile(settings, path, &saveError))
+		if (RocketForge::JsonSaveToFile(settings, path, &saveError))
 			return true;
 	} catch (const std::exception& pathError) {
 		saveError = pathError.what();
@@ -1412,6 +1425,11 @@ void ParamTestingWidget::SetExternalRunActive(bool active)
 	UpdateInputState();
 }
 
+void ParamTestingWidget::SetBenchmarkRunning(bool running) {
+	m_benchmarkRunning = running;
+	UpdateInputState();
+}
+
 bool ParamTestingWidget::RunBenchmarkAfter() const
 {
 	return m_runBenchmarkCheck->isChecked();
@@ -1428,7 +1446,7 @@ void ParamTestingWidget::RunCompleted(bool benchmarkSetupWritten, const QString&
 	if (SaveBenchmarkGamesPerMode(&gamesError))
 		SetStatus("Param test finished; the Model Benchmark is set up with its finished arms.");
 	else
-		SetStatus("Param test finished, but the games per mode were not saved: " + gamesError, true);
+		SetStatus("Param test finished, but the games per team size were not saved: " + gamesError, true);
 
 	emit BenchmarkSetupReady();
 	if (RunBenchmarkAfter())
@@ -1544,24 +1562,24 @@ bool ParamTestingWidget::SetUpBenchmarkNow(QString* error)
 		return false;
 	}
 
-	std::string writeError;
-	if (!WriteParamTestBenchmarkSetup(setup, m_benchmarkSettingsPath, &writeError)) {
-		*error = QString::fromStdString(writeError);
-		return false;
-	}
-
 	QStringList excluded;
 	for (const std::string& arm : setup.excludedArms)
 		excluded << QString::fromStdString(arm);
 
-	QString status = QString("Benchmark set up with %1 finished arm(s).").arg(setup.finishedArms);
-	if (!excluded.isEmpty())
-		status += "\nLeft out: " + excluded.join("; ");
+	const QString leftOut = excluded.isEmpty() ? QString() : "\nLeft out: " + excluded.join("; ");
+
+	std::string writeError;
+	if (!WriteParamTestBenchmarkSetup(setup, m_benchmarkSettingsPath, &writeError)) {
+		*error = QString::fromStdString(writeError) + leftOut;
+		return false;
+	}
+
+	QString status = QString("Benchmark set up with %1 finished arm(s).").arg(setup.finishedArms) + leftOut;
 
 	QString gamesError;
 	const bool gamesSaved = SaveBenchmarkGamesPerMode(&gamesError);
 	if (!gamesSaved)
-		status += "\nGames per mode not saved: " + gamesError;
+		status += "\nGames per team size not saved: " + gamesError;
 
 	SetStatus(status, !gamesSaved);
 	emit BenchmarkSetupReady();
@@ -1573,11 +1591,11 @@ bool ParamTestingWidget::SaveBenchmarkGamesPerMode(QString* error)
 	ModelBenchmarkSettingsLoadResult benchmarkSettings = LoadModelBenchmarkSettings(m_benchmarkSettingsPath);
 	std::string gamesError;
 	if (!benchmarkSettings.ok) {
-		for (const std::string& loadError : benchmarkSettings.errors)
-			gamesError += (gamesError.empty() ? "" : "; ") + loadError;
+		for (const RocketForge::JsonError& loadError : benchmarkSettings.errors)
+			gamesError += (gamesError.empty() ? "" : "; ") + loadError.ToString();
 	} else {
 		benchmarkSettings.value.maxGamesPerMode = m_benchmarkGamesSpin->value();
-		if (!GGL::JsonSaveToFile(benchmarkSettings.value, m_benchmarkSettingsPath, &gamesError) && gamesError.empty())
+		if (!RocketForge::JsonSaveToFile(benchmarkSettings.value, m_benchmarkSettingsPath, &gamesError) && gamesError.empty())
 			gamesError = "the benchmark setup file could not be written.";
 	}
 

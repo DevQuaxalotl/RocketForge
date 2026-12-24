@@ -57,11 +57,12 @@ namespace RocketForgeTraining {
 	bool DuplicatePreset(const std::string& agentName, const std::string& sourcePreset, const std::string& newPreset, std::string* error);
 
 	/**
-	 * Moves oldName's file to newName. Refuses "main" as oldName, and an invalid, "main", or existing newName.
+	 * Moves oldName's file to newName.
+	 * Refuses "main" as oldName, a preset that a run is using, and an invalid, "main", or existing newName.
 	 * Returns false and sets error on failure.
 	 */
 	bool RenamePreset(const std::string& agentName, const std::string& oldName, const std::string& newName, std::string* error);
 
-	/** Removes presetName's file. Refuses "main". Returns false and sets error on failure. */
+	/** Removes presetName's file. Refuses "main" and a preset that a run is using. Returns false and sets error on failure. */
 	bool DeletePreset(const std::string& agentName, const std::string& presetName, std::string* error);
 }

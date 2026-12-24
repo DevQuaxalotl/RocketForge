@@ -6,7 +6,7 @@
 
 namespace RocketForge {
 
-    /** A single lazily-computed value tagged with the tick it was produced for. **/
+    /** A single lazily-computed value tagged with the tick it was produced for. */
     template<typename T>
     struct CachedValue {
         T value = {};
@@ -14,14 +14,18 @@ namespace RocketForge {
 
         bool IsValid(uint64_t curTick) const { return computedTick == curTick; }
         void MarkComputed(uint64_t curTick) { computedTick = curTick; }
+
+        /** Makes the value stale on every tick; it keeps its storage. */
+        void Invalidate() { computedTick = UINT64_MAX; }
     };
 
     /**
      * Per-arena scratch space shared between rewards within a single frame.
      * Rewards/helpers fetch a typed slot by tag, then manage their own
      * compute/validity. Slots are allocated once on first use and reused for the
-     * arena's lifetime. Accessed via GameState::userInfo; owned by TrainingStage.
-     **/
+     * arena's lifetime, and hold nothing valid when an episode starts.
+     * Accessed via GameState::userInfo; owned by TrainingStage.
+     */
     class RewardCacheBase {
     public:
         virtual ~RewardCacheBase() = default;
@@ -31,7 +35,7 @@ namespace RocketForge {
          * Tag must define `using ValueType = ...`. The tag type identifies the
          * quantity, allowing two distinct quantities of the same ValueType to
          * coexist and letting different rewards share one slot.
-         **/
+         */
         template<typename Tag>
         CachedValue<typename Tag::ValueType>& GetSlot() {
             const std::type_index key(typeid(Tag));
@@ -43,11 +47,29 @@ namespace RocketForge {
             return static_cast<Slot<typename Tag::ValueType>*>(it->second.get())->cached;
         }
 
-    private:
-        struct SlotBase { virtual ~SlotBase() = default; };
+        /**
+         * Called on every arena reset, where the tick can stay the same while the state changes.
+         * A subclass with its own members clears them here and calls this one too.
+         */
+        virtual void Reset() {
+            for (auto& [tag, slot] : _slots)
+                slot->Invalidate();
+        }
 
-        template<typename T>
-        struct Slot : SlotBase { CachedValue<T> cached; };
+    private:
+        struct SlotBase {
+            virtual ~SlotBase() = default;
+
+            /** CachedValue::Invalidate on the slot's value. */
+            virtual void Invalidate() = 0;
+        };
+
+        template <typename T>
+        struct Slot : SlotBase {
+            CachedValue<T> cached;
+
+            void Invalidate() override { cached.Invalidate(); }
+        };
 
         std::unordered_map<std::type_index, std::unique_ptr<SlotBase>> _slots;
     };
@@ -58,7 +80,7 @@ namespace RocketForge {
      * requested player when no cache is present (RLBot live play, analysis tools).
      *
      * computeElem must be callable as: ValueType::value_type(const Player&, const GameState&)
-     **/
+     */
     template<typename Tag, typename ComputeElemFn>
     typename Tag::ValueType::value_type GetCachedPerPlayer(
         const RLGC::Player& player, const RLGC::GameState& state, ComputeElemFn&& computeElem)

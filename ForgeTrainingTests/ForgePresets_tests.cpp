@@ -1,13 +1,14 @@
 #include <gtest/gtest.h>
 
+#include "Storage/SettingsFileLock.h"
 #include "TestSupport.h"
 
 #include "Settings/ForgePresets.h"
 #include "Settings/ForgeSettings.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -34,7 +35,7 @@ namespace {
 		const fs::path modelsRoot = agentRoot / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(agentName, [agentName, modelsRoot] {
+		AgentRegistry::RegisterOrReplace(agentName, [agentName, modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = agentName;
 			agent->modelPath = modelsRoot;
@@ -78,7 +79,7 @@ namespace {
 
 	void SavePreset(const std::string& agentName, const std::string& presetName, const ForgeSettings& settings)
 	{
-		EXPECT_TRUE(GGL::JsonSaveToFile(settings, GetPresetSettingsPath(agentName, presetName)));
+		EXPECT_TRUE(RocketForge::JsonSaveToFile(settings, GetPresetSettingsPath(agentName, presetName)));
 	}
 
 	ForgeSettings LoadPreset(const std::string& agentName, const std::string& presetName)
@@ -355,4 +356,19 @@ TEST(ForgePresets, RenameMovesTheFile)
 	ASSERT_TRUE(DeletePreset(PRESET_AGENT, "new", &error)) << error;
 	EXPECT_FALSE(fs::exists(GetPresetSettingsPath(PRESET_AGENT, "new")));
 	EXPECT_FALSE(DeletePreset(PRESET_AGENT, "new", &error));
+}
+
+TEST(ForgePresets, APresetInUseIsNotRenamedOrDeleted) {
+	RegisterPresetAgent(PRESET_AGENT, "PresetInUse");
+	SavePreset(PRESET_AGENT, "running", MakeQueueWithProgress(PRESET_AGENT));
+	const SettingsFileLock run(GetPresetSettingsPath(PRESET_AGENT, "running"));
+
+	std::string error;
+	EXPECT_FALSE(RenamePreset(PRESET_AGENT, "running", "new", &error));
+	EXPECT_NE(error.find("in use by a training run"), std::string::npos) << error;
+
+	error.clear();
+	EXPECT_FALSE(DeletePreset(PRESET_AGENT, "running", &error));
+	EXPECT_FALSE(error.empty());
+	EXPECT_TRUE(fs::exists(GetPresetSettingsPath(PRESET_AGENT, "running")));
 }

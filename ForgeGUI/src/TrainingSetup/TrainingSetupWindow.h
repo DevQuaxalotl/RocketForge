@@ -4,8 +4,9 @@
 #include <QString>
 
 #include <TrainingSetup/TrainingSetupSnapshot.h>
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <TrainingSetup/SegmentVersioning.h>
 
+#include <optional>
 #include <vector>
 
 class QComboBox;
@@ -18,10 +19,14 @@ class RewardComparisonWidget;
  * Read-only window that presents a saved training setup snapshot.
  * It switches between the reward table view and the serialized
  * hyperparameter list for the selected segment.
- **/
+ */
 class TrainingSetupWindow : public QWidget
 {
 public:
+    /**
+     * Opens on snapshot. With a versionId it is that saved segment's setup;
+     * without one it is a stage as its code sets it up, which stays selectable above the saved segments.
+     */
     explicit TrainingSetupWindow(const RocketForge::TrainingSetupSnapshot& snapshot,
                                  const QString& versionId,
                                  const QString& checkpointPath,
@@ -30,6 +35,8 @@ public:
                                  QWidget* parent = nullptr);
 
 private:
+    friend class TrainingDashboardTests;
+
     void OnModeChanged(int index);
     void OnAgentChanged(const QString& agentName);
     void OnBuildChanged(const QString& buildName);
@@ -37,20 +44,27 @@ private:
     void PopulateAgentSelector();
     void RefreshBuildSelector(const QString& preferredBuildName = {});
     void RefreshSegmentSelector(const QString& preferredSegmentId = {});
-    bool LoadSelectedSnapshot();
-    bool LoadCurrentStageSnapshot();
+    void LoadSelectedSnapshot();
+    void ShowStageDefaults();
+
+    /** Empties the pages, when there is no saved setup to show. */
+    void ShowNoSnapshot();
     void RebuildPages();
     void UpdateTitleLabels();
     void BuildHyperparameterTable();
 
     RocketForge::TrainingSetupSnapshot m_snapshot;
+
+    /** The stage the window was opened on, when that wasn't a saved segment. */
+    std::optional<RocketForge::TrainingSetupSnapshot> m_stageDefaults;
+
     QString m_agentName;
     QString m_buildName;
     QString m_versionId;
     QString m_checkpointPath;
     QString m_versionPath;
     bool m_updatingSelectors = false;
-    std::vector<GGL::SegmentVersionSummary> m_segments;
+    std::vector<RocketForge::SegmentVersionSummary> m_segments;
 
     QLabel* m_titleLabel = nullptr;
     QLabel* m_savedAtLabel = nullptr;

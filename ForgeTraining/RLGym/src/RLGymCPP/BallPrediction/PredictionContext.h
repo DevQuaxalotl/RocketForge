@@ -16,7 +16,7 @@ namespace RLGC::BallPrediction {
 
 		virtual RocketSim::EngineId Engine() const = 0;
 
-		/** Ball state `seconds` after `ball`, seen at arena tick `tick`; reuses its buffer while the ball follows the prediction. **/
+		/** Ball state `seconds` after `ball`, seen at arena tick `tick`; reuses its buffer while the ball follows the prediction. */
 		virtual RocketSim::BallState Predict(const RocketSim::BallState& ball, uint64_t tick, float seconds) = 0;
 	};
 

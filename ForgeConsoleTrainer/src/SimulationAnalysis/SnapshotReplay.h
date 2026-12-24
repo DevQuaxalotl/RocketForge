@@ -9,7 +9,7 @@
 
 namespace RocketForge::SimulationAnalysis
 {
-	/** Serializes the observation GameState, including its arena's engine, into the trace snapshot column. Throws for a state with no arena. **/
+	/** Serializes the observation GameState, including its arena's engine, into the trace snapshot column. Throws for a state with no arena. */
 	std::string SerializeGameStateSnapshot(const RLGC::GameState& state);
 	/**
 	 * Parses one trace snapshot and writes the engine it was recorded on to `engineOut`.
@@ -29,13 +29,13 @@ namespace RocketForge::SimulationAnalysis
 		int snapshotBotIndex,
 		int64_t snapshotCarId,
 		std::optional<RocketSim::EngineId> fallbackEngine);
-	/** Loads per-tick controls from an RLBot trace CSV for deterministic physics replay. **/
+	/** Loads per-tick controls from an RLBot trace CSV for deterministic physics replay. */
 	ControlReplayTrace LoadControlReplayTrace(
 		const std::filesystem::path& csvPath,
 		uint32_t tracedCarId,
 		int startTick,
 		int maxTicks);
-	/** Builds an arena from a replay snapshot and returns the traced car by output pointer. **/
+	/** Builds an arena from a replay snapshot and returns the traced car by output pointer. */
 	std::unique_ptr<RocketSim::Arena> BuildArenaFromSnapshot(
 		const SnapshotReplaySeed& seed,
 		const RocketSim::CarConfig& carConfig,

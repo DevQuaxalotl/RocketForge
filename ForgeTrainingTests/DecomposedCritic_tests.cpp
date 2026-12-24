@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
-#include <GigaLearnCPP/PPO/DecomposedCritic.h>
+#include <RocketForgeLearner/AlgorithmValidation.h>
+#include <RocketForgeLearner/Critic/DecomposedCritic.h>
 
 #include <cmath>
 #include <memory>
@@ -8,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-using namespace GGL;
+using namespace RocketForge;
 
 namespace {
 	template <typename Fn>
@@ -27,65 +28,67 @@ namespace {
 		ModelConfig config(partialConfig);
 		config.numInputs = numInputs;
 		config.numOutputs = numHeads;
-		return std::make_unique<Model>("critic", config, torch::Device(torch::kCPU));
+		return std::make_unique<Model>(RocketForge::CRITIC_MODEL_NAME, config, torch::Device(torch::kCPU));
 	}
 
-	LearnerConfig MakeDecomposedConfig() {
-		LearnerConfig config = {};
-		config.ppo.decomposedCritic.enabled = true;
-		config.ppo.normalizeAdvantages = true;
+	RocketForge::LearnerConfig MakeDecomposedConfig() {
+		RocketForge::LearnerConfig config = {};
+		config.critic.decomposed.enabled = true;
+		config.policyUpdate.normalizeAdvantages = true;
 		return config;
 	}
 }
 
-TEST(DecomposedCritic, ValidateAcceptsSupportedConfig) {
-	LearnerConfig off = {};
-	off.algorithm = LearnerAlgorithm::PPG;
+TEST(DecomposedCritic, ValidationAcceptsSupportedConfig) {
+	RocketForge::LearnerConfig off = {};
+	off.UsePPG();
 
-	ASSERT_FALSE(Throws([&] { ValidateDecomposedCriticConfig(off); }));
-	ASSERT_FALSE(Throws([&] { ValidateDecomposedCriticConfig(MakeDecomposedConfig()); }));
+	ASSERT_EQ(StageAlgorithmValidationError(off), nullptr);
+	ASSERT_EQ(StageAlgorithmValidationError(MakeDecomposedConfig()), nullptr);
 }
 
-TEST(DecomposedCritic, ValidateRejectsUnsupportedConfig) {
+TEST(DecomposedCritic, ValidationRejectsUnsupportedConfig) {
 	struct Case {
 		const char* label;
-		void (*mutate)(LearnerConfig&);
+		void (*mutate)(RocketForge::LearnerConfig&);
 	};
 
 	const Case cases[] = {
-		{ "PPG", [](LearnerConfig& config) { config.algorithm = LearnerAlgorithm::PPG; } },
-		{ "zero sigma floor", [](LearnerConfig& config) { config.ppo.decomposedCritic.popArtSigmaFloor = 0.f; } },
-		{ "zero beta", [](LearnerConfig& config) { config.ppo.decomposedCritic.popArtBeta = 0.f; } },
-		{ "beta above one", [](LearnerConfig& config) { config.ppo.decomposedCritic.popArtBeta = 1.5f; } },
-		{ "advantage normalization off", [](LearnerConfig& config) { config.ppo.normalizeAdvantages = false; } },
+		{ "PPG", [](RocketForge::LearnerConfig& config) { config.UsePPG(); } },
+		{ "zero sigma floor", [](RocketForge::LearnerConfig& config) { config.critic.decomposed.popArtSigmaFloor = 0.f; } },
+		{ "zero beta", [](RocketForge::LearnerConfig& config) { config.critic.decomposed.popArtBeta = 0.f; } },
+		{ "beta above one", [](RocketForge::LearnerConfig& config) { config.critic.decomposed.popArtBeta = 1.5f; } },
+		{ "advantage normalization off", [](RocketForge::LearnerConfig& config) { config.policyUpdate.normalizeAdvantages = false; } },
 	};
 
 	for (const Case& testCase : cases) {
 		SCOPED_TRACE(testCase.label);
-		LearnerConfig config = MakeDecomposedConfig();
+		RocketForge::LearnerConfig config = MakeDecomposedConfig();
 		testCase.mutate(config);
 
-		ASSERT_TRUE(Throws([&] { ValidateDecomposedCriticConfig(config); }));
+		ASSERT_NE(StageAlgorithmValidationError(config), nullptr);
 	}
 }
 
 TEST(DecomposedCritic, ApplyPopArtUpdatePreservesRawOutputsAndMarksHalfCopyStale) {
 	torch::manual_seed(3);
 	std::unique_ptr<Model> critic = MakeTestCritic(4, 2);
+	std::unique_ptr<Model> twin = MakeTestCritic(4, 2);
 	PopArtStats stats({ "A", "B" }, 0.3f, 0.01f);
 	torch::Tensor presence = torch::ones({ 32, 2 });
 	torch::Tensor inputs = torch::randn({ 10, 4 });
-	ApplyPopArtUpdate(stats, *critic, torch::randn({ 32, 2 }) * 2.f, presence);
+	const std::vector<Model*> critics = { critic.get(), twin.get() };
+	ApplyPopArtUpdate(stats, critics, torch::randn({ 32, 2 }) * 2.f, presence);
 
-	torch::Tensor before = stats.Denormalize(critic->Forward(inputs, false)).detach();
-	critic->_seqHalfOutdated = false;
+	torch::Tensor before = stats.Denormalize(critic->Forward(inputs)).detach();
+	torch::Tensor twinBefore = stats.Denormalize(twin->Forward(inputs)).detach();
 	torch::Tensor headTargets = torch::randn({ 32, 2 }) * 50.f + 10.f;
-	torch::Tensor normalizedTargets = ApplyPopArtUpdate(stats, *critic, headTargets, presence);
-	torch::Tensor after = stats.Denormalize(critic->Forward(inputs, false)).detach();
+	torch::Tensor normalizedTargets = ApplyPopArtUpdate(stats, critics, headTargets, presence);
+	torch::Tensor after = stats.Denormalize(critic->Forward(inputs)).detach();
 
 	const float scale = before.abs().max().item<float>() + 1.f;
 	ASSERT_TRUE((after - before).abs().max().item<float>() <= 1e-4f * scale);
-	ASSERT_TRUE(critic->_seqHalfOutdated);
+	ASSERT_TRUE(torch::allclose(stats.Denormalize(twin->Forward(inputs)), twinBefore, 1e-4, 1e-4));
 	ASSERT_TRUE((stats.Denormalize(normalizedTargets) - headTargets).abs().max().item<float>() < 1e-3f);
 }
 

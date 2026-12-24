@@ -60,6 +60,9 @@ public:
 	/** Another run (training, benchmark, debug, sync) holds the machine, so Run is disabled; editing stays allowed. */
 	void SetExternalRunActive(bool active);
 
+	/** A running model benchmark keeps its own setup, so Set Up Benchmark is disabled meanwhile. */
+	void SetBenchmarkRunning(bool running);
+
 	/** Switch to the training agent unless a run holds the selection. */
 	void FollowTrainingAgent(const QString& agentName);
 	void SetColorsEnabled(bool enabled);
@@ -242,6 +245,7 @@ private:
 	/** The running preset's build folder once its run in this process holds the writer lock; empty otherwise. */
 	std::filesystem::path m_runningBuildRoot;
 	bool m_externalRunActive = false;
+	bool m_benchmarkRunning = false;
 	QStringList m_validationErrors;
 	std::filesystem::path m_benchmarkSettingsPath;
 };

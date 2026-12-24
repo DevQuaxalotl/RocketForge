@@ -4,6 +4,11 @@
 
 #include "Storage/ImportedModelStorage.h"
 
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+
+#include <nlohmann/json.hpp>
+
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -118,6 +123,86 @@ TEST(ImportSourceInspection, RunFolderUsesNewestCheckpointWithTrainingState)
 	ASSERT_TRUE(inspection.files.MissingTrainingFiles().empty());
 }
 
+TEST(ImportSourceInspection, TwinCheckpointRequiresBothWeightsAndOptimizersForFullResume)
+{
+	TempFolder temp{ RocketForgeTests::TestTempDir() };
+	for (const char* name : { "POLICY.lt", "POLICY_OPTIM.lt", "CRITIC.lt", "CRITIC_OPTIM.lt" })
+		Touch(temp.path / name);
+	std::ofstream(temp.path / "RUNNING_STATS.json") << R"({"twin_critics":true})";
+
+	ASSERT_EQ(InspectImportSource(temp.path).files.MissingTrainingFiles(), (std::vector<std::string>{ "CRITIC2.lt", "CRITIC2_OPTIM.lt" }));
+	Touch(temp.path / "CRITIC2.lt");
+	ASSERT_EQ(InspectImportSource(temp.path).files.MissingTrainingFiles(), (std::vector<std::string>{ "CRITIC2_OPTIM.lt" }));
+	fs::create_directory(temp.path / "CRITIC2_OPTIM.lt");
+	ASSERT_FALSE(InspectImportSource(temp.path).files.CanResumeTraining());
+	fs::remove(temp.path / "CRITIC2_OPTIM.lt");
+	Touch(temp.path / "CRITIC2_OPTIM.lt");
+	auto inspection = InspectImportSource(temp.path);
+	ASSERT_TRUE(inspection.files.MissingTrainingFiles().empty());
+	ASSERT_TRUE(std::count(inspection.filesToCopy.begin(), inspection.filesToCopy.end(), "CRITIC2.lt"));
+	ASSERT_TRUE(std::count(inspection.filesToCopy.begin(), inspection.filesToCopy.end(), "CRITIC2_OPTIM.lt"));
+}
+
+TEST(ImportSourceInspection, ACriticTrunkNeedsItsFilesWithOrWithoutAGoalCritic) {
+	TempFolder temp{RocketForgeTests::TestTempDir()};
+	for (const char* name : {"POLICY.lt", "POLICY_OPTIM.lt", "CRITIC.lt", "CRITIC_OPTIM.lt"})
+		Touch(temp.path / name);
+	const auto missing = [&](const char* stats) {
+		std::ofstream(temp.path / "RUNNING_STATS.json") << stats;
+		return InspectImportSource(temp.path).files.MissingTrainingFiles();
+	};
+	const std::vector<std::string> trunkFiles{"CRITIC_TRUNK.lt", "CRITIC_TRUNK_OPTIM.lt"};
+
+	EXPECT_TRUE(missing(R"({"goal_critic":false})").empty());
+	EXPECT_EQ(missing(R"({"goal_critic":false,"critic_trunk":true})"), trunkFiles);
+
+	for (const std::string& name : trunkFiles)
+		Touch(temp.path / name);
+	EXPECT_TRUE(missing(R"({"goal_critic":false,"critic_trunk":true})").empty());
+
+	// A goal critic's record from before the trunk had its own flag still needs the trunk's files.
+	for (const std::string& name : trunkFiles)
+		fs::remove(temp.path / name);
+	EXPECT_EQ(
+		missing(R"({"goal_critic":true})"),
+		(std::vector<std::string>{"GOAL_CRITIC.lt", "CRITIC_TRUNK.lt", "GOAL_CRITIC_OPTIM.lt", "CRITIC_TRUNK_OPTIM.lt"})
+	);
+}
+
+TEST(ImportSourceInspection, ThreeNetworkCheckpointNeedsEveryNetworksFiles)
+{
+	TempFolder temp{ RocketForgeTests::TestTempDir() };
+	for (const char* name : { "POLICY.lt", "POLICY_OPTIM.lt", "CRITIC.lt", "CRITIC_OPTIM.lt", "CRITIC2.lt", "CRITIC2_OPTIM.lt" })
+		Touch(temp.path / name);
+	std::ofstream(temp.path / "RUNNING_STATS.json") << R"({"critic_networks":3,"twin_critics":true})";
+
+	ASSERT_EQ(InspectImportSource(temp.path).files.MissingTrainingFiles(), (std::vector<std::string>{ "CRITIC3.lt", "CRITIC3_OPTIM.lt" }));
+	Touch(temp.path / "CRITIC3.lt");
+	Touch(temp.path / "CRITIC3_OPTIM.lt");
+	const auto inspection = InspectImportSource(temp.path);
+	ASSERT_TRUE(inspection.files.MissingTrainingFiles().empty());
+	ASSERT_EQ(inspection.files.criticNetworks, 3);
+	ASSERT_TRUE(std::count(inspection.filesToCopy.begin(), inspection.filesToCopy.end(), "CRITIC3.lt"));
+	ASSERT_TRUE(std::count(inspection.filesToCopy.begin(), inspection.filesToCopy.end(), "CRITIC3_OPTIM.lt"));
+}
+
+TEST(ImportSourceInspection, TransferResumeUsesItsOwnOptimizerAndIgnoresInactiveTwinFiles)
+{
+	TempFolder temp{ RocketForgeTests::TestTempDir() };
+	for (const char* name : { "POLICY.lt", "TRANSFER_ADAM.lt", "CRITIC.lt", "CRITIC2_OPTIM.lt" })
+		Touch(temp.path / name);
+	std::ofstream(temp.path / "RUNNING_STATS.json") << R"({"twin_critics":true})";
+	ASSERT_FALSE(InspectImportSource(temp.path).files.CanResumeTraining());
+	Touch(temp.path / "CRITIC2.lt");
+	ASSERT_TRUE(InspectImportSource(temp.path).files.CanResumeTraining());
+
+	std::ofstream(temp.path / "RUNNING_STATS.json") << R"({"twin_critics":false})";
+	const auto inspection = InspectImportSource(temp.path);
+	ASSERT_TRUE(inspection.files.CanResumeTraining());
+	ASSERT_EQ(std::count(inspection.filesToCopy.begin(), inspection.filesToCopy.end(), "CRITIC2.lt"), 0);
+	ASSERT_EQ(std::count(inspection.filesToCopy.begin(), inspection.filesToCopy.end(), "CRITIC2_OPTIM.lt"), 0);
+}
+
 TEST(ImportSourceInspection, SegmentFolderResolvesCheckpointAndReadsSegment)
 {
 	TempFolder temp{ RocketForgeTests::TestTempDir() };
@@ -130,7 +215,7 @@ TEST(ImportSourceInspection, SegmentFolderResolvesCheckpointAndReadsSegment)
 	segment.stageName = "ball-chase";
 
 	nlohmann::json segmentJson;
-	GGL::JsonSave(segment, segmentJson);
+	RocketForge::JsonSave(segment, segmentJson);
 	fs::create_directories(segmentRoot);
 	std::ofstream(segmentRoot / "segment.json") << segmentJson.dump();
 	Touch(segmentRoot / "checkpoints" / "500" / "POLICY.lt");
@@ -236,34 +321,6 @@ TEST(ImportedModelStorage, SaveLoadRoundTripsSourcePathAndImportedAt)
 	fs::remove_all(root);
 }
 
-TEST(ImportedModelStorage, ExplicitNullSourcePathAndImportedAtLoadAsEmpty)
-{
-	fs::path root = TempImportedModelStorageRoot("null_tolerant");
-	fs::create_directories(root);
-
-	// Some existing files on disk carry explicit JSON null for these two keys rather than
-	// omitting them or writing an empty string; loading must tolerate that (clearing the
-	// field to "") without throwing.
-	std::ofstream fOut(root / IMPORTED_MODEL_METADATA_FILE_NAME);
-	fOut << R"({
-		"folder_name": "null-import",
-		"display_name": "Null Import",
-		"target_agent": "example-agent",
-		"source_path": null,
-		"imported_at": null
-	})";
-	fOut.close();
-
-	std::optional<ImportedModelMetadata> loaded = LoadImportedModelMetadata(root);
-
-	ASSERT_TRUE(loaded.has_value());
-	ASSERT_EQ(loaded->sourcePath, std::string(""));
-	ASSERT_EQ(loaded->importedAt, std::string(""));
-	ASSERT_EQ(loaded->folderName, std::string("null-import"));
-
-	fs::remove_all(root);
-}
-
 TEST(ImportedModelStorage, SaveAlwaysWritesPlainStringsNeverNull)
 {
 	fs::path root = TempImportedModelStorageRoot("save_never_null");
@@ -288,4 +345,91 @@ TEST(ImportedModelStorage, SaveAlwaysWritesPlainStringsNeverNull)
 	ASSERT_TRUE(j["imported_at"].is_string());
 
 	fs::remove_all(root);
+}
+
+TEST(ImportedModelStorage, DefaultReferenceMmrRoundTripsAndIsLeftOutWhenEmpty) {
+	fs::path root = TempImportedModelStorageRoot("default_reference_mmr");
+
+	ImportedModelMetadata metadata = {};
+	metadata.folderName = "reference";
+	metadata.defaultReferenceMmr = {{"1v1", 827.f}, {"3v3", 1187.f}};
+	SaveImportedModelMetadata(root, metadata);
+
+	std::optional<ImportedModelMetadata> loaded = LoadImportedModelMetadata(root);
+	ASSERT_TRUE(loaded.has_value());
+	ASSERT_EQ(loaded->defaultReferenceMmr.size(), size_t(2));
+	ASSERT_NEAR(loaded->defaultReferenceMmr.at("1v1"), 827.f, 1e-3f);
+	ASSERT_NEAR(loaded->defaultReferenceMmr.at("3v3"), 1187.f, 1e-3f);
+
+	metadata.defaultReferenceMmr.clear();
+	SaveImportedModelMetadata(root, metadata);
+
+	std::ifstream fIn(root / IMPORTED_MODEL_METADATA_FILE_NAME);
+	nlohmann::json j = nlohmann::json::parse(fIn);
+	fIn.close();
+
+	ASSERT_FALSE(j.contains("default_reference_mmr"));
+
+	fs::remove_all(root);
+}
+
+TEST(ImportedModelStorage, AnOlderSegmentCheckpointConvertsAsItArrives) {
+	const fs::path root = RocketForgeTests::TestTempDir();
+	const std::string agentName = "import-conversion-test-agent";
+	const fs::path targetModels = root / "Target" / "Models";
+	AgentRegistry::RegisterOrReplace(agentName, [agentName, targetModels]() {
+		auto agent = std::make_unique<Agent>();
+		agent->agentName = agentName;
+		agent->modelPath = targetModels;
+		return agent;
+	});
+
+	// A segment from before the converter: its setup sits only at the segment root, with an agent-wide activation.
+	const fs::path oldModels = root / "Old" / "Models";
+	fs::create_directories(oldModels);
+	std::ofstream(oldModels / "builds.json") << R"({"builds": []})";
+	const fs::path segment = oldModels / "Main" / "segments" / "v1.00_stage";
+	Touch(segment / "checkpoints" / "100" / "POLICY.lt");
+	std::ofstream(segment / "checkpoints" / "100" / "RUNNING_STATS.json") << R"({"total_timesteps": 100})";
+
+	nlohmann::json agentSetup = RocketForge::AgentSetupSnapshotToJson(RocketForge::AgentSetupSnapshot{});
+	agentSetup.erase("default_activation");
+	agentSetup["obs_builder"] = "AdvancedObs";
+	agentSetup["action_parser"] = "DefaultAction";
+	const nlohmann::json trainingSetup =
+		{{"agent", agentName}, {"engine_version", 2}, {"agent_setup", agentSetup}, {"hyperparameters", nlohmann::json::array()}};
+	std::ofstream(segment / "training_setup.json") << trainingSetup.dump(2);
+
+	ImportedModelImportConfig config = {};
+	config.targetAgentName = agentName;
+	config.sourceFolder = segment;
+	config.folderName = "old-segment";
+	const ImportedModelImportResult result = ImportExternalModel(config);
+
+	EXPECT_FALSE(fs::exists(result.importedModelRoot / "training_setup.json"));
+	const auto setup = RocketForge::LoadModelAgentSetup(result.importedModelRoot / "agent_setup.json");
+	ASSERT_TRUE(setup.has_value());
+	EXPECT_EQ(setup->activationType, RocketForge::ModelActivationType::RELU);
+}
+
+TEST(ImportSourceInspection, ExpectsTheActionEncodersThatReachCouplingSaved) {
+	const auto folder = RocketForgeTests::TestTempDir("import-reach-coupling");
+	const auto writeState = [&](bool coupled) {
+		const nlohmann::json state = {{"schema_version", 1}, {"enabled", true}, {"car_state_head", false}, {"encoder_coupling", coupled}};
+		std::ofstream(folder / "REACH_STATE.json") << state.dump();
+	};
+	const auto writeModel = [&](const std::string& name) { std::ofstream(folder / name) << "weights"; };
+
+	for (const char* name : {"REACH_PSI_CAR", "REACH_PSI_BALL", "REACH_PHI_POLICY", "REACH_PHI_CRITIC"}) {
+		writeModel(std::string(name) + ".lt");
+		writeModel(std::string(name) + "_OPTIM.lt");
+	}
+
+	const bool transfer = false;
+	writeState(true);
+	EXPECT_TRUE(RocketForgeTraining::ImportedModelStorageInternal::MissingReachabilityFiles(folder, transfer).empty());
+
+	writeState(false);
+	const std::vector<std::string> uncoupledMissing = {"REACH_PHI.lt", "REACH_PHI_OPTIM.lt"};
+	EXPECT_EQ(RocketForgeTraining::ImportedModelStorageInternal::MissingReachabilityFiles(folder, transfer), uncoupledMissing);
 }

@@ -4,10 +4,15 @@
 #include "Commands/Commands.h"
 #include "Commands/TrainCommand.h"
 #include "ParamTesting/ParamTestExpansion.h"
+#include "Settings/MachineSettings.h"
 #include "Storage/BuildStorage.h"
 #include "TestSupport.h"
 
+#include <RocketForgeInference/Core/JsonArchive.h>
+
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -183,18 +188,29 @@ TEST(TrainCommand, QueueRunKeepsOverridesOutOfPersistedGlobals)
 {
 	ForgeSettings loaded = MakeLoadedSettings();
 	loaded.globals.metricsEnabled = true;
-	loaded.globals.performanceCoresOnly = false;
 
-	const TrainRequest request = BuildTrainRequest(ParseTrainArgs({ "--no-metrics", "--performance-cores" }), loaded, SETTINGS_PATH);
+	const TrainRequest request = BuildTrainRequest(ParseTrainArgs({"--no-metrics"}), loaded, SETTINGS_PATH);
 
 	EXPECT_FALSE(request.settings.globals.metricsEnabled);
-	EXPECT_TRUE(request.settings.globals.performanceCoresOnly);
 	EXPECT_EQ(request.settings.stages.size(), loaded.stages.size());
 	EXPECT_EQ(request.persistence.settingsPath, SETTINGS_PATH);
 	ASSERT_TRUE(request.persistence.persistedGlobals.has_value());
 	EXPECT_TRUE(request.persistence.persistedGlobals->metricsEnabled);
-	EXPECT_FALSE(request.persistence.persistedGlobals->performanceCoresOnly);
 	EXPECT_FALSE(request.preview);
+}
+
+TEST(TrainCommand, DeletesNewerFilesOnlyWhenAsked) {
+	const std::vector<std::pair<std::vector<std::string>, bool>> cases = {
+		{{}, false},
+		{{"--delete-newer"}, true},
+		{{"--stage", "s", "--delete-newer"}, true},
+	};
+
+	for (const auto& [arguments, expected] : cases) {
+		SCOPED_TRACE(testing::PrintToString(arguments));
+		const TrainRequest request = BuildTrainRequest(ParseTrainArgs(arguments), MakeLoadedSettings(), SETTINGS_PATH);
+		EXPECT_EQ(request.settings.globals.deleteUnusedPolicies, expected);
+	}
 }
 
 TEST(TrainCommand, AdHocStageNeverPersists)
@@ -241,6 +257,16 @@ TEST(TrainCommand, AdHocStageNeverPersists)
 	}
 }
 
+TEST(TrainCommand, OneOffTransferUsesItsOwnTeacherAndUnlimitedTarget) {
+	const auto request = BuildTrainRequest(ParseTrainArgs({ "--stage", "s", "--teacher-agent", "teacher", "--teacher-checkpoint", "saved/100" }),
+		MakeLoadedSettings(), SETTINGS_PATH);
+	const auto& stage = request.settings.stages.at(0);
+	ASSERT_TRUE(stage.transfer);
+	EXPECT_EQ(stage.transfer->teacherAgent, "teacher");
+	EXPECT_EQ(stage.transfer->teacherCheckpoint, "saved/100");
+	EXPECT_EQ(stage.EffectiveTarget(), UINT64_MAX);
+}
+
 TEST(TrainCommand, RejectsBootstrapFlagsWithoutStage)
 {
 	const std::vector<std::vector<std::string>> cases = {
@@ -249,6 +275,9 @@ TEST(TrainCommand, RejectsBootstrapFlagsWithoutStage)
 		{ "--keep-run-id" },
 		{ "--stage", "s", "--new", "--from-stage", "t" },
 		{ "--stage", "s", "--keep-run-id" },
+		{ "--stage", "s", "--teacher-agent", "teacher" },
+		{ "--stage", "s", "--teacher-checkpoint", "saved/100" },
+		{ "--teacher-agent", "teacher", "--teacher-checkpoint", "saved/100" },
 	};
 
 	const ForgeSettings loaded = MakeLoadedSettings();
@@ -268,7 +297,7 @@ TEST(TrainCommand, MissingNamedSettingsFileIsAUsageError)
 	const std::vector<std::vector<std::string>> cases = {
 		{ "--file", missing.string() },
 		{ "--file", missing.string(), "--preview" },
-		{ "--file", missing.string(), "--stage", "example-ball-chase" },
+		{ "--file", missing.string(), "--stage", "example-basic-score" },
 	};
 
 	for (const std::vector<std::string>& arguments : cases) {
@@ -347,12 +376,9 @@ TEST(TrainCommand, AdHocRequestsPlanToTheirSegments)
 	}
 }
 
-TEST(TrainCommand, PruneSourceAndPreviewFlowIntoTheRequest)
-{
-	const TrainRequest request =
-		BuildTrainRequest(ParseTrainArgs({ "--prune-source", "--preview" }), MakeLoadedSettings(), SETTINGS_PATH);
+TEST(TrainCommand, PreviewFlowsIntoTheRequest) {
+	const TrainRequest request = BuildTrainRequest(ParseTrainArgs({"--preview"}), MakeLoadedSettings(), SETTINGS_PATH);
 
-	EXPECT_TRUE(request.settings.globals.pruneSourceCheckpoints);
 	EXPECT_TRUE(request.preview);
 }
 
@@ -396,4 +422,137 @@ TEST(TrainCommand, FormatsEachPlanKind)
 		"3. aerials  new v1.4 from kickoff v1.3\n"
 		"4. done-stage  skip: already reached its target\n"
 		"5. one-off  continue v1.3 (12.0M / no limit)\n");
+}
+
+namespace {
+	StageParameterOverride TrainingSetting(const char* name, const char* value) {
+		StageParameterOverride override;
+		override.group = "Training";
+		override.name = name;
+		override.value = value;
+		return override;
+	}
+
+	std::filesystem::path WriteMachineFile(const std::vector<StageParameterOverride>& overrides) {
+		const std::filesystem::path path = RocketForgeTests::TestTempDir("machine") / "forge_machine_settings.json";
+		MachineSettings settings;
+		settings.executionOverrides = overrides;
+		EXPECT_TRUE(SaveMachineSettings(path, settings, nullptr));
+		return path;
+	}
+
+	const StageParameterOverride* FindResolved(const std::vector<ResolvedExecutionOverride>& resolved, const std::string& name) {
+		for (const ResolvedExecutionOverride& entry : resolved) {
+			if (entry.override.name == name)
+				return &entry.override;
+		}
+		return nullptr;
+	}
+
+	/** The CliUsageError message ResolveExecutionOverrides throws, or empty when it doesn't throw. */
+	std::string ExecUsageError(const std::vector<std::string>& arguments, const std::filesystem::path& machineFile) {
+		try {
+			ResolveExecutionOverrides(ParseTrainArgs(arguments), machineFile);
+		} catch (const CliUsageError& error) {
+			return error.what();
+		}
+		return {};
+	}
+}
+
+TEST(TrainExecOverrides, LaunchItemsLayerOverTheMachineFile) {
+	const std::filesystem::path machineFile =
+		WriteMachineFile({TrainingSetting("Micro Batch Size", "50000"), TrainingSetting("Training CUDA Graphs", "false")});
+
+	const std::vector<ResolvedExecutionOverride> resolved =
+		ResolveExecutionOverrides(ParseTrainArgs({"--exec", "Training/Micro Batch Size=100000"}), machineFile);
+
+	ASSERT_EQ(resolved.size(), size_t(2));
+	ASSERT_NE(FindResolved(resolved, "Micro Batch Size"), nullptr);
+	EXPECT_EQ(FindResolved(resolved, "Micro Batch Size")->value, "100000");
+	ASSERT_NE(FindResolved(resolved, "Training CUDA Graphs"), nullptr);
+	EXPECT_EQ(FindResolved(resolved, "Training CUDA Graphs")->value, "false");
+	EXPECT_EQ(resolved[0].source, "forge_machine_settings.json");
+	EXPECT_EQ(resolved[1].source, "--exec");
+}
+
+TEST(TrainExecOverrides, ExecSetsPerformanceCoresOnlyOverTheMachineFile) {
+	const std::filesystem::path machineFile =
+		WriteMachineFile({{.group = "Environment", .name = "Performance Cores Only", .value = "true"}});
+
+	const std::vector<ResolvedExecutionOverride> resolved =
+		ResolveExecutionOverrides(ParseTrainArgs({"--exec", "Environment/Performance Cores Only=false"}), machineFile);
+
+	ASSERT_EQ(resolved.size(), size_t(1));
+	EXPECT_EQ(resolved[0].override.value, "false");
+	EXPECT_EQ(resolved[0].source, "--exec");
+}
+
+TEST(TrainExecOverrides, ExecSetsCollectionThreadsOverTheMachineFile) {
+	const std::filesystem::path machineFile = WriteMachineFile({{.group = "Environment", .name = "Collection Threads", .value = "14"}});
+
+	const std::vector<ResolvedExecutionOverride> resolved =
+		ResolveExecutionOverrides(ParseTrainArgs({"--exec", "Environment/Collection Threads=1"}), machineFile);
+
+	ASSERT_EQ(resolved.size(), size_t(1));
+	EXPECT_EQ(resolved[0].override.value, "1");
+	EXPECT_EQ(resolved[0].source, "--exec");
+}
+
+TEST(TrainExecOverrides, NoMachineFileAndNoExecResolvesNothing) {
+	const std::filesystem::path missing = RocketForgeTests::TestTempDir() / "forge_machine_settings.json";
+
+	EXPECT_TRUE(ResolveExecutionOverrides(ParseTrainArgs({}), missing).empty());
+}
+
+TEST(TrainExecOverrides, ExecFileIsReadLikeTheMachineFile) {
+	const std::filesystem::path machineFile = WriteMachineFile({TrainingSetting("Micro Batch Size", "50000")});
+	const std::filesystem::path execFile = WriteMachineFile({TrainingSetting("Micro Batch Size", "25000")});
+	std::filesystem::rename(execFile, execFile.parent_path() / "launch.json");
+
+	const std::vector<ResolvedExecutionOverride> resolved =
+		ResolveExecutionOverrides(ParseTrainArgs({"--exec", (execFile.parent_path() / "launch.json").string()}), machineFile);
+
+	ASSERT_EQ(resolved.size(), size_t(1));
+	EXPECT_EQ(resolved[0].override.value, "25000");
+	EXPECT_EQ(resolved[0].source, "--exec");
+}
+
+TEST(TrainExecOverrides, IdentitySettingIsAUsageError) {
+	const std::string error = ExecUsageError({"--exec", "Training/Batch Size=1"}, WriteMachineFile({}));
+
+	EXPECT_NE(error.find("Batch Size"), std::string::npos) << error;
+}
+
+TEST(TrainExecOverrides, RewardItemIsAUsageError) {
+	const std::string error = ExecUsageError({"--exec", "reward:Goal=2"}, WriteMachineFile({}));
+
+	EXPECT_NE(error.find("Goal"), std::string::npos) << error;
+}
+
+TEST(TrainExecOverrides, MissingJsonPathIsAUsageError) {
+	const std::string error = ExecUsageError({"--exec", "missing.json"}, WriteMachineFile({}));
+
+	EXPECT_NE(error.find("missing.json"), std::string::npos) << error;
+}
+
+TEST(TrainExecOverrides, InvalidMachineFileIsAUsageError) {
+	const std::filesystem::path machineFile = WriteMachineFile({TrainingSetting("Batch Size", "1")});
+
+	const std::string error = ExecUsageError({}, machineFile);
+
+	EXPECT_NE(error.find(machineFile.string()), std::string::npos) << error;
+	EXPECT_NE(error.find("Batch Size"), std::string::npos) << error;
+}
+
+TEST(TrainExecOverrides, NothingIsWrittenBack) {
+	ForgeSettings settings = MakeLoadedSettings();
+	settings.globals.executionOverrides = {TrainingSetting("Micro Batch Size", "50000")};
+	const std::filesystem::path path = RocketForgeTests::TestTempDir() / "forge_settings.json";
+
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(settings, path));
+	std::ifstream saved(path);
+	const std::string text((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+
+	EXPECT_EQ(text.find("Micro Batch Size"), std::string::npos);
 }

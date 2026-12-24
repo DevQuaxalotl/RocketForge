@@ -4,6 +4,23 @@
 
 namespace ForgeDebug {
 
+	namespace {
+		// The largest size the reward can reach in either direction. A penalty's peak is its lowest value.
+		float PeakWeightedMagnitude(const RewardDebugData& reward) {
+			const float largest = std::max(std::abs(reward.declaredRange.minValue), std::abs(reward.declaredRange.maxValue));
+			return largest * std::abs(reward.weight);
+		}
+
+		// Keeps 0 at 0 and the sign as it is, so a penalty always shows as negative.
+		void NormalizeBy(RewardDebugData& reward, float peak) {
+			const float smallestPeak = 1e-9f;
+			const auto normalize = [&](float weighted) { return peak < smallestPeak ? 0.f : std::clamp(weighted / peak, -1.f, 1.f); };
+
+			reward.normalizedValue = normalize(reward.weightedValue);
+			reward.lastEventNormalizedValue = normalize(reward.lastEventWeightedValue);
+		}
+	}
+
 	void RewardDebugCollector::Initialize(const std::vector<RLGC::WeightedReward>& inRewards) {
 		desiredByName.clear();
 		episodeIndex = 0;
@@ -144,6 +161,8 @@ namespace ForgeDebug {
 			data.declaredRange = wr.reward->GetValueRange();
 			data.eventFiredThisFrame = false;
 			data.eventDecayValue = 0.f;
+			data.lastEventWeightedValue = 0.f;
+			data.lastEventNormalizedValue = 0.f;
 			data.normalizedValue = 0.f;
 			data.debugLines = wr.reward->GetDebugLines(player, state);
 
@@ -151,6 +170,7 @@ namespace ForgeDebug {
 				const int trackerIdx = eventTrackerMap[i];
 				data.eventDecayValue = eventTrackers[trackerIdx].GetDecayValue();
 				data.eventFiredThisFrame = std::abs(rawVal) > 1e-6f;
+				data.lastEventWeightedValue = eventTrackers[trackerIdx].GetLastValue() * wr.weight;
 				snapshot.totalEventWeighted += data.weightedValue;
 			} else {
 				snapshot.totalContinuousWeighted += data.weightedValue;
@@ -180,16 +200,6 @@ namespace ForgeDebug {
 		config.normMode = mode;
 	}
 
-	void RewardDebugCollector::CycleNormalizationMode() {
-		const int next = ((int)config.normMode + 1) % NORMALIZATION_MODE_COUNT;
-		config.normMode = (NormalizationMode)next;
-	}
-
-	void RewardDebugCollector::CycleRewardDisplayMode() {
-		const int next = ((int)config.rewardDisplayMode + 1) % (int)RewardDisplayMode::COUNT;
-		SetRewardDisplayMode((RewardDisplayMode)next);
-	}
-
 	void RewardDebugCollector::SetRewardDisplayMode(RewardDisplayMode mode) {
 		if (config.rewardDisplayMode != mode) {
 			config.rewardDisplayMode = mode;
@@ -200,10 +210,6 @@ namespace ForgeDebug {
 	void RewardDebugCollector::SetForceDebugAll(bool enabled) {
 		config.forceDebugAll = enabled;
 		RecomputeEffective();
-	}
-
-	void RewardDebugCollector::ToggleForceDebugAll() {
-		SetForceDebugAll(!config.forceDebugAll);
 	}
 
 	void RewardDebugCollector::RecomputeEffective() {
@@ -250,12 +256,6 @@ namespace ForgeDebug {
 		return roster;
 	}
 
-	void RewardDebugCollector::CyclePlayerIndex(const RLGC::GameState& state) {
-		if (state.players.empty())
-			return;
-		SetPlayerIndex((playerIndex + 1) % (int)state.players.size());
-	}
-
 	void RewardDebugCollector::SetPlayerIndex(int idx) {
 		idx = std::max(0, idx);
 		if (playerIndex != idx) {
@@ -299,96 +299,38 @@ namespace ForgeDebug {
 	}
 
 	void RewardDebugCollector::NormalizeRawWeighted(RewardDebugSnapshot& snapshot) const {
-		for (auto& rd : snapshot.rewards)
-			rd.normalizedValue = rd.weightedValue;
+		for (RewardDebugData& reward : snapshot.rewards) {
+			reward.normalizedValue = reward.weightedValue;
+			reward.lastEventNormalizedValue = reward.lastEventWeightedValue;
+		}
 	}
 
 	void RewardDebugCollector::NormalizePerReward(RewardDebugSnapshot& snapshot) const {
-		for (auto& rd : snapshot.rewards) {
-			const float weightedMin = rd.declaredRange.minValue * rd.weight;
-			const float weightedMax = rd.declaredRange.maxValue * rd.weight;
-
-			if (rd.category == RLGC::RewardCategory::EVENT) {
-				// Unipolar: idle (0) maps to 0, max maps to 1
-				if (std::abs(weightedMax) < 1e-9f) {
-					rd.normalizedValue = 0.f;
-				} else {
-					rd.normalizedValue = rd.weightedValue / weightedMax;
-					rd.normalizedValue = std::clamp(rd.normalizedValue, -1.f, 1.f);
-				}
-			} else {
-				const float range = weightedMax - weightedMin;
-				if (std::abs(range) < 1e-9f) {
-					rd.normalizedValue = 0.f;
-				} else if (weightedMin >= 0.f) {
-					// Unipolar: reward only produces non-negative values; 0 stays 0, max maps to 1
-					rd.normalizedValue = rd.weightedValue / weightedMax;
-					rd.normalizedValue = std::clamp(rd.normalizedValue, -1.f, 1.f);
-				} else {
-					// Bipolar: reward can be negative; min maps to -1, max maps to 1
-					rd.normalizedValue = 2.f * (rd.weightedValue - weightedMin) / range - 1.f;
-					rd.normalizedValue = std::clamp(rd.normalizedValue, -1.f, 1.f);
-				}
-			}
-		}
+		for (RewardDebugData& reward : snapshot.rewards)
+			NormalizeBy(reward, PeakWeightedMagnitude(reward));
 	}
 
 	void RewardDebugCollector::NormalizeByCategory(RewardDebugSnapshot& snapshot) const {
-		// Compute the signed min/max across each category's weighted declared ranges
-		float contMin = 0.f, contMax = 0.f;
-		float evtMax = 0.f;
-		for (const auto& rd : snapshot.rewards) {
-			const float minW = rd.declaredRange.minValue * rd.weight;
-			const float maxW = rd.declaredRange.maxValue * rd.weight;
-			if (rd.category == RLGC::RewardCategory::CONTINUOUS) {
-				contMin = std::min(contMin, minW);
-				contMax = std::max(contMax, maxW);
-			} else {
-				evtMax = std::max(evtMax, maxW);
-			}
+		float continuousPeak = 0.f;
+		float eventPeak = 0.f;
+
+		for (const RewardDebugData& reward : snapshot.rewards) {
+			float& peak = reward.category == RLGC::RewardCategory::EVENT ? eventPeak : continuousPeak;
+			peak = std::max(peak, PeakWeightedMagnitude(reward));
 		}
 
-		// Normalize all continuous rewards against the largest absolute magnitude in the category.
-		// This preserves 0->0 for every reward regardless of whether its own range is unipolar or bipolar,
-		// and regardless of the asymmetry of other rewards in the category.
-		const float contAbsMax = std::max(std::abs(contMin), contMax);
-
-		for (auto& rd : snapshot.rewards) {
-			if (rd.category == RLGC::RewardCategory::EVENT) {
-				// Unipolar: idle (0) maps to 0, catMax maps to 1
-				if (std::abs(evtMax) < 1e-9f) {
-					rd.normalizedValue = 0.f;
-				} else {
-					rd.normalizedValue = rd.weightedValue / evtMax;
-					rd.normalizedValue = std::clamp(rd.normalizedValue, -1.f, 1.f);
-				}
-			} else {
-				if (std::abs(contAbsMax) < 1e-9f) {
-					rd.normalizedValue = 0.f;
-				} else {
-					rd.normalizedValue = rd.weightedValue / contAbsMax;
-					rd.normalizedValue = std::clamp(rd.normalizedValue, -1.f, 1.f);
-				}
-			}
-		}
+		for (RewardDebugData& reward : snapshot.rewards)
+			NormalizeBy(reward, reward.category == RLGC::RewardCategory::EVENT ? eventPeak : continuousPeak);
 	}
 
 	void RewardDebugCollector::NormalizeProportional(RewardDebugSnapshot& snapshot) const {
-		// Use the single reward with the highest weighted max as the reference, not the sum
-		float globalMax = 0.f;
-		for (const auto& rd : snapshot.rewards)
-			globalMax = std::max(globalMax, rd.declaredRange.maxValue * rd.weight);
+		// The reference is the single strongest reward, not the sum of them.
+		float peak = 0.f;
+		for (const RewardDebugData& reward : snapshot.rewards)
+			peak = std::max(peak, PeakWeightedMagnitude(reward));
 
-		if (std::abs(globalMax) < 1e-9f) {
-			for (auto& rd : snapshot.rewards)
-				rd.normalizedValue = 0.f;
-			return;
-		}
-
-		for (auto& rd : snapshot.rewards) {
-			rd.normalizedValue = rd.weightedValue / globalMax;
-			rd.normalizedValue = std::clamp(rd.normalizedValue, -1.f, 1.f);
-		}
+		for (RewardDebugData& reward : snapshot.rewards)
+			NormalizeBy(reward, peak);
 	}
 
 }

@@ -1,6 +1,11 @@
 #include "SnapshotReplay.h"
 
+#include <RLGymCPP/Gamestates/DropshotTileLayout.h>
+
+#include <RocketSim/RLConst.h>
+
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <optional>
@@ -12,6 +17,9 @@ namespace RocketForge::SimulationAnalysis
 {
 	using namespace RocketSim;
 	using namespace RLGC;
+
+	/** Version 3 added the ball's mode state and the Dropshot tiles. The RLBot runner's trace writes the same format. */
+	constexpr int SNAPSHOT_VERSION = 3;
 
 	void AppendVecSnapshot(std::ostream& out, const Vec& vec)
 	{
@@ -102,20 +110,33 @@ namespace RocketForge::SimulationAnalysis
 			<< (player.ballTouchedTick ? 1 : 0);
 	}
 
+	/** Writes the ball state that only some game modes use. An unknown kickoff age is written as -1. */
+	void AppendBallModeSnapshot(std::ostream& out, const BallState& ball) {
+		const BallState::DropshotInfo& ds = ball.dsInfo;
+		out << ball.hsInfo.yTargetDir << ':' << ball.hsInfo.curTargetSpeed << ':' << ball.hsInfo.timeSinceHit << ':' << ds.chargeLevel
+			<< ':' << ds.accumulatedHitForce << ':' << ds.yTargetDir << ':' << (ds.hasDamaged ? 1 : 0) << ':'
+			<< (ds.hasDamaged ? ds.lastDamageTick : 0) << ':'
+			<< (ball.ticksSinceKickoff ? static_cast<int64_t>(*ball.ticksSinceKickoff) : -1);
+	}
+
 	std::string SerializeGameStateSnapshot(const GameState& state)
 	{
 		std::ostringstream ss;
 		ss << std::setprecision(9);
-		ss << "v=2;gm=" << (int)state.gameMode
-			<< ";dt=" << state.deltaTime
-			<< ";goal=" << (state.goalScored ? 1 : 0)
-			<< ";last_touch=" << state.lastTouchCarID
-			<< ";last_tick=" << state.lastTickCount;
+		ss << "v=" << SNAPSHOT_VERSION << ";gm=" << (int)state.gameMode << ";dt=" << state.deltaTime
+		   << ";goal=" << (state.goalScored ? 1 : 0) << ";last_touch=" << state.lastTouchCarID << ";last_tick=" << state.lastTickCount;
 		if (!state.lastArena)
 			throw std::runtime_error("cannot record the snapshot's engine for a state with no arena");
 		ss << ";engine=" << static_cast<int>(state.lastArena->GetEngine());
 		ss << ";ball=";
 		AppendPhysSnapshot(ss, state.ball);
+		ss << ";ball_mode=";
+		AppendBallModeSnapshot(ss, state.ball);
+
+		// One digit per tile, in GameState::dropshotTiles order; empty outside Dropshot.
+		ss << ";tiles=";
+		for (uint8_t tile : state.dropshotTiles)
+			ss << static_cast<int>(tile);
 
 		ss << ";pads=";
 		for (int i = 0; i < (int)state.boostPads.size(); i++)
@@ -281,6 +302,43 @@ namespace RocketForge::SimulationAnalysis
 		return player;
 	}
 
+	/** Reads what AppendBallModeSnapshot wrote into `ball`. */
+	void ReadSnapshotBallMode(const std::string& value, BallState& ball) {
+		const std::vector<std::string> tokens = SplitString(value, ':');
+		size_t index = 0;
+		ball.hsInfo.yTargetDir = ReadSnapshotFloat(tokens, index);
+		ball.hsInfo.curTargetSpeed = ReadSnapshotFloat(tokens, index);
+		ball.hsInfo.timeSinceHit = ReadSnapshotFloat(tokens, index);
+		ball.dsInfo.chargeLevel = ReadSnapshotInt(tokens, index);
+		ball.dsInfo.accumulatedHitForce = ReadSnapshotFloat(tokens, index);
+		ball.dsInfo.yTargetDir = ReadSnapshotFloat(tokens, index);
+		ball.dsInfo.hasDamaged = ReadSnapshotBool(tokens, index);
+		ball.dsInfo.lastDamageTick = std::stoull(NextSnapshotToken(tokens, index));
+
+		const int64_t ticksSinceKickoff = std::stoll(NextSnapshotToken(tokens, index));
+		if (ticksSinceKickoff >= 0)
+			ball.ticksSinceKickoff = static_cast<uint64_t>(ticksSinceKickoff);
+
+		if (index != tokens.size())
+			throw std::runtime_error("unexpected extra ball mode snapshot fields");
+	}
+
+	/** Reads the Dropshot tiles into both of `state`'s views of the floor. */
+	void ReadSnapshotTiles(const std::string& value, GameState& state) {
+		if (value.size() != DropshotTileLayout::TILE_AMOUNT)
+			throw std::runtime_error("Dropshot snapshot doesn't hold one digit per floor tile");
+
+		for (char digit : value) {
+			const int damage = digit - '0';
+			if (damage < DropshotTileState::STATE_FULL || damage > DropshotTileState::STATE_BROKEN)
+				throw std::runtime_error("unknown tile damage in Dropshot snapshot");
+
+			state.dropshotTiles.push_back(static_cast<uint8_t>(damage));
+		}
+
+		state.dropshotTilesInv.assign(state.dropshotTiles.rbegin(), state.dropshotTiles.rend());
+	}
+
 	const std::string& SnapshotValueOrThrow(const std::map<std::string, std::string>& values, const std::string& key)
 	{
 		const auto it = values.find(key);
@@ -301,7 +359,7 @@ namespace RocketForge::SimulationAnalysis
 		}
 
 		const int snapshotVersion = std::stoi(SnapshotValueOrThrow(values, "v"));
-		if (snapshotVersion < 1 || snapshotVersion > 2)
+		if (snapshotVersion < 1 || snapshotVersion > SNAPSHOT_VERSION)
 			throw std::runtime_error("unsupported obs_state_snapshot version");
 
 		const auto engineValue = values.find("engine");
@@ -325,7 +383,20 @@ namespace RocketForge::SimulationAnalysis
 		if (ballIndex != ballTokens.size())
 			throw std::runtime_error("unexpected extra ball snapshot fields");
 
-		const std::vector<std::string> padTokens = SplitString(SnapshotValueOrThrow(values, "pads"), '|');
+		const bool hasModeState = snapshotVersion >= 3;
+		if (hasModeState)
+			ReadSnapshotBallMode(SnapshotValueOrThrow(values, "ball_mode"), state.ball);
+
+		if (state.gameMode == GameMode::DROPSHOT) {
+			if (!hasModeState)
+				throw std::runtime_error("this Dropshot snapshot was recorded before snapshots kept the floor's damage; record it again");
+
+			ReadSnapshotTiles(SnapshotValueOrThrow(values, "tiles"), state);
+		}
+
+		// Dropshot has no pads, which splitting an empty list would read as one malformed pad.
+		const std::string& pads = SnapshotValueOrThrow(values, "pads");
+		const std::vector<std::string> padTokens = pads.empty() ? std::vector<std::string>{} : SplitString(pads, '|');
 		state.boostPads.assign(padTokens.size(), true);
 		state.boostPadsInv.assign(padTokens.size(), true);
 		state.boostPadTimers.assign(padTokens.size(), 0.f);
@@ -675,7 +746,13 @@ namespace RocketForge::SimulationAnalysis
 		ArenaConfig arenaConfig = {};
 		arenaConfig.engine = seed.engine;
 		std::unique_ptr<Arena> arena(Arena::Create(seed.state.gameMode, arenaConfig));
+
+		// v3 can't hold tile damage from before its arena's first tick, so the arena first runs past the time damage still matters for.
+		if (seed.state.gameMode == GameMode::DROPSHOT)
+			arena->Step(static_cast<int>(std::ceil(RLConst::Dropshot::MIN_DAMAGE_INTERVAL * arena->GetTickRate())) + 1);
+
 		arena->tickCount = seed.state.lastTickCount;
+		SetDropshotFloor(*arena, seed.state.dropshotTiles);
 		arena->ball->SetState(seed.state.ball);
 		ApplySnapshotBoostPads(arena.get(), seed.state);
 

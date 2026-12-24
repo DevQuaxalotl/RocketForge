@@ -8,7 +8,7 @@
 #include <optional>
 #include <unordered_map>
 
-/** Connects RocketForge's local analysis and drill tools to the portable client. **/
+/** Connects RocketForge's local analysis and drill tools to the portable client. */
 class RLBotDevelopmentExtension final :
     public RLBotClientExtension,
     public RLBotPolicyObserver {
@@ -37,16 +37,14 @@ public:
 
     bool CapturePolicyDiagnostics() const override;
     void OnPolicyRuntimeReady(double startupMicros) override;
-    void OnPolicyInference(
-        int actionId,
-        double inferenceMicros,
-        const GGL::InferUnit& inferUnit) override;
+    void OnPolicyInference(int actionId, double inferenceMicros, const RocketForge::InferUnit& inferUnit) override;
 
     void OnPolicyBatchInference(
         const std::vector<unsigned>& indices,
         const std::vector<int>& actions,
         double inferenceMicros,
-        const GGL::InferUnit& inferUnit) override;
+        const RocketForge::InferUnit& inferUnit
+    ) override;
 
 private:
     struct RawPlayerPacket {

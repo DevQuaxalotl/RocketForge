@@ -1,11 +1,12 @@
 #pragma once
 
 #include "ModelBenchmark.h"
+#include "StartLibrary.h"
 
-#include <GigaLearnCPP/Eval/PolicyMatchRunner.h>
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/FrameworkTorch.h>
-#include <GigaLearnInfer/Models.h>
+#include <RocketForgeLearner/Matches/PolicyMatchRunner.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Core/FrameworkTorch.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 #include <RLGymCPP/Gamestates/StateUtil.h>
 #include <RocketSim/Includes.h>
 
@@ -24,22 +25,13 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 	using namespace RLGC;
 	using namespace RocketSim;
 
-	inline constexpr double LOGIT_TO_ELO = 173.71779276130073;
+	using CarSnapshot = RocketForge::PolicyMatchCarSnapshot;
+	using ArenaSnapshot = RocketForge::PolicyMatchSnapshot;
 
-	using CarSnapshot = GGL::PolicyMatchCarSnapshot;
-	using ArenaSnapshot = GGL::PolicyMatchSnapshot;
-
-	/** Creates the effective agent used by both benchmark preflight and inference. **/
+	/** Creates the effective agent used by both benchmark preflight and inference. */
 	std::unique_ptr<Agent> CreateBenchmarkAgent(const ModelBenchmarkModel& model);
 
-	/** Frees every model owned by a benchmark ModelSet before deleting the container. **/
-	struct BenchmarkModelSetDeleter {
-		void operator()(GGL::ModelSet* modelSet) const noexcept;
-	};
-
-	using BenchmarkModelSetPtr = std::unique_ptr<GGL::ModelSet, BenchmarkModelSetDeleter>;
-
-	/** Releases benchmark CUDA graphs and cached allocator memory when a run exits. **/
+	/** Releases benchmark CUDA graphs and cached allocator memory when a run exits. */
 	class BenchmarkCudaCleanupGuard {
 	public:
 		BenchmarkCudaCleanupGuard() = default;
@@ -87,7 +79,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		std::string agentName;
 		std::filesystem::path checkpointPath;
 		std::unique_ptr<Agent> agent;
-		BenchmarkModelSetPtr modelSet;
+		std::unique_ptr<RocketForge::NetworkSet> modelSet;
 		CarConfig carConfig = CAR_CONFIG_OCTANE;
 		float policyTemperature = 1.0f;
 		int tickSkip = 1;
@@ -102,7 +94,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 
 	using RunningStats = ModelBenchmarkStatTotals;
 
-	/** One exact car-ball touch used to evaluate completed benchmark passes. **/
+	/** One exact car-ball touch used to evaluate completed benchmark passes. */
 	struct BenchmarkPassTouch {
 		uint32_t carId = 0;
 		Team team = Team::BLUE;
@@ -110,7 +102,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		Vec ballPosition = {};
 	};
 
-	/** Per-episode possession chain retained between benchmark simulation steps. **/
+	/** Per-episode possession chain retained between benchmark simulation steps. */
 	struct BenchmarkPassTracker {
 		bool hasProcessedTouchTick = false;
 		uint64_t processedThroughTick = 0;
@@ -118,7 +110,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		BenchmarkPassTouch lastUncontestedTouch = {};
 	};
 
-	/** Completed pass counts discovered for both teams during one update. **/
+	/** Completed pass counts discovered for both teams during one update. */
 	struct BenchmarkPassCounts {
 		double blue = 0.0;
 		double orange = 0.0;
@@ -166,16 +158,16 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 
 	using BenchmarkRecords = std::map<PairKey, std::array<std::array<ModelBenchmarkRecord, 2>, 3>>;
 
-	struct EloFit {
-		std::vector<double> elo;
+	struct MmrFit {
+		std::vector<double> mmr;
 		std::vector<std::vector<double>> covariance;
 	};
 
-	/** One shared live Elo fit used by both progress ranking and summary text. **/
-	struct LiveEloEstimate {
+	/** One shared live MMR fit used by both progress ranking and summary text. */
+	struct LiveMmrEstimate {
 		bool hasEvidence = false;
 		bool connected = false;
-		EloFit fit;
+		MmrFit fit;
 		std::vector<int> order;
 	};
 
@@ -221,7 +213,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		BenchmarkTiming timing;
 	};
 
-	/** The pair's own target when one was set, otherwise the uniform per-pair target. **/
+	/** The pair's own target when one was set, otherwise the uniform per-pair target. */
 	inline int PairGameTarget(const BenchmarkRunState& state, const PairKey& pair) {
 		const auto found = state.targetByPairMode.find(pair);
 		return found == state.targetByPairMode.end() ? state.targetGamesPerPairMode : found->second;
@@ -239,7 +231,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 	/**
 	 * Holds unfinished mirrored starts outside the rated result set.
 	 * A group is committed atomically only after every scheduled side completes.
-	 **/
+	 */
 	class BenchmarkMirrorBuffer {
 	public:
 		bool Add(
@@ -292,10 +284,13 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		std::function<void(const std::string&, const std::string&, const std::string&)> reportProgress;
 		std::function<bool(int)> shouldReportLiveProgress;
 		std::function<bool()> shouldStopEarly;
-		/** Optional runner override used by focused scheduler integration tests. **/
-		std::function<GGL::PolicyMatchRunnerResult(const GGL::PolicyMatchRunnerParams&)> runPolicyMatchRunner;
-		/** Must match the device loadedModels were loaded onto. **/
+		/** Optional runner override used by focused scheduler integration tests. */
+		std::function<RocketForge::PolicyMatchRunnerResult(const RocketForge::PolicyMatchRunnerParams&)> runPolicyMatchRunner;
+		/** Must match the device loadedModels were loaded onto. */
 		torch::Device device = torch::kCPU;
+
+		/** Null starts games from kickoffs. */
+		const StartLibrary* startLibrary = nullptr;
 	};
 
 	double SecondsSince(std::chrono::steady_clock::time_point start);
@@ -316,7 +311,7 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 	bool BenchmarkArenaLayoutCanBeReclaimed(int completedGames, int targetGames);
 	bool BenchmarkMirrorGroupComplete(int completedGames, int expectedGames);
 	bool IncludeBenchmarkGameInRating(bool goalScored, bool mirrorGroupComplete);
-	std::vector<GGL::PolicyMatchTask> BuildBenchmarkMirrorTasks(
+	std::vector<RocketForge::PolicyMatchTask> BuildBenchmarkMirrorTasks(
 		int modelA,
 		int modelB,
 		int teamSize,
@@ -326,51 +321,65 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		uint64_t snapshotId,
 		uint64_t firstGameId,
 		int gameCount,
-		bool modelABlueFirst = true);
+		bool modelABlueFirst = true
+	);
 
 	double ClampProbability(double p);
 	double NormalCDF(double x);
 	double DifferenceVariance(const std::vector<std::vector<double>>& covariance, int a, int b);
-	EloFit FitElo(int numModels, const std::vector<BenchmarkOutcome>& outcomes);
-	double ConfidenceBetter(const EloFit& fit, int a, int b);
-	std::string FormatConfidenceList(const EloFit& fit, const std::vector<std::string>& names, int modelIdx);
-	EloFit MakeRelative(EloFit fit);
-	/** Anchors overall and timing Elo fits to the worst overall model's rating. **/
-	void AnchorFitsToOverallFloor(EloFit& overallFit, EloFit& kickoffFit, EloFit& postKickoffFit);
-	std::vector<int> BuildRankOrderFromFit(int numModels, const EloFit& fit, const std::vector<std::string>& names);
+	MmrFit FitMmr(int numModels, const std::vector<BenchmarkOutcome>& outcomes);
+	double ConfidenceBetter(const MmrFit& fit, int a, int b);
+	std::string FormatConfidenceList(const MmrFit& fit, const std::vector<std::string>& names, int modelIdx);
+	MmrFit MakeRelative(MmrFit fit);
+	/** Anchors overall and timing MMR fits to the worst overall model's rating. */
+	void AnchorFitsToOverallFloor(MmrFit& overallFit, MmrFit& kickoffFit, MmrFit& postKickoffFit);
+	std::vector<int> BuildRankOrderFromFit(int numModels, const MmrFit& fit, const std::vector<std::string>& names);
 	std::vector<int> BuildRankOrder(int numModels, const std::vector<BenchmarkOutcome>& outcomes, const std::vector<std::string>& names);
-	LiveEloEstimate BuildLiveEloEstimate(
+	LiveMmrEstimate BuildLiveMmrEstimate(
 		int numModels,
 		const std::vector<BenchmarkOutcome>& outcomes,
-		const std::vector<std::string>& names);
+		const std::vector<std::string>& names
+	);
 	std::string FormatLiveEstimateSummary(
-		const LiveEloEstimate& estimate,
+		const LiveMmrEstimate& estimate,
 		const std::vector<std::string>& names,
-		double eloRangeConfidence);
+		double mmrRangeConfidence
+	);
 	std::string FormatLiveEstimateSummary(
 		int numModels,
 		const std::vector<BenchmarkOutcome>& outcomes,
 		const std::vector<std::string>& names,
-		double eloRangeConfidence);
-	bool AllRangesSmallEnough(const EloFit& fit, double confidence, double maxRange);
+		double mmrRangeConfidence
+	);
+	bool AllRangesSmallEnough(const MmrFit& fit, double confidence, double maxRange);
 	bool HasMinimumRatedOutcomesForEarlyStop(int ratedOutcomeCount, int matchupCount);
 	bool HasConnectedOutcomeGraph(int numModels, const std::vector<BenchmarkOutcome>& outcomes);
-	int CountModelOutcomes(const std::vector<BenchmarkOutcome>& outcomes, int modelIdx);
 
-	std::unique_ptr<Arena> MakeArena(int teamSize, const CarConfig& blueCarConfig, const CarConfig& orangeCarConfig, EngineId engine);
+	std::unique_ptr<Arena> MakeArena(
+		int teamSize,
+		const CarConfig& blueCarConfig,
+		const CarConfig& orangeCarConfig,
+		EngineId engine,
+		GameMode gameMode
+	);
+
 	ArenaSnapshot CaptureSnapshot(Arena* arena);
 	void ApplySnapshot(Arena* arena, const ArenaSnapshot& snapshot);
-	ArenaSnapshot SampleKickoffState(int teamSize, const CarConfig& carConfig, EngineId engine);
+	ArenaSnapshot SampleKickoffState(int teamSize, const CarConfig& carConfig, EngineId engine, GameMode gameMode);
 	ArenaSnapshot SampleKickoffState(
 		int teamSize,
 		const CarConfig& carConfig,
 		uint64_t seed,
 		EngineId engine,
-		const std::filesystem::path& startingStateDirectory = {});
+		GameMode gameMode,
+		const std::filesystem::path& startingStateDirectory = {}
+	);
 
 	ModelBenchmarkRuntimeSignature RuntimeSignature(const LoadedModel& model);
 	std::string SameRuntimeSlotMismatchReason(const std::vector<LoadedModel>& models);
-	BenchmarkModelSetPtr LoadModelSet(const LoadedModel& model, torch::Device device);
+
+	/** Builds the model's inference networks on the device and loads its checkpoint weights into them. */
+	std::unique_ptr<RocketForge::NetworkSet> LoadNetworks(const LoadedModel& model, torch::Device device);
 	std::vector<int> SelectedModes(const ModelBenchmarkConfig& config, int maxTeamSize);
 	std::vector<PairKey> BuildEligiblePairModes(
 		const std::vector<std::pair<int, int>>& matchups,
@@ -382,10 +391,9 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		const std::vector<int>& selectedModes);
 	bool HasConnectedPairModeGraph(int numModels, const std::vector<PairKey>& pairModes);
 	int CountEligiblePairsForMode(const std::vector<PairKey>& pairModes, int mode);
-	double OverallOutcomeWeightForPair(
-		const std::vector<PairKey>& pairModes,
-		int modelA,
-		int modelB);
+
+	/** Weights each pair's overall outcomes so a pair counts the same however many modes it plays. */
+	std::map<std::pair<int, int>, double> BuildOverallOutcomeWeights(const std::vector<PairKey>& pairModes);
 
 	ModelBenchmarkRecord& GetRecord(BenchmarkRecords& records, int model, int opponent, int mode, BenchmarkRecordType recordType);
 	void AddResultToRecords(BenchmarkRecords& records, int winner, int loser, int mode, ModelBenchmarkGoalTiming goalTiming);
@@ -395,10 +403,6 @@ namespace RocketForgeTraining::ModelBenchmarkInternal
 		const BenchmarkRecords& records,
 		const std::vector<std::string>& names,
 		const std::vector<int>& rankOrder = {});
-	std::vector<BenchmarkOutcome> FilterOutcomes(
-		const std::vector<BenchmarkOutcome>& outcomes,
-		ModelBenchmarkGoalTiming goalTiming);
-	std::vector<BenchmarkOutcome> FilterOutcomesByMode(const std::vector<BenchmarkOutcome>& outcomes, int mode);
 
 	void AccumulateStepStats(RunningStats& stats, const RLGC::GameState& state, const RLGC::GameState& prev, Team team, float deltaSeconds);
 	BenchmarkPassCounts AccumulateCompletedPasses(

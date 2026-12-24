@@ -12,13 +12,16 @@ Imported models are frozen: they can't be trained further yet.
 
 ## What an import needs
 
-Import doesn't convert anything.
-The agent you import into builds its own networks and loads the model's weights into them,
-so the agent must match the model:
+An import can carry its own architecture.
+RocketForge uses `agent_setup.json` beside the weights,
+and importing a numbered RocketForge checkpoint brings over the agent setup from its training segment.
+The selected agent must provide the observation builder and action parser named in that setup.
+
+For weights without setup metadata, the compiled agent must match the model:
 
 - the same observation builder, so the shared head gets the same number of inputs;
 - the same action parser, so the policy has the same number of outputs;
-- the same shared head and policy layer sizes, and the same activation and layer norm settings;
+- the same shared head and policy layer sizes, and the same hidden activations and layer norm settings;
 - the same tick skip and action delay, or the model plays at the wrong rate.
 
 If the agent doesn't match, the import still works,
@@ -63,11 +66,26 @@ In the GUI, open **File Management** and press **Import Model...** under **Stora
    If a model with that name already exists, tick **Replace the existing model with this name** or choose another name.
 
 Only model files are copied, flat into the new folder:
-`POLICY.lt`, `SHARED_HEAD.lt`, `CRITIC.lt`, `AUX_CRITIC.lt`, their `*_OPTIM.lt` optimizer files,
+`POLICY.lt`, `SHARED_HEAD.lt`, `CRITIC.lt`, `CRITIC2.lt`, `CRITIC3.lt` and so on for extra PPO critic networks, `AUX_CRITIC.lt` for PPG, their `*_OPTIM.lt` optimizer files,
+the auxiliary heads' files (`GOAL_CRITIC.lt`, `CRITIC_TRUNK.lt`, `HLG*`, `REACH_*`, `SIL_*` and `TRANSFER_ADAM.lt`),
+`PPG_AUX_BUFFER.lt` when the checkpoint was saved partway through a PPG auxiliary cycle (it holds that cycle's rows, so it can be large),
 `RUNNING_STATS.json`, `INFERENCE_POLICY.json`, `agent_setup.json`,
 and the weight files that `INFERENCE_POLICY.json` names, when they sit beside it.
 Anything else in the folder, such as `bot.toml`, a logo, `policy_versions/` or older checkpoints, is left behind.
+A full HL-Gauss checkpoint has `HLG.lt`, `HLG_OPTIM.lt` and `HLG_STATE.json`,
+which records the bin layout, whether the head is still warming up, and the number of trained passes.
+With reachability enabled, the checkpoint also has the reachability state, head weights and their optimizers.
+A transfer checkpoint has its transfer optimizer, `TRANSFER_ADAM.lt`.
+A model with only its policy files can still play; the value files matter only for training it further.
+
 The import also writes `imported_model.json`, which records the source and what the model can be used for.
+It records the number of PPO critic networks, and how many of them, counting from the first, have their weight and optimizer files.
+A manifest written before critic counts existed, with `critic` and `critic2` flags, is converted to these counts when read.
+
+`imported_model.json` may also carry `default_reference_mmr`, an MMR for each team size such as `{ "1v1": 827, "2v2": 1331, "3v3": 1187 }`.
+The import doesn't write it; add it by hand for a model whose strength you know.
+The [skill reference picker](TrainingDashboard.md#skill) fills these values in when you tick the model.
+When `default_reference_mmr` is absent or empty, it uses the ratings that skill tests measured, if `RUNNING_STATS.json` has any.
 
 You can also copy a model folder into `Imported Models/` by hand.
 It's picked up without `imported_model.json`, but then has no name, source or notes.
@@ -90,11 +108,13 @@ RocketForge needs an agent that sees and acts exactly like that bot:
 1. Create a bot for it (see [Adding a bot](../AddingABot.md)), for example `ForgeConsoleTrainer create-bot Fury`.
 2. Port the bot's observation builder and action parser into the new bot,
    and register them with `REGISTER_OBS_BUILDER` and `REGISTER_ACTION_PARSER`.
+   Give each a name that nothing else registers; a second registration of a name stops the program at startup with an error that names it.
    Port any kickoff or other per-tick controller the bot uses as well.
 3. In the agent's constructor (`Bots/<Name>/<Name>Agent/src/<Name>Agent.cpp`),
    copy the bot's settings: `obsBuilderName`, `actionParserName`, `tickSkip`, `actionDelay`, `maxTeamSize`,
-   `sharedHead.layerSizes`, `policy.layerSizes`, and the activation and layer norm settings.
+   `sharedHead.layerSizes`, `policy.layerSizes`, and the hidden activations and layer norm settings.
    The bot's own source usually sets these where it creates its inference model.
+   An agent's `actionDelay` is 0 unless you set it, and many bots trained with `tickSkip - 1`.
 4. Re-configure and rebuild, so the new agent exists.
 5. Import the bot's model folder into the new agent.
    The import window should report that the model loads into the agent's networks.

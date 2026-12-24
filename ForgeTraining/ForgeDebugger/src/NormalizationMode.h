@@ -4,10 +4,17 @@
 namespace ForgeDebug {
 
 	enum class NormalizationMode : uint8_t {
-		RAW_WEIGHTED,                  // Show raw weighted values (rawValue * weight)
-		PER_REWARD_NORMALIZED,         // Each reward normalized to [-1, 1] based on its declared range * weight
-		CATEGORY_NORMALIZED,           // Continuous and event rewards each normalized against their own category's combined range
-		PROPORTIONAL_EVENT_CONTINUOUS  // Shows proportional difference between event and continuous reward budgets
+		/** The weighted value itself, not compared with anything. */
+		RAW_WEIGHTED,
+
+		/** Each reward against the most it can pay in either direction, by its declared range. */
+		PER_REWARD_NORMALIZED,
+
+		/** Each reward against the most any reward of its category can pay. */
+		CATEGORY_NORMALIZED,
+
+		/** Each reward against the most any reward of either category can pay. */
+		PROPORTIONAL_EVENT_CONTINUOUS
 	};
 
 	constexpr int NORMALIZATION_MODE_COUNT = 4;

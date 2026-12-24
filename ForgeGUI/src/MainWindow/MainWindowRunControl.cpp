@@ -10,6 +10,7 @@
 #include "ModelBenchmark/ModelBenchmarkWidget.h"
 #include "ParamTesting/ParamTestingWidget.h"
 #include "RemoteSync/RemoteSyncPanel.h"
+#include "RewardVisualizer/ImpactAnalysisWidget.h"
 #include "RewardVisualizer/RewardVisualizerWindow.h"
 #include "SimulatorUnavailableDialog.h"
 #include "ThemeUtils.h"
@@ -19,6 +20,7 @@
 #include "Widgets/TrainingMonitorWindow.h"
 
 #include <StageQueue/StageQueueRunner.h>
+#include <Storage/SettingsFileLock.h>
 #include <Storage/TrainingBuildLock.h>
 
 #include <QLabel>
@@ -47,6 +49,17 @@ void MainWindow::OnStartTrainingClicked()
 {
     if (m_trainingActive) return;
 
+    if (!m_settingsLoadError.isEmpty()) {
+        LoadOrCreateForgeSettings();
+        QMessageBox::warning(
+            this,
+            "Cannot start training",
+            m_settingsLoadError.isEmpty() ? "The settings file was loaded again. Check the queue, then press Start Training."
+                                          : m_settingsLoadError
+        );
+        return;
+    }
+
     if (CurrentBuildName().isEmpty()) {
         QMessageBox::warning(
             this,
@@ -55,6 +68,23 @@ void MainWindow::OnStartTrainingClicked()
         UpdateBuildPromptState();
         return;
     }
+
+    const auto refusesMissingBuild = [this] {
+        if (!ui->buildCombo->IsCurrentBuildMissing())
+            return false;
+
+        QMessageBox::warning(
+            this,
+            "Cannot start training",
+            QString("This preset trains in build %1, which this agent doesn't have. "
+                    "Choose another build, or pull it or create it with New Build.")
+                .arg(CurrentBuildName())
+        );
+        return true;
+    };
+
+    if (refusesMissingBuild())
+        return;
 
     if (m_modelBenchmarkActive || (m_modelBenchmarkWidget && m_modelBenchmarkWidget->IsRunning())) {
         QMessageBox::warning(
@@ -72,6 +102,10 @@ void MainWindow::OnStartTrainingClicked()
         return;
     }
 
+    // The checks below read the saves, and some write to them, so an old folder is converted first.
+    if (!PrepareAgentSaves(m_currentAgent))
+        return;
+
     const bool paramTest = m_loadedParamTest.has_value();
     ForgeSettings settings;
 
@@ -86,6 +120,9 @@ void MainWindow::OnStartTrainingClicked()
         // The run's dashboard and File Management context read the build this tab shows, so it must be the file's.
         LoadOrCreateForgeSettings();
 
+        if (refusesMissingBuild())
+            return;
+
         const ForgeSettingsLoadResult loaded = LoadForgeSettings(CurrentSettingsPath());
         if (!loaded.ok || !loaded.value.paramTest.has_value()) {
             QMessageBox::warning(this, "Cannot start training", "The param test preset could not be loaded. Select it again to reload it.");
@@ -96,7 +133,24 @@ void MainWindow::OnStartTrainingClicked()
         settings.agentName = m_currentAgent.toStdString();
         settings.globals.render = false;
     } else {
+        // Saved before the checks, so they see any progress another program recorded in the preset's file.
+        m_queueWidget->FlushPendingNotes();
+        m_saveDebounceTimer->stop();
+        QString saveError;
+
+        if (!WriteSettingsToPreset(BuildForgeSettingsFromUI(), &saveError)) {
+            QMessageBox::warning(this, "Cannot start training", saveError);
+            return;
+        }
+
         settings = BuildForgeSettingsFromUI();
+    }
+
+    const QString machineSettingsError = ApplyMachineSettings(settings, m_machineSettingsPath);
+
+    if (!machineSettingsError.isEmpty()) {
+        QMessageBox::warning(this, "Cannot start training", machineSettingsError);
+        return;
     }
 
     const std::vector<std::string> errors = ValidateSettingsForStart(settings);
@@ -116,15 +170,20 @@ void MainWindow::OnStartTrainingClicked()
         return;
     }
 
-    // Protect continuation metadata until training is dispatched. The queue takes its own lock.
+    // Protect continuation metadata and the preset until training is dispatched. The queue takes its own locks.
     std::unique_ptr<TrainingBuildLock> preparationLock;
+    std::unique_ptr<SettingsFileLock> settingsLock;
 
     try {
         preparationLock = std::make_unique<TrainingBuildLock>(TrainingBuildRoot(settings));
+        settingsLock = std::make_unique<SettingsFileLock>(CurrentSettingsPath());
     } catch (const std::exception& error) {
         QMessageBox::warning(this, "Cannot start training", QString::fromUtf8(error.what()));
         return;
     }
+
+    if (!ConfirmChangedFinishedSegments(this, settings))
+        return;
 
     if (!ResolveAgentSetupOverridesForContinuation(this, settings))
         return;
@@ -143,14 +202,26 @@ void MainWindow::OnStartTrainingClicked()
     if (!ConfirmContinueSegmentMetadataOverwrite(this, settings))
         return;
 
+    try {
+        if (!ConfirmUnusedPolicies(this, settings, CurrentSettingsPath()))
+            return;
+    } catch (const std::exception& error) {
+        QMessageBox::warning(this, "Cannot start training", QString::fromUtf8(error.what()));
+        return;
+    }
+
     const QString settingsPath = QString::fromStdString(CurrentSettingsPath().string());
     std::string saveError;
 
-    if (!paramTest && !GGL::JsonSaveToFile(settings, settingsPath.toStdString(), &saveError)) {
+    if (!paramTest && !RocketForge::JsonSaveToFile(settings, settingsPath.toStdString(), &saveError)) {
         QMessageBox::warning(this, "Cannot start training", QString::fromStdString(saveError));
         return;
     }
 
+    if (!paramTest)
+        RememberPresetFile();
+
+    settingsLock.reset();
     preparationLock.reset();
 
     m_avgSkillTestSecs = 0.0;
@@ -195,8 +266,12 @@ void MainWindow::OnParamTestRunRequested(const QString& agentName, const QString
         OnAgentChanged();
     }
 
-    if (presetName != m_currentPreset)
+    if (agentName == m_currentAgent && presetName != m_currentPreset)
         SelectPreset(presetName);
+
+    // The user kept unsaved edits, so the param test isn't the preset shown and Start would run another one.
+    if (agentName != m_currentAgent || presetName != m_currentPreset)
+        return;
 
     if (m_modeSelector)
         m_modeSelector->setCurrentIndex(0);
@@ -389,9 +464,9 @@ void MainWindow::SetTrainingActive(bool active)
     ui->staticOpponentsBtn->setEnabled(true);
     ui->skillReferencesBtn->setEnabled(true);
     ui->metricsCheck->setEnabled(!active);
-    ui->pruneSourceCheck->setEnabled(!active);
+    ui->debugMetricsCheck->setEnabled(!active);
     ui->persistSnapshotsCheck->setEnabled(!active);
-    ui->performanceCoresCheck->setEnabled(!active);
+    ui->machineSettingsBtn->setEnabled(!active);
     ui->saveAndStopBtn->setEnabled(active);
     ui->saveAndSkipButton->setEnabled(active);
     ui->saveAndSkipButton->setToolTip(active && m_runningParamTest ? AbandonArmToolTip : "");
@@ -467,17 +542,21 @@ void MainWindow::OnStartDebugRequested(RocketForgeTraining::ForgeDebugSettings s
         m_vizWindow->hide();
     }
 
-    const bool dispatched = QMetaObject::invokeMethod(m_debugWorker, "Run",
+    m_debugWorker->ClearStop();
+    const bool dispatched = QMetaObject::invokeMethod(
+        m_debugWorker,
+        "Run",
         Qt::QueuedConnection,
         Q_ARG(QString, agentName),
         Q_ARG(QString, stageName),
         Q_ARG(QString, checkpointFolder),
-        Q_ARG(bool,    isImported),
-        Q_ARG(bool,    settings.showRewards),
-        Q_ARG(int,     settings.debug.playerIndex),
-        Q_ARG(QString, CurrentBuildName()),
-        Q_ARG(bool,    settings.debug.includeStaticOpponent),
-        Q_ARG(QString, QString::fromStdString(settings.debug.staticOpponentSelectionKey)));
+        Q_ARG(bool, isImported),
+        Q_ARG(bool, settings.showRewards),
+        Q_ARG(int, settings.debug.playerIndex),
+        Q_ARG(QString, QString::fromStdString(settings.buildName)),
+        Q_ARG(bool, settings.debug.includeStaticOpponent),
+        Q_ARG(QString, QString::fromStdString(settings.debug.staticOpponentSelectionKey))
+    );
 
     if (!dispatched) {
         m_activeRunMode     = ActiveRunMode::None;
@@ -532,11 +611,23 @@ void MainWindow::OnModelBenchmarkRunningChanged(bool running)
     UpdateBuildPromptState();
     if (m_debugTab)
         m_debugTab->SetExternalRunActive(running || m_trainingActive);
-    if (m_paramTestingWidget)
+
+    if (m_paramTestingWidget) {
+        m_paramTestingWidget->SetBenchmarkRunning(running);
         m_paramTestingWidget->SetExternalRunActive(running || m_trainingActive || m_debugRenderActive || m_remoteSyncActive);
+    }
 
     if (!m_trainingActive)
         UpdateStatusBarState();
+}
+
+void MainWindow::OnModelBenchmarkEnded(bool gamesUnsaved) {
+    // Games that could not be saved are still in the tab, where Save Results can try again.
+    const bool closeNow = m_closeAfterBenchmark && !gamesUnsaved;
+    m_closeAfterBenchmark = false;
+
+    if (closeNow)
+        QTimer::singleShot(0, this, &QWidget::close);
 }
 
 void MainWindow::OnRemoteSyncRunningChanged(bool running, RemoteSyncKind kind)
@@ -544,7 +635,7 @@ void MainWindow::OnRemoteSyncRunningChanged(bool running, RemoteSyncKind kind)
     m_remoteSyncActive = running;
     const bool pullRunning = running && kind == RemoteSyncKind::Pull;
 
-    // The agent, build and queue name what the sync transfers, and a pull reloads them afterwards.
+    // The agent, build and queue name what the sync transfers, and they are reloaded afterwards.
     m_autoSaveSuspended = running;
     ui->agentCombo->setEnabled(!running);
     ui->buildCombo->setEnabled(!running);
@@ -553,9 +644,9 @@ void MainWindow::OnRemoteSyncRunningChanged(bool running, RemoteSyncKind kind)
     ui->staticOpponentsBtn->setEnabled(!running);
     ui->skillReferencesBtn->setEnabled(!running);
     ui->metricsCheck->setEnabled(!running);
-    ui->pruneSourceCheck->setEnabled(!running);
+    ui->debugMetricsCheck->setEnabled(!running);
     ui->persistSnapshotsCheck->setEnabled(!running);
-    ui->performanceCoresCheck->setEnabled(!running);
+    ui->machineSettingsBtn->setEnabled(!running);
 
     if (m_debugTab)
         m_debugTab->SetExternalRunActive(pullRunning || m_trainingActive || m_modelBenchmarkActive);
@@ -568,8 +659,7 @@ void MainWindow::OnRemoteSyncRunningChanged(bool running, RemoteSyncKind kind)
     UpdateBuildPromptState();
 }
 
-void MainWindow::OnRemoteSyncFinished(RemoteSyncKind kind, RemoteSyncOutcome outcome, int exitCode)
-{
+void MainWindow::OnRemoteSyncFinished(RemoteSyncKind, RemoteSyncOutcome outcome, int exitCode) {
     switch (outcome) {
     case RemoteSyncOutcome::Succeeded:
         AppendLog("[sync] Done.", Theme::POSITIVE.name());
@@ -582,13 +672,11 @@ void MainWindow::OnRemoteSyncFinished(RemoteSyncKind kind, RemoteSyncOutcome out
         break;
     }
 
-    // A pull's first pass rewrites the preset's settings file, so even one that stopped partway may have changed it;
-    // without a reload, the next auto-save would write the stale in-memory queue back over the pulled segment ids.
-    if (kind == RemoteSyncKind::Pull) {
-        LoadOrCreateForgeSettings();
-        m_paramTestingWidget->ReloadShownPreset();
-        AppendLog("[sync] Reloaded settings from disk.");
-    }
+    // Every sync first adds a remote run's progress to the preset's settings file, so even one that stopped partway may have changed it;
+    // without a reload, the next auto-save would write the stale in-memory queue back over the adopted segment ids.
+    LoadOrCreateForgeSettings();
+    m_paramTestingWidget->ReloadShownPreset();
+    AppendLog("[sync] Reloaded settings from disk.");
 }
 
 // ---------------------------------------------------------------------------
@@ -601,12 +689,19 @@ void MainWindow::UpdateBuildPromptState()
         return;
 
     const bool needsBuild = CurrentBuildName().isEmpty();
+    const bool hasBuild = !needsBuild && !ui->buildCombo->IsCurrentBuildMissing();
     ui->newBuildBtn->setStyleSheet(QString());
 
     const bool anyRunActive = m_trainingActive || m_modelBenchmarkActive || m_debugRenderActive || m_remoteSyncActive;
+    if (m_impactAnalysisWidget)
+        m_impactAnalysisWidget->SetExternalRunActive(anyRunActive);
+
     if (ui->renameBuildBtn)
-        ui->renameBuildBtn->setEnabled(!needsBuild && !anyRunActive && !m_loadedParamTest);
-    ui->continueTrainingBtn->setEnabled(!needsBuild && !anyRunActive && !m_loadedParamTest);
+        ui->renameBuildBtn->setEnabled(hasBuild && !anyRunActive && !m_loadedParamTest);
+
+    // Start also loads a repaired settings file again, which needs no build.
+    const bool canStart = !needsBuild || !m_settingsLoadError.isEmpty();
+    ui->continueTrainingBtn->setEnabled(canStart && !anyRunActive && !m_loadedParamTest);
 
     UpdatePresetControls();
     UpdateRemoteSyncPanelState();

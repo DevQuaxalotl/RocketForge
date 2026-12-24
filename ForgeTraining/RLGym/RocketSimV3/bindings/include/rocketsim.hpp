@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
-/** Generic C++ ownership wrapper. No RocketForge or v2 types are required. **/
+/** Generic C++ ownership wrapper. No RocketForge or v2 types are required. */
 namespace rocketsim_v3 {
     enum class GameMode : uint32_t { Soccar, Hoops, Heatseeker, Snowday, Dropshot, TheVoid };
     enum class MemoryMode : uint32_t { Heavy, Balanced, Light };
@@ -19,7 +19,7 @@ namespace rocketsim_v3 {
         Check(rsf_init(meshPath, silent));
     }
 
-    /** Move-only arena owner. Calls on one arena must not overlap across threads. **/
+    /** Move-only arena owner. Calls on one arena must not overlap across threads. */
     class Arena {
         struct Deleter { void operator()(RsfArena* arena) const { rsf_arena_free(arena); } };
         std::unique_ptr<RsfArena, Deleter> handle;
@@ -42,7 +42,7 @@ namespace rocketsim_v3 {
         Arena(const Arena&) = delete;
         Arena& operator=(const Arena&) = delete;
 
-        /** Borrowed handle; ownership stays with this object. **/
+        /** Borrowed handle; ownership stays with this object. */
         RsfArena* Get() const { return handle.get(); }
         Arena Clone() const { return Arena(rsf_arena_clone(Get())); }
 
@@ -82,7 +82,7 @@ namespace rocketsim_v3 {
 
         void SetBallState(const RsfBallState& state) { Check(rsf_arena_set_ball_state(Get(), &state)); }
 
-        /** Steps with every car's controls and fills the caller-sized buffers in `out`. **/
+        /** Steps with every car's controls and fills the caller-sized buffers in `out`. */
         void StepSnapshot(const std::vector<RsfCarControls>& controls, uint32_t ticks, RsfStepOutput& out) {
             if (controls.size() != out.numCars) throw std::length_error("Controls count must equal out.numCars");
             Check(rsf_arena_step_snapshot(Get(), controls.data(), ticks, &out));
@@ -117,7 +117,7 @@ namespace rocketsim_v3 {
         }
     };
 
-    /** Move-only ball predictor owner. Calls on one predictor must not overlap across threads. **/
+    /** Move-only ball predictor owner. Calls on one predictor must not overlap across threads. */
     class BallPredictor {
         struct Deleter { void operator()(RsfBallPredictor* p) const { rsf_ball_predictor_free(p); } };
         std::unique_ptr<RsfBallPredictor, Deleter> handle;
@@ -127,17 +127,20 @@ namespace rocketsim_v3 {
             if (!handle) throw std::runtime_error(rsf_last_error());
         }
 
-        /** Borrowed handle; ownership stays with this object. **/
+        /** Borrowed handle; ownership stays with this object. */
         RsfBallPredictor* Get() const { return handle.get(); }
         void SetTiles(const std::vector<uint8_t>& tiles) {
             if (tiles.size() > UINT32_MAX) throw std::length_error("Too many tiles");
             Check(rsf_ball_predictor_set_tiles(Get(), tiles.data(), (uint32_t)tiles.size()));
         }
 
-        /** Fills `out` with one state per tick and returns the first scoring index, or -1. **/
-        int32_t Predict(const RsfBallState& start, std::vector<RsfBallState>& out) {
+        /**
+         * Fills `out` with one state per tick and returns the first scoring index, or -1.
+         * keepTiles starts from the tiles as the last prediction left them, for extending it from its final state.
+         */
+        int32_t Predict(const RsfBallState& start, std::vector<RsfBallState>& out, bool keepTiles = false) {
             if (out.size() > INT32_MAX) throw std::length_error("Too many prediction ticks");
-            const int32_t scored = rsf_ball_predict(Get(), &start, (uint32_t)out.size(), out.data());
+            const int32_t scored = rsf_ball_predict(Get(), &start, (uint32_t)out.size(), (uint8_t)keepTiles, out.data());
             if (scored == INT32_MIN) throw std::runtime_error(rsf_last_error());
             return scored;
         }

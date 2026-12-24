@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.23)
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    project(EntityEncoderExample LANGUAGES CXX)
+    set(training "${CMAKE_CURRENT_SOURCE_DIR}/../../../ForgeTraining")
+    if(MSVC)
+        add_compile_options(/bigobj /Zc:__cplusplus)
+    endif()
+    add_subdirectory("${training}/RLGym" RLGym)
+    add_subdirectory("${training}/Learner/Inference" RocketForgeInference)
+endif()
+
+add_executable(EntityEncoderExample Example.cpp EntityEncoder.cpp)
+target_compile_features(EntityEncoderExample PRIVATE cxx_std_20)
+target_link_libraries(EntityEncoderExample PRIVATE RocketForgeInference)

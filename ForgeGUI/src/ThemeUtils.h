@@ -10,14 +10,14 @@ namespace ForgeGUI
 {
 	inline constexpr const char* ColorsEnabledApplicationProperty = "rocketForgeColorsEnabled";
 
-	/** Dynamic QLabel property matched by theme.qss: "muted" for secondary text, "caption" for small muted headings. **/
+	/** Dynamic QLabel property matched by theme.qss: "muted" for secondary text, "caption" for small muted headings. */
 	inline constexpr const char* TextRoleProperty = "textRole";
 
 	/**
 	 * Theme colors for painted cells and item roles, which the style sheet cannot reach.
 	 * They mirror the palette key at the top of resources/theme.qss.
 	 * POSITIVE and NEGATIVE encode a value's sign, so they are never neutralized by the color preference.
-	 **/
+	 */
 	namespace Theme
 	{
 		inline const QColor TEXT("#d8d0bf");
@@ -34,7 +34,7 @@ namespace ForgeGUI
 		inline const QColor COOL("#5aa9c4");
 	}
 
-	/** Mixes accentAmount (0..1) of accent into base. **/
+	/** Mixes accentAmount (0..1) of accent into base. */
 	inline QColor BlendColor(const QColor& base, const QColor& accent, double accentAmount)
 	{
 		const double baseAmount = 1.0 - accentAmount;
@@ -44,7 +44,7 @@ namespace ForgeGUI
 			(int)(base.blue() * baseAmount + accent.blue() * accentAmount));
 	}
 
-	/** Replaces decorative accent colors with the normal label text color when disabled. **/
+	/** Replaces decorative accent colors with the normal label text color when disabled. */
 	inline QColor ApplyColorPreference(const QColor& color, bool colorsEnabled)
 	{
 		if (colorsEnabled || !color.isValid())
@@ -69,7 +69,7 @@ namespace ForgeGUI
 		}
 	}
 
-	/** Neutralizes accent colors in a Qt style sheet while preserving its base theme. **/
+	/** Neutralizes accent colors in a Qt style sheet while preserving its base theme. */
 	inline QString ApplyColorPreference(const QString& styleSheet, bool colorsEnabled)
 	{
 		if (colorsEnabled)
@@ -89,7 +89,7 @@ namespace ForgeGUI
 		return result;
 	}
 
-	/** Returns the application-wide color preference, defaulting to enabled. **/
+	/** Returns the application-wide color preference, defaulting to enabled. */
 	inline bool ApplicationColorsEnabled()
 	{
 		QCoreApplication* application = QCoreApplication::instance();

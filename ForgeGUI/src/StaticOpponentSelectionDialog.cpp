@@ -2,7 +2,7 @@
 #include "FormatUtils.h"
 #include "ThemeUtils.h"
 
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 
 #include <QDialogButtonBox>
 #include <QDoubleValidator>
@@ -31,6 +31,7 @@ namespace
 	constexpr int SourceVersionRole = Qt::UserRole + 3;
 	constexpr int DisplayNameRole = Qt::UserRole + 4;
 	constexpr int MmrLoadedTextRole = Qt::UserRole + 5;
+	constexpr int MmrDefaultTextRole = Qt::UserRole + 6;
 
 	constexpr int FIRST_MMR_COLUMN = 3;
 	constexpr double MMR_LIMIT = 1000000.0;
@@ -93,6 +94,21 @@ namespace
 		}
 	};
 
+	/**
+	 * A reference being added starts from its source's own MMR, measured or given; a cell that already holds a value keeps it.
+	 * Each cell is filled once, so one that the user then clears stays blank when the reference is ticked again.
+	 */
+	void FillBlankMmrCellsFromDefaults(QTreeWidgetItem* item) {
+		for (size_t mode = 0; mode < MMR_MODES.size(); mode++) {
+			const int column = FIRST_MMR_COLUMN + static_cast<int>(mode);
+			const QString defaultText = item->data(column, MmrDefaultTextRole).toString();
+			if (item->text(column).isEmpty() && !defaultText.isEmpty())
+				item->setText(column, defaultText);
+
+			item->setData(column, MmrDefaultTextRole, QVariant());
+		}
+	}
+
 	QString FormatSkillRating(double skillRating, bool hasSkillRating)
 	{
 		if (!hasSkillRating)
@@ -116,13 +132,13 @@ StaticOpponentSelectionDialog::StaticOpponentSelectionDialog(
 	const QString& targetBuildName,
 	bool trainingActive,
 	QWidget* parent,
-	SelectionPurpose purpose) :
-	QDialog(parent),
-	m_targetAgentName(targetAgentName),
-	m_targetBuildName(targetBuildName.isEmpty() ? QString(GGL::DEFAULT_BUILD_NAME) : targetBuildName),
-	m_trainingActive(trainingActive),
-	m_purpose(purpose)
-{
+	SelectionPurpose purpose
+) :
+		QDialog(parent),
+		m_targetAgentName(targetAgentName),
+		m_targetBuildName(targetBuildName.isEmpty() ? QString(RocketForge::DEFAULT_BUILD_NAME) : targetBuildName),
+		m_trainingActive(trainingActive),
+		m_purpose(purpose) {
 	setWindowTitle(PurposeTitle());
 	resize(980, 560);
 
@@ -223,9 +239,9 @@ void StaticOpponentSelectionDialog::Refresh()
 
 	for (const auto& candidate : m_candidates) {
 		const QString agentName = QString::fromStdString(candidate.selection.sourceAgentName);
-		const QString buildName = QString::fromStdString(candidate.selection.sourceBuildName.empty()
-			? std::string(GGL::DEFAULT_BUILD_NAME)
-			: candidate.selection.sourceBuildName);
+		const QString buildName = QString::fromStdString(
+			candidate.selection.sourceBuildName.empty() ? std::string(RocketForge::DEFAULT_BUILD_NAME) : candidate.selection.sourceBuildName
+		);
 		const QString rawStageName = QString::fromStdString(candidate.selection.sourceStageName);
 		const QString stageName = FormatSourceGroupName(rawStageName);
 		const QString versionId = QString::fromStdString(candidate.selection.sourceVersionId);
@@ -271,7 +287,20 @@ void StaticOpponentSelectionDialog::Refresh()
 					versionItem->setText(column, FormatMmr(storedRatings->second.at(MMR_MODES[mode])));
 
 				versionItem->setData(column, MmrLoadedTextRole, versionItem->text(column));
-				versionItem->setToolTip(column, "Blank means pending calibration; clearing a value recalibrates it.");
+
+				QString toolTip = "Blank means pending calibration; clearing a value recalibrates it.";
+				const auto defaultMmr = candidate.defaultReferenceMmr.find(MMR_MODES[mode]);
+
+				// A saved reference stays pinned to its checkpoint, and the source's own rating is for its latest one.
+				const bool alreadyReference = storedRatings != ratingsByKey.end();
+
+				if (!alreadyReference && defaultMmr != candidate.defaultReferenceMmr.end()) {
+					const QString defaultText = FormatMmr(defaultMmr->second);
+					versionItem->setData(column, MmrDefaultTextRole, defaultText);
+					toolTip = QString("Ticking this model fills in its own rating, %1. ").arg(defaultText) + toolTip;
+				}
+
+				versionItem->setToolTip(column, toolTip);
 			}
 
 			versionItem->setFlags(versionItem->flags() | Qt::ItemIsEditable);
@@ -322,13 +351,15 @@ void StaticOpponentSelectionDialog::SaveSelection()
 		RocketForgeTraining::MergeSkillReferenceEdits(onDisk, GatherSkillReferenceEdits()));
 }
 
-void StaticOpponentSelectionDialog::OnItemChanged(QTreeWidgetItem* /*item*/, int column)
-{
+void StaticOpponentSelectionDialog::OnItemChanged(QTreeWidgetItem* item, int column) {
 	if (m_syncingTree)
 		return;
 
 	if (column >= FIRST_MMR_COLUMN && column < NotesColumn())
 		return;
+
+	if (m_purpose == SelectionPurpose::SkillReferences && item->checkState(0) == Qt::Checked)
+		FillBlankMmrCellsFromDefaults(item);
 
 	UpdateSummary();
 }

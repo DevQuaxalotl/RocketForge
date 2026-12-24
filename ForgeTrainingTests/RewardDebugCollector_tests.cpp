@@ -363,3 +363,79 @@ TEST(Collector, ChoicesForAbsentRewardsApplyOnceTheyAppear) {
 	EXPECT_FALSE(roster[1].desiredEnabled);
 	EXPECT_FALSE(roster[2].desiredEnabled);
 }
+
+TEST(Collector, NormalizationKeepsZeroAndTheSignOfAPenalty) {
+	class RangedReward : public FakeReward {
+	public:
+		RangedReward(const std::string& name, RLGC::RewardValueRange range) :
+				FakeReward(name, RLGC::RewardCategory::CONTINUOUS, true),
+				_range(range) {}
+
+		RLGC::RewardValueRange GetValueRange() const override { return _range; }
+
+	private:
+		RLGC::RewardValueRange _range;
+	};
+
+	RangedReward penalty("penalty", {-1.f, 0.f});
+	RangedReward negated("negated", {0.f, 1.f});
+	RangedReward strong("strong", {-1.f, 1.f});
+	ForgeDebug::RewardDebugCollector collector;
+	collector.Initialize({{&penalty, 2.f}, {&negated, -4.f}, {&strong, 8.f}});
+
+	struct Case {
+		ForgeDebug::NormalizationMode mode;
+		std::vector<float> values;
+		std::vector<float> expected;
+	};
+
+	using ForgeDebug::NormalizationMode;
+	const std::vector<float> none = {0.f, 0.f, 0.f};
+	const std::vector<float> half = {-0.5f, 0.5f, -0.5f};
+	const Case cases[] = {
+		{NormalizationMode::PER_REWARD_NORMALIZED, none, none},
+		{NormalizationMode::PER_REWARD_NORMALIZED, half, {-0.5f, -0.5f, -0.5f}},
+		{NormalizationMode::CATEGORY_NORMALIZED, none, none},
+		{NormalizationMode::CATEGORY_NORMALIZED, half, {-0.125f, -0.25f, -0.5f}},
+		{NormalizationMode::PROPORTIONAL_EVENT_CONTINUOUS, none, none},
+		{NormalizationMode::PROPORTIONAL_EVENT_CONTINUOUS, half, {-0.125f, -0.25f, -0.5f}},
+	};
+
+	RLGC::Player player;
+	RLGC::GameState state;
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testing::Message() << "mode " << static_cast<int>(testCase.mode) << ", first value " << testCase.values[0]);
+		collector.SetNormalizationMode(testCase.mode);
+		collector.RecordStep(testCase.values, testCase.values, 0.f, player, state);
+		const std::vector<ForgeDebug::RewardDebugData>& rewards = collector.GetSnapshot().rewards;
+		ASSERT_EQ(rewards.size(), testCase.expected.size());
+
+		for (size_t i = 0; i < rewards.size(); ++i)
+			EXPECT_FLOAT_EQ(rewards[i].normalizedValue, testCase.expected[i]) << rewards[i].name;
+	}
+}
+
+TEST(Collector, AFadingEventKeepsItsValue) {
+	Fixture f;
+	ForgeDebug::RewardDebugCollector collector;
+	collector.Initialize(f.weighted);
+	collector.SetDebugSelection({"c"});
+
+	RLGC::Player player;
+	RLGC::GameState state;
+	const std::vector<float> fired = {0.f, 0.f, 1.f};
+	const std::vector<float> quiet = {0.f, 0.f, 0.f};
+	const float stepSeconds = collector.config.eventDecayDuration / 2;
+
+	// The GUI can miss the snapshot of the step the event fired on, so later ones have to carry its value.
+	collector.RecordStep(fired, fired, stepSeconds, player, state);
+	collector.RecordStep(quiet, quiet, stepSeconds, player, state);
+	const ForgeDebug::RewardDebugData fading = collector.GetSnapshot().rewards.at(0);
+	EXPECT_EQ(fading.weightedValue, 0.f);
+	EXPECT_EQ(fading.lastEventWeightedValue, 1.f);
+	EXPECT_EQ(fading.lastEventNormalizedValue, 1.f);
+
+	collector.RecordStep(quiet, quiet, stepSeconds, player, state);
+	EXPECT_EQ(collector.GetSnapshot().rewards.at(0).lastEventWeightedValue, 0.f);
+}

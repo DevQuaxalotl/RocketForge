@@ -10,17 +10,21 @@
 #   ./tools/build/build_and_test.sh                 # configure + build, then run the tests
 #   ./tools/build/build_and_test.sh --skip-config   # build only (faster when no new .cpp added)
 #   ./tools/build/build_and_test.sh --no-tests      # build the trainer only
+#   ./tools/build/build_and_test.sh --gui           # also build ForgeGUI and run its offscreen tests (needs Qt 6:
+#                                                   #   sudo apt install qt6-base-dev libqt6sql6-sqlite libgl1-mesa-dev)
 #   ./tools/build/build_and_test.sh --smoke         # also run a ~5-min GPU smoke-train (no metrics) at the end
 set -euo pipefail
 
 SKIP_CONFIG=0
 RUN_TESTS=1
 SMOKE=0
+GUI=0
 for arg in "$@"; do
   case "$arg" in
     --skip-config) SKIP_CONFIG=1 ;;
     --no-tests)    RUN_TESTS=0 ;;
     --smoke)       SMOKE=1 ;;
+    --gui)         GUI=1 ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -29,14 +33,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
 cd "$REPO_ROOT"
 
-BUILD_DIR="$REPO_ROOT/out/build/forge-console-linux"
+if [ "$GUI" -eq 1 ]; then
+  PRESET=forge-gui-linux
+  BUILD_PRESET=build-gui-linux
+else
+  PRESET=forge-console-linux
+  BUILD_PRESET=build-console-linux
+fi
+BUILD_DIR="$REPO_ROOT/out/build/$PRESET"
 
 if [ "$SKIP_CONFIG" -eq 0 ]; then
-  echo "==> Configuring forge-console-linux preset..."
-  if [ "$RUN_TESTS" -eq 1 ]; then
-    cmake --preset forge-console-linux -DROCKETFORGE_BUILD_TESTS=ON
+  echo "==> Configuring $PRESET preset..."
+  if [ "$RUN_TESTS" -eq 1 ] && [ "$GUI" -eq 0 ]; then
+    cmake --preset "$PRESET" -DROCKETFORGE_BUILD_TESTS=ON
   else
-    cmake --preset forge-console-linux
+    cmake --preset "$PRESET"
   fi
 fi
 
@@ -49,8 +60,14 @@ TARGETS=(ForgeConsoleTrainer)
 if [ "$RUN_TESTS" -eq 1 ]; then
   TARGETS+=(ForgeTrainingTests)
 fi
+if [ "$GUI" -eq 1 ]; then
+  TARGETS+=(ForgeGUI)
+  if [ "$RUN_TESTS" -eq 1 ]; then
+    TARGETS+=(ForgeModelBenchmarkPickerTests ForgeModelBenchmarkSavedResultsTests ForgeTrainingDashboardTests)
+  fi
+fi
 echo "==> Building ${TARGETS[*]}..."
-cmake --build --preset build-console-linux --target "${TARGETS[@]}"
+cmake --build --preset "$BUILD_PRESET" --target "${TARGETS[@]}"
 
 TRAINER="$BUILD_DIR/bin/ForgeConsoleTrainer"
 if [ ! -x "$TRAINER" ]; then
@@ -67,10 +84,15 @@ if [ "$RUN_TESTS" -eq 1 ]; then
   fi
   echo "==> Running ForgeTrainingTests..."
   "$TESTS"
+  ctest --test-dir "$BUILD_DIR" -R '^PythonBoundary$' --output-on-failure --no-tests=error
+  if [ "$GUI" -eq 1 ]; then
+    echo "==> Running the offscreen GUI tests..."
+    ctest --test-dir "$BUILD_DIR" -R '^(BenchmarkGUI|TrainingGUI)\.' --output-on-failure --no-tests=error
+  fi
 fi
 
 if [ "$SMOKE" -eq 1 ]; then
-  echo "==> Running smoke-train (train --agent example-agent --stage example-ball-chase --new --no-metrics)..."
+  echo "==> Running smoke-train (train --agent example-agent --stage example-basic-score --new --no-metrics)..."
   echo "    Let it run a few minutes, then stop with Ctrl+C and confirm a checkpoint was written."
-  "$TRAINER" train --agent example-agent --stage example-ball-chase --new --no-metrics
+  "$TRAINER" train --agent example-agent --stage example-basic-score --new --no-metrics
 fi

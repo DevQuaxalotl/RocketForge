@@ -21,7 +21,7 @@ namespace ForgeDebug {
 	 *
 	 * The pointer stored in InferenceDebugRenderConfig::debugRenderer is
 	 * non-owning; the caller must ensure the renderer outlives the render loop.
-	 **/
+	 */
 	class IDebugRenderer {
 	public:
 		virtual ~IDebugRenderer() = default;
@@ -30,10 +30,10 @@ namespace ForgeDebug {
 		 * Called each frame on the trainer thread before Render().
 		 * Implementations may apply pending user-initiated setting changes to
 		 * the collector. Default implementation does nothing.
-		 **/
+		 */
 		virtual void ApplyPendingSettings(RewardDebugCollector& collector, const RLGC::GameState& gs) {}
 
-		/** Called each frame with the latest reward debug snapshot. **/
+		/** Called each frame with the latest reward debug snapshot. */
 		virtual void Render(const RewardDebugSnapshot& snapshot) = 0;
 	};
 

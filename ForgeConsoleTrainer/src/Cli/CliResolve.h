@@ -3,8 +3,9 @@
 #include "CliArgs.h"
 
 #include "Storage/BuildStorage.h"
+#include "TrainingSetup/SegmentVersioning.h"
 
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 
 #include <filesystem>
 #include <memory>
@@ -57,13 +58,13 @@ std::filesystem::path SettingsPathForPreset(const CliArgs& args, const std::stri
 std::string ResolveStage(const CliArgs& args, bool required);
 
 /**
- * --build validated against the agent's builds, else the settings file's buildName, else GGL::DEFAULT_BUILD_NAME.
+ * --build validated against the agent's builds, else the settings file's buildName, else RocketForge::DEFAULT_BUILD_NAME.
  * Throws CliUsageError when an explicit --file is missing, and CliRuntimeError when the settings file fails to load.
  */
 std::string ResolveBuild(const CliArgs& args, const std::string& agentName, const std::filesystem::path& settingsPath);
 
 /** --segment, else the build's active segment; throws CliRuntimeError when the build has neither. */
-GGL::SegmentVersionSummary ResolveSegment(const CliArgs& args, const std::string& agentName, const std::string& buildName);
+RocketForge::SegmentVersionSummary ResolveSegment(const CliArgs& args, const std::string& agentName, const std::string& buildName);
 
 /** --checkpoint timesteps, else the newest checkpoint; autosaves count, and a durable checkpoint wins a tie. */
 RocketForgeTraining::ResolvedCheckpoint ResolveCheckpoint(const CliArgs& args, const std::filesystem::path& segmentRoot);

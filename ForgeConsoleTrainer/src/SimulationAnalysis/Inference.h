@@ -2,16 +2,18 @@
 
 #include "SimulationAnalysisTypes.h"
 
-#include <GigaLearnInfer/ModelManager.h>
-#include <GigaLearnInfer/Models.h>
 #include <RLGymCPP/ActionParsers/ActionParser.h>
 #include <RLGymCPP/ObsBuilders/ObsBuilder.h>
 
+namespace RocketForge {
+	class NetworkSet;
+}
+
 namespace RocketForge::SimulationAnalysis
 {
-	/** Runs the one-player policy inference path and keeps the obs/mask used for tracing. **/
+	/** Runs the one-player policy inference path and keeps the obs/mask used for tracing. */
 	InferenceTrace InferActionTrace(
-		GGL::ModelSet& models,
+		const NetworkSet& models,
 		RLGC::ObsBuilder& obsBuilder,
 		RLGC::ActionParser& actionParser,
 		const RLGC::Player& player,
@@ -19,5 +21,7 @@ namespace RocketForge::SimulationAnalysis
 		int obsSize,
 		int numActions,
 		bool deterministic,
-		float temperature);
+		float temperature,
+		float minActionProbability
+	);
 }

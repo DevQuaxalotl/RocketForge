@@ -30,5 +30,7 @@ namespace RLGC {
 		virtual bool IsTruncation() {
 			return true;
 		}
+
+		std::string DescribeSettings() const override { return SettingsText({{"seconds", maxTime}}); }
 	};
 }

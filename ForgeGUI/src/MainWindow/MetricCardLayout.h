@@ -20,4 +20,7 @@ namespace ForgeGUI
 
     /** Adds a "name: value" row to a card's grid. */
     void AddMetricRow(QGridLayout* layout, int row, const QString& name, QLabel* value);
+
+    /** The name label beside a card row's value label, or nullptr when value isn't the value of a card grid row. */
+    QLabel* MetricRowNameLabel(const QLabel* value);
 }

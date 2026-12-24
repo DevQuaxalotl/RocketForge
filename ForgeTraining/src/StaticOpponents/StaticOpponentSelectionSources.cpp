@@ -5,14 +5,19 @@
 #include "Storage/ImportedModelStorage.h"
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeInference/Networks/ModelNames.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
+#include <RocketForgeLearner/Ratings/StoredSkillRatings.h>
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -65,7 +70,7 @@ namespace
 		const std::optional<RocketForge::TrainingSetupSnapshot> saved =
 			RocketForge::LoadExistingTrainingSetupSnapshot(versionRoot / RocketForge::TrainingSetupSnapshot::FILE_NAME);
 		if (isSegment || saved)
-			return RocketForge::ResolveSavedAgentSetup(saved, CaptureSourceAgentSetup(entry));
+			return RocketForge::ResolvePlayingAgentSetup(saved, CaptureSourceAgentSetup(entry));
 
 		if (entry.agentSetup.has_value())
 			return entry.agentSetup.value();
@@ -76,7 +81,7 @@ namespace
 	{
 		using nlohmann::json;
 
-		const fs::path statsPath = modelFolder / "RUNNING_STATS.json";
+		const fs::path statsPath = modelFolder / RocketForge::RUNNING_STATS_FILE_NAME;
 		if (!fs::exists(statsPath))
 			return 0;
 
@@ -112,7 +117,7 @@ RocketForgeTraining::StaticOpponentSelectionInternal::SourceVersionSnapshot Rock
 		if (versionRoot.empty() || !fs::exists(versionRoot))
 			throw std::runtime_error("Imported model folder not found: " + MakeDisplayName(entry));
 
-		const fs::path modelFolder = GGL::TrainingStorage::ResolveModelFolder(versionRoot);
+		const fs::path modelFolder = RocketForge::CheckpointFolders::ResolveModelFolder(versionRoot);
 		if (modelFolder.empty())
 			throw std::runtime_error("Imported model folder has no loadable models: " + MakeDisplayName(entry));
 
@@ -122,16 +127,17 @@ RocketForgeTraining::StaticOpponentSelectionInternal::SourceVersionSnapshot Rock
 		return { entry, versionRoot, modelFolder };
 	}
 
-	if (BuildStorage::TryParseSegmentId(entry.sourceVersionId).has_value()) {
+	if (BuildStorage::TryParseSegmentRevision(entry.sourceVersionId).has_value()) {
 		BuildStorage buildStorage(
 			ResolveAgentModelsFolder(entry.sourceAgentName),
-			entry.sourceBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : entry.sourceBuildName);
+			entry.sourceBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : entry.sourceBuildName
+		);
 		std::optional<TrainingSegmentMetadata> segment = buildStorage.LoadSegmentById(entry.sourceVersionId);
 		if (!segment.has_value())
 			throw std::runtime_error("Static opponent source segment not found: " + MakeDisplayName(entry));
 
-		const fs::path latestCheckpoint = GGL::TrainingStorage::GetMostRecentCheckpointIn(
-			buildStorage.SegmentCheckpointsRoot(segment->folderName));
+		const fs::path latestCheckpoint =
+			RocketForge::CheckpointFolders::GetMostRecentCheckpointIn(buildStorage.SegmentCheckpointsRoot(segment->folderName));
 		if (latestCheckpoint.empty() || !fs::exists(latestCheckpoint))
 			throw std::runtime_error("Static opponent source checkpoint not found: " + MakeDisplayName(entry));
 
@@ -179,7 +185,7 @@ std::optional<RocketForgeTraining::StaticOpponentSelectionEntry> RocketForgeTrai
 
 	StaticOpponentSelectionEntry entry = rawEntry;
 	const bool isImported = IsImportedModelEntry(entry);
-	const std::string buildName = entry.sourceBuildName.empty() ? GGL::DEFAULT_BUILD_NAME : entry.sourceBuildName;
+	const std::string buildName = entry.sourceBuildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : entry.sourceBuildName;
 
 	try {
 		if (entry.sourceAgentName.empty() || entry.sourceVersionId.empty())
@@ -231,6 +237,29 @@ std::vector<RocketForgeTraining::StaticOpponentSelectionEntry> RocketForgeTraini
 	return filled;
 }
 
+void RocketForgeTraining::StaticOpponentSelectionInternal::AddMeasuredRatings(
+	StaticOpponentCandidate& candidate,
+	const fs::path& modelFolder
+) {
+	const fs::path statsPath = modelFolder / RocketForge::RUNNING_STATS_FILE_NAME;
+	std::ifstream file(statsPath);
+	const bool allowExceptions = false;
+	const nlohmann::json stats = nlohmann::json::parse(file, nullptr, allowExceptions);
+	const std::map<std::string, double> measured = RocketForge::MeasuredCheckpointSkillRatings(stats, statsPath.string());
+
+	const std::optional<double> average = RocketForge::AverageSkillRating(measured);
+	candidate.hasSkillRating = average.has_value();
+	candidate.skillRating = average.value_or(0.0);
+
+	// Values given by hand may be on another scale, so measured ones never fill the gaps between them.
+	// Ratings without a scale version come from saves that were never converted, whose scale was smaller.
+	if (!candidate.defaultReferenceMmr.empty() || !stats.contains(RocketForge::MMR_SCALE_KEY))
+		return;
+
+	for (const auto& [mode, rating] : measured)
+		candidate.defaultReferenceMmr.emplace(mode, static_cast<float>(rating));
+}
+
 void RocketForgeTraining::StaticOpponentSelectionInternal::AppendDirectStaticCandidates(
 	const std::string& targetAgentName,
 	const std::set<std::string>& selectedKeys,
@@ -252,7 +281,7 @@ void RocketForgeTraining::StaticOpponentSelectionInternal::AppendDirectStaticCan
 				if (folderName.empty() || seenFolderNames.contains(folderName))
 					continue;
 
-				const fs::path modelFolder = GGL::TrainingStorage::ResolveModelFolder(folderEntry.path());
+				const fs::path modelFolder = RocketForge::CheckpointFolders::ResolveModelFolder(folderEntry.path());
 				if (modelFolder.empty())
 					continue;
 
@@ -272,6 +301,10 @@ void RocketForgeTraining::StaticOpponentSelectionInternal::AppendDirectStaticCan
 					? metadata->latestTimesteps
 					: ReadStaticTimesteps(modelFolder);
 				candidate.selected = selectedKeys.contains(MakeSelectionKey(candidate.selection));
+				if (metadata)
+					candidate.defaultReferenceMmr = metadata->defaultReferenceMmr;
+
+				AddMeasuredRatings(candidate, modelFolder);
 				candidates.push_back(std::move(candidate));
 			}
 		}

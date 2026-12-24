@@ -1,5 +1,7 @@
 #include "Storage/BuildStorage.h"
 
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
+
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -26,7 +28,7 @@ int main(int argc, char** argv)
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 
-		RocketForgeTraining::BuildStorage storage(root, GGL::DEFAULT_BUILD_NAME);
+		RocketForgeTraining::BuildStorage storage(root, RocketForge::DEFAULT_BUILD_NAME);
 		for (int i = 0; i < 20; ++i) {
 			if (std::string(argv[1]) == "repair") {
 				(void)storage.ListBuilds();

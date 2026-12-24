@@ -11,7 +11,7 @@ namespace RLGC {
 	 * Derive as `class MyReward : public PerPlayerReward<MyReward>`, naming your own class.
 	 * A class derived from MyReward falls back to the plain path, so it can still override GetAllRewards.
 	 * Deriving from Reward directly is fine when the speed doesn't matter.
-	 **/
+	 */
 	template<typename ExactReward>
 	class PerPlayerReward : public Reward {
 	public:

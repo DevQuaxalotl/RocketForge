@@ -10,41 +10,44 @@ namespace RocketForgeTraining::SubmittalExportInternal
 	{
 		std::string MakeMinimalRLBotCMake()
 		{
-			return
-				"cmake_minimum_required(VERSION 3.8)\n\n"
-				"project(RLBot)\n\n"
-				"include(cmake/PrepareCppInterface.cmake)\n"
-				"prepare_cpp_interface(\n"
-				"    \"${CMAKE_CURRENT_SOURCE_DIR}/inc/cpp-interface\"\n"
-				"    \"${CMAKE_CURRENT_SOURCE_DIR}/patches/cpp-interface.patch\"\n"
-				"    RLBOT_CPP_SOURCE_DIR)\n"
-				"add_subdirectory(\"${RLBOT_CPP_SOURCE_DIR}\" \"${CMAKE_CURRENT_BINARY_DIR}/inc/cpp-interface\")\n\n"
-				"# Torch-linked runtime core.\n"
-				"add_executable(RLBotCore\n"
-				"    src/Runtime/PortableMain.cpp\n"
-				"    src/Runtime/RLBotClient.cpp\n"
-				"    src/Runtime/RLBotCapture.cpp\n"
-				"    src/Runtime/RLBotDevice.cpp\n"
-				"    src/Runtime/RLBotPolicyRuntime.cpp\n"
-				"    src/Runtime/RunRLBot.cpp\n"
-				")\n"
-				"set_target_properties(RLBotCore PROPERTIES OUTPUT_NAME ${RLBOT_CORE_NAME})\n"
-				"target_include_directories(RLBotCore PRIVATE src)\n"
-				"target_compile_features(RLBotCore PRIVATE cxx_std_20)\n"
-				"target_compile_definitions(RLBotCore PRIVATE\n"
-				"    PROJECT_ROOT=\"${CMAKE_SOURCE_DIR}\"\n"
-				"    RLBOT_USE_GPU=$<IF:$<BOOL:${RLBOT_USE_GPU}>,1,0>\n"
-				"    RLBOT_HAS_CUDA=$<BOOL:${RLBOT_USE_GPU}>\n"
-				")\n"
-				"target_link_libraries(RLBotCore PUBLIC GigaLearnInfer Agents RLBotCPP-static)\n\n"
-				"# Dependency-free launcher which resolves RLBot's shared Torch runtime.\n"
-				"add_executable(RLBot src/Runtime/RLBotLauncher.cpp)\n"
-				"target_compile_features(RLBot PRIVATE cxx_std_20)\n"
-				"target_compile_definitions(RLBot PRIVATE RLBOT_USE_GPU=$<BOOL:${RLBOT_USE_GPU}>)\n"
-				"add_dependencies(RLBot RLBotCore)\n"
-				"if(WIN32)\n"
-				"    target_link_libraries(RLBot PRIVATE shell32)\n"
-				"endif()\n";
+			return "cmake_minimum_required(VERSION 3.8)\n\n"
+				   "project(RLBot)\n\n"
+				   "include(cmake/PrepareCppInterface.cmake)\n"
+				   "prepare_cpp_interface(\n"
+				   "    \"${CMAKE_CURRENT_SOURCE_DIR}/inc/cpp-interface\"\n"
+				   "    \"${CMAKE_CURRENT_SOURCE_DIR}/patches/cpp-interface.patch\"\n"
+				   "    RLBOT_CPP_SOURCE_DIR)\n"
+				   "add_subdirectory(\"${RLBOT_CPP_SOURCE_DIR}\" \"${CMAKE_CURRENT_BINARY_DIR}/inc/cpp-interface\")\n\n"
+				   "# Torch-linked runtime core.\n"
+				   "add_executable(RLBotCore\n"
+				   "    src/Runtime/PortableMain.cpp\n"
+				   "    src/Runtime/RLBotClient.cpp\n"
+				   "    src/Runtime/RLBotCapture.cpp\n"
+				   "    src/Runtime/RLBotDevice.cpp\n"
+				   "    src/Runtime/RLBotPacketConversion.cpp\n"
+				   "    src/Runtime/RLBotPolicyRuntime.cpp\n"
+				   "    src/Runtime/RLBotSelfTest.cpp\n"
+				   "    src/Runtime/RLBotShadowArena.cpp\n"
+				   "    src/Runtime/RLBotTiming.cpp\n"
+				   "    src/Runtime/RunRLBot.cpp\n"
+				   ")\n"
+				   "set_target_properties(RLBotCore PROPERTIES OUTPUT_NAME ${RLBOT_CORE_NAME})\n"
+				   "target_include_directories(RLBotCore PRIVATE src)\n"
+				   "target_compile_features(RLBotCore PRIVATE cxx_std_20)\n"
+				   "target_compile_definitions(RLBotCore PRIVATE\n"
+				   "    PROJECT_ROOT=\"${CMAKE_SOURCE_DIR}\"\n"
+				   "    RLBOT_USE_GPU=$<IF:$<BOOL:${RLBOT_USE_GPU}>,1,0>\n"
+				   "    RLBOT_HAS_CUDA=$<BOOL:${RLBOT_USE_GPU}>\n"
+				   ")\n"
+				   "target_link_libraries(RLBotCore PUBLIC RocketForgeInference Agents RLBotCPP-static)\n\n"
+				   "# Dependency-free launcher which resolves RLBot's shared Torch runtime.\n"
+				   "add_executable(RLBot src/Runtime/RLBotLauncher.cpp)\n"
+				   "target_compile_features(RLBot PRIVATE cxx_std_20)\n"
+				   "target_compile_definitions(RLBot PRIVATE RLBOT_USE_GPU=$<BOOL:${RLBOT_USE_GPU}>)\n"
+				   "add_dependencies(RLBot RLBotCore)\n"
+				   "if(WIN32)\n"
+				   "    target_link_libraries(RLBot PRIVATE shell32)\n"
+				   "endif()\n";
 		}
 
 		std::string MakeMinimalRLBotCppInterfaceCMake(const fs::path& sourcePath)
@@ -105,9 +108,17 @@ namespace RocketForgeTraining::SubmittalExportInternal
 			"src/Runtime/RLBotDevice.cpp",
 			"src/Runtime/RLBotDevice.h",
 			"src/Runtime/RLBotClientExtension.h",
+			"src/Runtime/RLBotPacketConversion.cpp",
+			"src/Runtime/RLBotPacketConversion.h",
 			"src/Runtime/RLBotPolicyObserver.h",
 			"src/Runtime/RLBotPolicyRuntime.cpp",
 			"src/Runtime/RLBotPolicyRuntime.h",
+			"src/Runtime/RLBotSelfTest.cpp",
+			"src/Runtime/RLBotSelfTest.h",
+			"src/Runtime/RLBotShadowArena.cpp",
+			"src/Runtime/RLBotShadowArena.h",
+			"src/Runtime/RLBotTiming.cpp",
+			"src/Runtime/RLBotTiming.h",
 			"src/Runtime/RunRLBot.cpp",
 			"src/Runtime/RunRLBot.h",
 		};

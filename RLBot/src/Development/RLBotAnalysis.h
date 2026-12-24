@@ -18,7 +18,7 @@ struct RLBotPolicyInferenceResult {
     std::vector<float> actionProbabilities;
 };
 
-/** Values captured from one bot during an RLBot callback. **/
+/** Values captured from one bot during an RLBot callback. */
 struct RLBotAnalysisSample {
     unsigned index;
     const RLGC::Player& player;
@@ -58,7 +58,7 @@ struct RLBotAnalysisSample {
 /**
  * Development-only RLBot testing recorder.
  * Normal bot execution can ignore this class unless the testing flag is enabled.
- **/
+ */
 class RLBotAnalysis {
 public:
     RLBotAnalysis(unsigned team, const std::unordered_set<unsigned>& indices);

@@ -18,15 +18,27 @@ set(RLBOT_RUNTIME_SOURCES
     src/Runtime/RLBotClient.cpp
     src/Runtime/RLBotCapture.cpp
     src/Runtime/RLBotDevice.cpp
+    src/Runtime/RLBotPacketConversion.cpp
     src/Runtime/RLBotPolicyRuntime.cpp
+    src/Runtime/RLBotSelfTest.cpp
+    src/Runtime/RLBotShadowArena.cpp
+    src/Runtime/RLBotTiming.cpp
     src/Runtime/RunRLBot.cpp)
 set(RLBOT_DEVELOPMENT_SOURCES
     src/Development/Main.cpp
     src/Development/RLBotAnalysis.cpp
     src/Development/RLBotDevelopmentExtension.cpp
+    src/Development/RLBotTrackingScore.cpp
     src/Development/RLBotWallDashDrill.cpp)
 add_executable(RLBot ${RLBOT_RUNTIME_SOURCES} ${RLBOT_DEVELOPMENT_SOURCES})
+rocketforge_long_path_aware(RLBot)
 target_include_directories(RLBot PRIVATE src)
+
+# Every exported segment holds its own copy of RLBot.exe, so keep the file small.
+# Outside Release, MSVC keeps functions that nothing calls and pads the image for incremental linking.
+if(MSVC)
+    target_link_options(RLBot PRIVATE "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>")
+endif()
 
 # Set C++ version to 20
 set_target_properties(RLBot PROPERTIES LINKER_LANGUAGE CXX)
@@ -38,7 +50,7 @@ else()
 endif()
 
 # Add agents you want RLBot to access here
-target_link_libraries(RLBot PUBLIC GigaLearnInfer Agents RLBotCPP-static)
+target_link_libraries(RLBot PUBLIC RocketForgeInference Agents RLBotCPP-static)
 
 function(get_rlbot_agent_name AGENT_DIR OUT_VAR)
     set(AGENT_NAME "")
@@ -136,9 +148,14 @@ if(RLBOT_BUILD_TESTS)
 
     add_executable(RLBotHivemindTests
         tests/Hivemind_tests.cpp
+        tests/PacketConversion_tests.cpp
+        tests/ShadowArena_tests.cpp
+        tests/Timing_tests.cpp
+        tests/TrackingScore_tests.cpp
         ${RLBOT_RUNTIME_SOURCES}
         src/Development/RLBotAnalysis.cpp
         src/Development/RLBotDevelopmentExtension.cpp
+        src/Development/RLBotTrackingScore.cpp
         src/Development/RLBotWallDashDrill.cpp
         ${CMAKE_SOURCE_DIR}/ForgeTrainingTests/GTestMain.cpp
         ${CMAKE_SOURCE_DIR}/ForgeTrainingTests/TestSupport.cpp)
@@ -146,6 +163,6 @@ if(RLBOT_BUILD_TESTS)
     target_compile_features(RLBotHivemindTests PRIVATE cxx_std_20)
     target_compile_definitions(RLBotHivemindTests PRIVATE
         PROJECT_ROOT="${CMAKE_SOURCE_DIR}" FORGE_SOURCE_DIR="${CMAKE_SOURCE_DIR}" RLBOT_USE_GPU=0)
-    target_link_libraries(RLBotHivemindTests PRIVATE GigaLearnInfer Agents RLBotCPP-static GTest::gtest)
+    target_link_libraries(RLBotHivemindTests PRIVATE RocketForgeInference Agents RLBotCPP-static GTest::gtest)
     gtest_discover_tests(RLBotHivemindTests DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 120 LABELS RLBot)
 endif()

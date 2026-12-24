@@ -1,7 +1,8 @@
 #include <RocketSim/BallPredTracker.h>
 
-#include "Backend/ArenaBackend.h"
+#include <RocketSim/ArenaBackend.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace RocketSim {
@@ -18,6 +19,13 @@ BallPredTracker::BallPredTracker(Arena* arena, size_t numPredTicks) : numPredTic
 
 BallPredTracker::~BallPredTracker() {
 	delete ballPredArena;
+}
+
+size_t BallPredTracker::TicksForTime(float seconds, float tickRate) {
+	// Dividing by the tick time can give one tick less than multiplying by the rate.
+	// Models trained on the divided count, so it has to stay.
+	const float predTickTime = 1.f / tickRate;
+	return std::max(1, static_cast<int>(seconds / predTickTime));
 }
 
 void BallPredTracker::SetNumPredTicks(size_t newNumPredTicks) {
@@ -75,7 +83,7 @@ void BallPredTracker::UpdatePredManual(const BallState& curBallState, int ticksS
 					predScoreStepIndex = -1;
 			}
 
-			PredictRemainingTicks();
+			PredictRemainingTicks(PredictionStart::CONTINUED);
 		} else {
 			needsFullRepred = true;
 		}
@@ -100,10 +108,10 @@ void BallPredTracker::ForceUpdateAllPred(const BallState& initialBallState) {
 	if (ballPredArena->IsBallScored())
 		predScoreStepIndex = 0;
 
-	PredictRemainingTicks();
+	PredictRemainingTicks(PredictionStart::FRESH);
 }
 
-void BallPredTracker::PredictRemainingTicks() {
+void BallPredTracker::PredictRemainingTicks(PredictionStart startType) {
 	if (predData.size() >= numPredTicks)
 		return;
 
@@ -111,12 +119,19 @@ void BallPredTracker::PredictRemainingTicks() {
 	const int numNewTicks = static_cast<int>(numPredTicks - firstNewIndex);
 	const BallState start = predData.back();
 
+	auto predict = [&](BallState* out) {
+		EngineBackend::ArenaBackend& backend = *ballPredArena->_backend;
+
+		return startType == PredictionStart::CONTINUED ? backend.ContinuePrediction(start, numNewTicks, out)
+													   : backend.PredictBall(start, numNewTicks, out);
+	};
+
 	int firstScoringTick;
 	if (BallState* inPlace = predData.AppendContiguous(numNewTicks)) {
-		firstScoringTick = ballPredArena->_backend->PredictBall(start, numNewTicks, inPlace);
+		firstScoringTick = predict(inPlace);
 	} else {
 		_predictScratch.resize(numNewTicks);
-		firstScoringTick = ballPredArena->_backend->PredictBall(start, numNewTicks, _predictScratch.data());
+		firstScoringTick = predict(_predictScratch.data());
 		for (const BallState& state : _predictScratch)
 			predData.Push(state);
 	}

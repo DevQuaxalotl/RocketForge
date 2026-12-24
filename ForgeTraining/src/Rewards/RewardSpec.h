@@ -38,6 +38,9 @@ namespace RocketForge
 		 */
 		AdaptiveWeightConfig adaptiveSettings = {};
 
+		/** Copied to RLGC::WeightedReward::reachGated when the stage resolves its rewards. */
+		bool reachGated = false;
+
 		RewardSpec() = default;
 		RewardSpec(RLGC::Reward* reward, float weight)
 			: state(std::make_shared<RewardSpecState>(reward)), weight(weight) {}

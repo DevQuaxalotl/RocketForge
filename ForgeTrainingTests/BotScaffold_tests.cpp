@@ -9,8 +9,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#define popen _popen
+#define pclose _pclose
+#endif
 
 namespace fs = std::filesystem;
 using namespace RocketForge;
@@ -179,6 +185,47 @@ namespace
 		return files;
 	}
 
+	/**
+	 * Lists the files under root that belong to the template: those git tracks, plus new ones it doesn't ignore.
+	 * Ignored data, such as a developer's saved models, isn't part of the template.
+	 * Walks the folder instead when git isn't available or root isn't in a repository.
+	 */
+	std::vector<fs::path> ListTemplateFiles(const fs::path& root) {
+		std::vector<fs::path> files;
+		const std::string command = "git -C \"" + root.string() + "\" ls-files --cached --others --exclude-standard 2>&1";
+		FILE* pipe = popen(command.c_str(), "r");
+		std::string output;
+
+		if (pipe) {
+			char buffer[4096];
+			while (fgets(buffer, sizeof(buffer), pipe))
+				output += buffer;
+		}
+
+		const bool gitListed = pipe && pclose(pipe) == 0;
+
+		if (gitListed) {
+			std::istringstream lines(output);
+			std::string line;
+			while (std::getline(lines, line)) {
+				while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+					line.pop_back();
+
+				if (!line.empty() && fs::is_regular_file(root / line))
+					files.emplace_back(line);
+			}
+
+			return files;
+		}
+
+		for (const fs::directory_entry& entry : fs::recursive_directory_iterator(root)) {
+			if (entry.is_regular_file())
+				files.push_back(fs::relative(entry.path(), root));
+		}
+
+		return files;
+	}
+
 	bool IsEmptyDirectory(const fs::path& path)
 	{
 		return fs::is_directory(path) && fs::directory_iterator(path) == fs::directory_iterator();
@@ -198,11 +245,7 @@ TEST(BotScaffold, ExampleBotFilesAreAllClassified)
 	ASSERT_TRUE(fs::is_directory(root));
 
 	const std::vector<fs::path>& copyList = ExampleBotCopyList();
-	for (const fs::directory_entry& entry : fs::recursive_directory_iterator(root)) {
-		if (!entry.is_regular_file())
-			continue;
-
-		fs::path relativePath = fs::relative(entry.path(), root);
+	for (const fs::path& relativePath : ListTemplateFiles(root)) {
 		bool listed = std::find(copyList.begin(), copyList.end(), relativePath) != copyList.end();
 		ASSERT_TRUE(listed || IsNeverCopiedExampleBotFile(relativePath))
 			<< "unclassified ExampleBot file: " << relativePath.generic_string();
@@ -245,6 +288,14 @@ TEST(BotScaffold, CreateCopiesRenamedTemplate)
 	ASSERT_NE(topCMake.find("add_subdirectory(MyBotAgent)"), std::string::npos);
 
 	std::string agentSource = ReadText(result.botFolder / "MyBotAgent/src/MyBotAgent.cpp");
+	EXPECT_NE(agentSource.find("obsBuilderName = \"EntityObs\";"), std::string::npos);
+	EXPECT_NE(agentSource.find("const TokenInput input{.bigPadTokens = true};"), std::string::npos);
+	EXPECT_NE(agentSource.find("CrossAttention{Self, InputEntitiesAndPads, 5}"), std::string::npos);
+	EXPECT_NE(agentSource.find("Repeat(2, {CrossAttention{Self, InputEntities, 5}, FeedForward{Self, 1024}})"), std::string::npos);
+	EXPECT_NE(agentSource.find("policy.encoder"), std::string::npos);
+	EXPECT_NE(agentSource.find("policy.layerSizes"), std::string::npos);
+	EXPECT_NE(agentSource.find("critic.encoder"), std::string::npos);
+	EXPECT_NE(agentSource.find("critic.layerSizes"), std::string::npos);
 	ASSERT_NE(agentSource.find("REGISTER_AGENT(\"MyBot\", MyBotTrainingAgent)"), std::string::npos);
 	ASSERT_NE(agentSource.find("agentName = \"MyBot\";"), std::string::npos);
 	ASSERT_NE(ReadText(result.botFolder / "MyBotAgent/forge_settings.example.json").find("\"agentName\": \"MyBot\""), std::string::npos);

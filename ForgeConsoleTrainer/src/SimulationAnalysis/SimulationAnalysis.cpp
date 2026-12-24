@@ -11,11 +11,11 @@
 #include "TraceOutput.h"
 
 #include <ForgeTraining.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
-#include <GigaLearnInfer/FrameworkTorch.h>
-#include <GigaLearnInfer/ModelManager.h>
-#include <GigaLearnInfer/Models.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Core/FrameworkTorch.h>
+#include <RocketForgeInference/Networks/Model.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 #include <TrainingStage.h>
 
 #include <RLGymCPP/ActionParsers/ActionParser.h>
@@ -197,17 +197,10 @@ int RocketForge::Cli::RunActionTraceCommand(const CliArgs& args)
 				throw std::runtime_error("action sequence contains an action outside the action space");
 		}
 	}
-	GGL::ModelSet models;
-	GGL::ModelManager::MakeModels(
-		false,
-		obsSize,
-		numActions,
-		agent->sharedHead,
-		agent->policy,
-		{},
-		torch::kCPU,
-		models);
-	models.Load(options.checkpointPath, false);
+
+	const float minActionProbability = LoadMinActionProbability(options.setupPath);
+	auto models = agent->MakeInferenceNetworks(obsSize, numActions, torch::kCPU);
+	models->Load(options.checkpointPath);
 
 	std::optional<SnapshotReplaySeed> snapshotSeed;
 	if (!options.snapshotCsvPath.empty())
@@ -252,7 +245,7 @@ int RocketForge::Cli::RunActionTraceCommand(const CliArgs& args)
 		stageResetSource = RocketForgeTraining::CreateTrainingStage(options.agentName, options.stageResetName, {}, {});
 		if (!stageResetSource)
 			throw std::runtime_error("failed to create stage for reset: " + options.stageResetName);
-		stageStateSetter = stageResetSource->GetStateSetter();
+		stageStateSetter = stageResetSource->GetStateSetter(options.teamSize, options.teamSize);
 		if (!stageStateSetter)
 			throw std::runtime_error("stage returned null state setter: " + options.stageResetName);
 	}
@@ -456,7 +449,7 @@ int RocketForge::Cli::RunActionTraceCommand(const CliArgs& args)
 				if (outputFrame.inferAction || !controlReplayInference)
 				{
 					controlReplayInference = InferActionTrace(
-						models,
+						*models,
 						*obsBuilder,
 						*actionParser,
 						player,
@@ -464,7 +457,9 @@ int RocketForge::Cli::RunActionTraceCommand(const CliArgs& args)
 						obsSize,
 						numActions,
 						options.deterministic,
-						options.temperature);
+						options.temperature,
+						minActionProbability
+					);
 					controlReplayModelSelectedAction = actionParser->ParseAction(
 						controlReplayInference->actionId,
 						player,
@@ -576,7 +571,7 @@ int RocketForge::Cli::RunActionTraceCommand(const CliArgs& args)
 			const Player& player = FindPlayerByCarIdOrThrow(state, car->id);
 			const int actionTicks = agent->tickSkip - agent->actionDelay;
 			InferenceTrace inference = InferActionTrace(
-				models,
+				*models,
 				*obsBuilder,
 				*actionParser,
 				player,
@@ -584,7 +579,9 @@ int RocketForge::Cli::RunActionTraceCommand(const CliArgs& args)
 				obsSize,
 				numActions,
 				options.deterministic,
-				options.temperature);
+				options.temperature,
+				minActionProbability
+			);
 			int selectedActionId = inference.actionId;
 			if (options.forcedActionId >= 0)
 				selectedActionId = options.forcedActionId;
@@ -706,7 +703,6 @@ int RocketForge::Cli::RunActionTraceCommand(const CliArgs& args)
 	const std::vector<SequenceStats> speedFlip4TickSummary = BuildSpeedFlipSummary(samples, 4, 4);
 	const std::vector<SequenceStats> speedFlip2TickSummary = BuildSpeedFlipSummary(samples, 2, 4);
 	WriteSummary(summaryPath, options, *agent, samples, wallDashPairSummary, speedFlip4TickSummary, speedFlip2TickSummary, actionLookup);
-	models.Free();
 
 	std::cout << TraceModeName(options) << " trace complete.\n"
 		<< "  CSV: " << options.outPath << "\n"

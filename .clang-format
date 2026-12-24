@@ -2,20 +2,24 @@
 Language: Cpp
 BasedOnStyle: LLVM
 AccessModifierOffset: -4
-AlignAfterOpenBracket: AlwaysBreak
+AlignAfterOpenBracket: BlockIndent
 AlignConsecutiveAssignments: false
 AlignConsecutiveDeclarations: false
 AlignOperands: false
 AlignTrailingComments: false
 AllowAllArgumentsOnNextLine: false
 AllowAllParametersOfDeclarationOnNextLine: false
-AllowShortFunctionsOnASingleLine: Empty
-AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortFunctionsOnASingleLine: InlineOnly
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
 AlwaysBreakTemplateDeclarations: Yes
 BinPackArguments: false
 BinPackParameters: false
 BreakBeforeBraces: Attach
 BreakConstructorInitializers: AfterColon
+BreakStringLiterals: false
+ConstructorInitializerIndentWidth: 8
+PackConstructorInitializers: CurrentLine
 ColumnLimit: 140
 FixNamespaceComments: false
 IndentCaseBlocks: true
@@ -28,7 +32,9 @@ NamespaceIndentation: All
 PointerAlignment: Left
 ReferenceAlignment: Left
 ReflowComments: false
+SeparateDefinitionBlocks: Always
 SortIncludes: Never
+SortUsingDeclarations: Never
 TabWidth: 4
 UseTab: Always
 ...

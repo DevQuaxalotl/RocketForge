@@ -12,7 +12,7 @@ namespace fs = std::filesystem;
 
 namespace RocketForgeTraining {
 
-	void ForgeDebugSettings::Serialize(GGL::JsonArchive& ar) {
+	void ForgeDebugSettings::Serialize(RocketForge::JsonArchive& ar) {
 		ar.Field("schemaVersion", schemaVersion);
 		ar.Field("buildName", buildName);
 		ar.Field("segmentId", segmentId);
@@ -22,7 +22,7 @@ namespace RocketForgeTraining {
 	}
 
 	ForgeDebugSettingsLoadResult LoadForgeDebugSettings(const fs::path& path) {
-		return GGL::JsonLoadFromFileWithSchema<ForgeDebugSettings>(path, "schemaVersion", kForgeDebugSettingsSchemaVersion);
+		return RocketForge::JsonLoadFromFileWithSchema<ForgeDebugSettings>(path, "schemaVersion", kForgeDebugSettingsSchemaVersion);
 	}
 
 	fs::path GetDefaultForgeDebugSettingsPath(const std::string& agentName) {
@@ -33,15 +33,15 @@ namespace RocketForgeTraining {
 }
 
 // ForgeDebug::DebugSettings::Serialize is defined here rather than in ForgeDebugger (its own
-// module) because ForgeDebugger does not link GigaLearnInfer and so cannot see JsonArchive.h.
+// module) because ForgeDebugger does not link RocketForgeInference and so cannot see JsonArchive.h.
 // This file already includes it via ForgeDebugSettings.h and
 // ForgeDebugSettings directly embeds a ForgeDebug::DebugSettings member, making this the
 // topically natural home for the definition.
 namespace ForgeDebug {
 
-	void DebugSettings::Serialize(GGL::JsonArchive& ar) {
-		ar.EnumIntField("normMode", normMode);
-		ar.EnumIntField("displayMode", displayMode);
+	void DebugSettings::Serialize(RocketForge::JsonArchive& ar) {
+		ar.EnumIntField("normMode", normMode, NormalizationMode::PROPORTIONAL_EVENT_CONTINUOUS);
+		ar.EnumIntField("displayMode", displayMode, RewardDisplayMode::TRAINING);
 		ar.Field("playerIndex", playerIndex);
 		ar.Field("forceDebugAll", forceDebugAll);
 		ar.Field("gameSpeed", gameSpeed);

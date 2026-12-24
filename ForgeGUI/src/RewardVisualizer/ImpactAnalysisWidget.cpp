@@ -9,7 +9,7 @@
 #include <StageRegistry.h>
 #include <Storage/BuildStorage.h>
 #include <TrainingSetup/VersionManagement.h>
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <TrainingSetup/SegmentVersioning.h>
 
 #include <QComboBox>
 #include <QFormLayout>
@@ -94,6 +94,14 @@ void ImpactAnalysisWidget::FollowTrainingAgent(const QString& agentName)
     m_agentCombo->FollowAgent(agentName);
 }
 
+void ImpactAnalysisWidget::SetExternalRunActive(bool active) {
+    m_results->SetExternalRunActive(active);
+}
+
+void ImpactAnalysisWidget::StopAndWait() {
+    m_results->StopAndWait();
+}
+
 void ImpactAnalysisWidget::OnAgentChanged()
 {
     // SetAgent() repopulates with signals blocked, so cascade manually.
@@ -163,7 +171,7 @@ void ImpactAnalysisWidget::PushContext()
         const QString versionPath    = m_segmentCombo->CurrentVersionPath();
 
         if (checkpointPath.isEmpty() || versionPath.isEmpty()) {
-            ClearResults("This imported model has no loadable GigaLearn policy (POLICY.lt), "
+            ClearResults("This imported model has no loadable policy (POLICY.lt), "
                          "so reward analysis can't run on it. Import a model with a trainable "
                          "policy, or use a trained build.");
             return;
@@ -191,11 +199,12 @@ void ImpactAnalysisWidget::PushContext()
 
     // Resolve the segment's root + newest checkpoint, durable or autosave.
     // includeInactive=true so any segment the combo can show is resolvable here.
-    std::vector<GGL::SegmentVersionSummary> segments =
+    std::vector<RocketForge::SegmentVersionSummary> segments =
         RocketForgeTraining::ListBuildVersions(agent.toStdString(), build.toStdString(), {}, true);
 
-    auto found = std::find_if(segments.begin(), segments.end(),
-        [&](const GGL::SegmentVersionSummary& summary) { return summary.id == segmentId; });
+    auto found = std::find_if(segments.begin(), segments.end(), [&](const RocketForge::SegmentVersionSummary& summary) {
+        return summary.id == segmentId;
+    });
 
     if (found == segments.end()) {
         ClearResults("Could not resolve the selected segment.");

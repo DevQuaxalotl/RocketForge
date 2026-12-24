@@ -2,6 +2,7 @@
 #include "../Gamestates/GameState.h"
 #include "../BasicTypes/Action.h"
 #include "../BasicTypes/Lists.h"
+#include "../TypeName.h"
 
 #include <string>
 #include <typeinfo>
@@ -11,7 +12,7 @@ namespace RLGC {
 	/**
 	 * A control macro emitted by a policy action.
 	 * ticks is measured in physics ticks within the current action window.
-	 **/
+	 */
 	struct ActionMacro {
 		Action action = {};
 		int ticks = 0;
@@ -31,7 +32,7 @@ namespace RLGC {
 			return false;
 		}
 
-		/** Returns whether this parser has a stateful runtime action override. **/
+		/** Returns whether this parser has a stateful runtime action override. */
 		virtual bool HasRuntimeActionOverride() const {
 			return false;
 		}
@@ -39,7 +40,7 @@ namespace RLGC {
 		/**
 		 * Returns whether this parser needs its policy action reconsidered on
 		 * every physics tick for the supplied player and state.
-		 **/
+		 */
 		virtual bool RequiresPerTickActionOverride(const Player&, const GameState&) {
 			return false;
 		}
@@ -47,7 +48,7 @@ namespace RLGC {
 		/**
 		 * Applies a stateful runtime override after policy action parsing.
 		 * ticksElapsed is the number of physics ticks since the previous call.
-		 **/
+		 */
 		virtual Action OverrideRuntimeAction(
 			const Action& policyAction,
 			const Player&,
@@ -56,28 +57,39 @@ namespace RLGC {
 			return policyAction;
 		}
 
-		/** Clears state retained by the runtime action override. **/
+		/** Clears state retained by the runtime action override. */
 		virtual void ResetRuntimeActionOverride() {
 		}
 
 		virtual int GetActionAmount() = 0;
 
 		virtual std::string GetPolicyCompatibilityKey() {
-			return typeid(*this).name();
+			return StableTypeName(typeid(*this));
 		}
 
-		// Returns true or false for each action, depending on if it is available in the current situation
-		// Not using std::vector<bool> because it has major issues (see https://isocpp.org/blog/2012/11/on-vectorbool)
+		/**
+		 * Whether each action is available to player in the current situation.
+		 * A parser with a mask overrides this or GetActionMaskInto; either one is enough.
+		 * Callers use LegalActions, which also honors UsesActionMask.
+		 * Not a std::vector<bool>, because it has major issues (see https://isocpp.org/blog/2012/11/on-vectorbool).
+		 */
 		virtual std::vector<uint8_t> GetActionMask(const Player& player, const GameState& state) {
-			return std::vector<uint8_t>(GetActionAmount(), true);
+			std::vector<uint8_t> mask;
+			GetActionMaskInto(player, state, mask);
+			return mask;
 		}
 
-		virtual bool UsesActionMask() {
-			return false;
-		}
+		/** Return false to turn the parser's mask off everywhere, leaving every action available. */
+		virtual bool UsesActionMask() { return true; }
 
+		/** Writes the mask to out, replacing what it held. Reached only through GetActionMask; callers use LegalActions. */
 		virtual void GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& out) {
 			out.assign(GetActionAmount(), true);
+		}
+
+		/** The mask that training, matches and RLBot all apply to player's actions. */
+		std::vector<uint8_t> LegalActions(const Player& player, const GameState& state) {
+			return UsesActionMask() ? GetActionMask(player, state) : std::vector<uint8_t>(GetActionAmount(), true);
 		}
 	};
 }

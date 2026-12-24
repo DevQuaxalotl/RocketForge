@@ -24,6 +24,9 @@ namespace ForgeGUI
     /** Formats one report value for its dashboard label, or "N/A" when it isn't a finite number. */
     QString FormatTrainingMetric(const QString& key, const QString& raw);
 
+    /** Formats a running total, shortened to the form "105.56K" from 100,000 up and as FormatTrainingMetric does below that. */
+    QString FormatTrainingTotal(const QString& key, const QString& raw);
+
     QString FormatSkillNumber(double value);
     QString FormatSkillDelta(double delta);
     QString FormatSkillTestTimesteps(quint64 timesteps);

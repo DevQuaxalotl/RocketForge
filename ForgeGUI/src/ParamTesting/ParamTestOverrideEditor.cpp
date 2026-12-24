@@ -1,6 +1,7 @@
 #include "ParamTestOverrideEditor.h"
 
 #include <ForgeTraining.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
 #include <TrainingStage.h>
 #include <TrainingSetup/HyperparameterOverrides.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
@@ -55,6 +56,19 @@ namespace
 		return item;
 	}
 
+	OverrideChoice HyperparameterChoice(const RocketForge::HyperparameterOverrideSpec& spec, const QString& currentValue = {}) {
+		OverrideChoice choice = {};
+		choice.kind = StageParameterOverrideKind::Hyperparameter;
+		choice.group = QString::fromStdString(spec.group);
+		choice.name = QString::fromStdString(spec.name);
+		choice.currentValue = currentValue;
+
+		for (const std::string& allowed : spec.choices)
+			choice.allowedValues << QString::fromStdString(allowed);
+
+		return choice;
+	}
+
 	std::unique_ptr<RocketForge::TrainingStage> TryCreateStage(const QString& agentName, const QString& stageName)
 	{
 		RocketForgeTraining::StageSettings settings = {};
@@ -76,9 +90,11 @@ QString OverrideChoice::DisplayName() const
 
 std::vector<OverrideChoice> BuildOverrideChoices(const QString& agentName, const QStringList& stageNames)
 {
-	std::vector<OverrideChoice> rewards;
+	std::vector<OverrideChoice> rewards, customSettings;
 	std::set<QString> rewardNames;
+	std::set<const RocketForge::HyperparameterOverrideSpec*> customSpecs;
 	std::vector<RocketForge::TrainingSetupParameter> firstStageParameters;
+	std::optional<RocketForge::AgentSetupSnapshot> firstAgentSetup;
 	bool firstStage = true;
 
 	for (const QString& stageName : stageNames) {
@@ -87,21 +103,29 @@ std::vector<OverrideChoice> BuildOverrideChoices(const QString& agentName, const
 			continue;
 
 		const RocketForge::TrainingSetupSnapshot snapshot = RocketForge::MakeTrainingSetupSnapshot(stage.get());
-		if (firstStage)
+
+		if (firstStage) {
 			firstStageParameters = snapshot.hyperparameters;
+			firstAgentSetup = snapshot.agentSetup;
+		}
 
 		firstStage = false;
 
-		for (const RocketForge::RewardTableEntry& reward : snapshot.rewards) {
-			const QString name = QString::fromStdString(reward.name);
+		for (const auto& [rewardName, weight] : stage->ListRewardWeights()) {
+			const QString name = QString::fromStdString(rewardName);
 			if (!rewardNames.insert(name).second)
 				continue;
 
 			OverrideChoice choice = {};
 			choice.kind = StageParameterOverrideKind::RewardWeight;
 			choice.name = name;
-			choice.currentValue = QString::number(reward.weight, 'g', 7);
+			choice.currentValue = QString::number(weight, 'g', 7);
 			rewards.push_back(choice);
+		}
+
+		for (const RocketForge::StageCustomSetting& setting : RocketForge::CustomSettingsOf(stage->learnerConfig)) {
+			if (customSpecs.insert(setting.spec).second)
+				customSettings.push_back(HyperparameterChoice(*setting.spec, QString::fromStdString(setting.value)));
 		}
 	}
 
@@ -109,22 +133,30 @@ std::vector<OverrideChoice> BuildOverrideChoices(const QString& agentName, const
 
 	std::vector<OverrideChoice> choices = std::move(rewards);
 	for (const RocketForge::HyperparameterOverrideSpec& spec : RocketForge::TrainingStage::HyperparameterOverrides()) {
-		OverrideChoice choice = {};
-		choice.kind = StageParameterOverrideKind::Hyperparameter;
-		choice.group = QString::fromStdString(spec.group);
-		choice.name = QString::fromStdString(spec.name);
-
-		for (const std::string& allowed : spec.choices)
-			choice.allowedValues << QString::fromStdString(allowed);
+		OverrideChoice choice = HyperparameterChoice(spec);
 
 		for (const RocketForge::TrainingSetupParameter& parameter : firstStageParameters) {
 			if (parameter.group == spec.group && parameter.name == spec.name)
 				choice.currentValue = QString::fromStdString(parameter.value);
 		}
 
+		if (choice.currentValue.isEmpty() && firstAgentSetup.has_value() && spec.group == "Environment") {
+			if (spec.name == "Game Mode")
+				choice.currentValue = QString::fromStdString(RocketForge::FormatGameModeName(firstAgentSetup->gameMode));
+			else if (spec.name == "Max Team Size")
+				choice.currentValue = QString::number(firstAgentSetup->maxTeamSize);
+			else if (spec.name == "Obs Builder")
+				choice.currentValue = QString::fromStdString(firstAgentSetup->obsBuilderName);
+			else if (spec.name == "Action Parser")
+				choice.currentValue = QString::fromStdString(firstAgentSetup->actionParserName);
+			else if (spec.name == "Use Ball Prediction")
+				choice.currentValue = firstAgentSetup->useBallPrediction ? "true" : "false";
+		}
+
 		choices.push_back(choice);
 	}
 
+	choices.insert(choices.end(), customSettings.begin(), customSettings.end());
 	return choices;
 }
 
@@ -134,6 +166,12 @@ ParamTestOverrideEditor::ParamTestOverrideEditor(
 	QWidget* parent)
 	: QWidget(parent), m_choices(std::move(choices)), m_overrides(std::move(overrides))
 {
+	// A list of hyperparameters alone, such as the machine settings, has no type to pick.
+	const bool onlyHyperparameters =
+		!m_choices.empty() && std::all_of(m_choices.begin(), m_choices.end(), [](const OverrideChoice& choice) {
+			return choice.kind == StageParameterOverrideKind::Hyperparameter;
+		});
+
 	auto* layout = new QVBoxLayout(this);
 	layout->setContentsMargins(0, 0, 0, 0);
 
@@ -150,10 +188,20 @@ ParamTestOverrideEditor::ParamTestOverrideEditor(
 	m_removeButton = new QPushButton("Remove Selected", this);
 
 	auto* editLayout = new QGridLayout();
-	editLayout->addWidget(new QLabel("Type:", this), 0, 0);
-	editLayout->addWidget(m_kindCombo, 0, 1);
-	editLayout->addWidget(new QLabel("Parameter:", this), 0, 2);
-	editLayout->addWidget(m_parameterCombo, 0, 3);
+
+	if (onlyHyperparameters) {
+		const int parameterComboColumns = 3;
+		m_kindCombo->setCurrentIndex(m_kindCombo->findData(static_cast<int>(StageParameterOverrideKind::Hyperparameter)));
+		m_kindCombo->hide();
+		editLayout->addWidget(new QLabel("Parameter:", this), 0, 0);
+		editLayout->addWidget(m_parameterCombo, 0, 1, 1, parameterComboColumns);
+	} else {
+		editLayout->addWidget(new QLabel("Type:", this), 0, 0);
+		editLayout->addWidget(m_kindCombo, 0, 1);
+		editLayout->addWidget(new QLabel("Parameter:", this), 0, 2);
+		editLayout->addWidget(m_parameterCombo, 0, 3);
+	}
+
 	editLayout->addWidget(new QLabel("Override Value:", this), 1, 0);
 	editLayout->addWidget(m_valueEdit, 1, 1);
 	editLayout->addWidget(m_valueChoiceCombo, 1, 1);
@@ -171,6 +219,8 @@ ParamTestOverrideEditor::ParamTestOverrideEditor(
 	m_table->setSelectionMode(QAbstractItemView::SingleSelection);
 	m_table->setMaximumHeight(160);
 	layout->addWidget(m_table);
+
+	m_table->setColumnHidden(0, onlyHyperparameters);
 
 	connect(m_kindCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &ParamTestOverrideEditor::RefreshParameterCombo);
 	connect(m_parameterCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
@@ -314,11 +364,8 @@ void ParamTestOverrideEditor::OnAddClicked()
 		return SameTarget(current, override);
 	});
 
-	const int selectedRow = m_table->currentRow();
 	if (existing != m_overrides.end())
 		*existing = std::move(override);
-	else if (selectedRow >= 0 && selectedRow < static_cast<int>(m_overrides.size()))
-		m_overrides[selectedRow] = std::move(override);
 	else
 		m_overrides.push_back(std::move(override));
 

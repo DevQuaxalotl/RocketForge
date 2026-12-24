@@ -14,8 +14,9 @@
 #include "Storage/ImportedModelStorage.h"
 #include "TrainingSetup/VersionManagement.h"
 
-#include <GigaLearnCPP/TrainingStorage.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketSim/Engine.h>
 
 #include <algorithm>
 #include <iostream>
@@ -34,7 +35,16 @@ namespace {
 	const char* const MARK = "*";
 
 	const vector<string> SUBJECTS = {
-		"agents", "stages", "presets", "builds", "segments", "checkpoints", "stage-options", "static-opponents", "imported-models",
+		"agents",
+		"stages",
+		"presets",
+		"builds",
+		"segments",
+		"checkpoints",
+		"stage-options",
+		"static-opponents",
+		"imported-models",
+		"engines",
 	};
 
 	string Mark(bool marked)
@@ -155,7 +165,7 @@ namespace {
 			string buildName;
 			PresetSummary summary;
 			if (!loaded.ok) {
-				summary = { "invalid", nullopt, loaded.errors.empty() ? string() : loaded.errors.front() };
+				summary = {"invalid", nullopt, loaded.errors.empty() ? string() : loaded.errors.front().ToString()};
 			} else {
 				buildName = BuildNameOrDefault(loaded.value);
 				summary = loaded.value.paramTest.has_value() ? SummarizeParamTest(*loaded.value.paramTest) : SummarizeQueue(loaded.value);
@@ -218,7 +228,8 @@ namespace {
 			output.resolved.push_back({ "stage", stageFilter });
 
 		const bool includeInactive = true;
-		for (const GGL::SegmentVersionSummary& segment : ListBuildVersions(target.agentName, target.buildName, stageFilter, includeInactive)) {
+		for (const RocketForge::SegmentVersionSummary& segment :
+			 ListBuildVersions(target.agentName, target.buildName, stageFilter, includeInactive)) {
 			const bool isActive = segment.id == activeSegmentId;
 
 			output.rows.push_back({
@@ -248,7 +259,7 @@ namespace {
 
 	void AddCheckpointRows(ListOutput& output, const fs::path& root, const char* kind)
 	{
-		for (int64_t timesteps : GGL::TrainingStorage::FindNumberedDirs(root)) {
+		for (int64_t timesteps : RocketForge::CheckpointFolders::FindCheckpointDirs(root)) {
 			const string folder = (root / to_string(timesteps)).string();
 
 			output.rows.push_back({ to_string(timesteps), kind, folder });
@@ -259,7 +270,7 @@ namespace {
 	ListOutput ListCheckpoints(const CliArgs& args)
 	{
 		const BuildTarget target = ResolveBuildTarget(args);
-		const GGL::SegmentVersionSummary segment = ResolveSegment(args, target.agentName, target.buildName);
+		const RocketForge::SegmentVersionSummary segment = ResolveSegment(args, target.agentName, target.buildName);
 
 		ListOutput output;
 		output.headers = { "timesteps", "kind", "path" };
@@ -352,6 +363,27 @@ namespace {
 		return output;
 	}
 
+	ListOutput ListEngines() {
+		ListOutput output;
+		output.headers = {"id", "name", "revision", "available"};
+
+		for (const RocketSim::EngineInfo& engine : RocketSim::Engines()) {
+			const int id = static_cast<int>(engine.id);
+			const string availability = engine.available ? MARK : "no: " + engine.unavailableReason;
+
+			output.rows.push_back({to_string(id), engine.displayName, engine.revision, availability});
+			output.json.push_back({
+				{"id", id},
+				{"name", engine.displayName},
+				{"revision", engine.revision},
+				{"available", engine.available},
+				{"unavailable_reason", engine.unavailableReason},
+			});
+		}
+
+		return output;
+	}
+
 	const char* const LIST_USAGE =
 		"Usage: ForgeConsoleTrainer list <subject> [options]\n"
 		"\n"
@@ -367,6 +399,7 @@ namespace {
 		"                    (team-size index = position in the stage's weighted list; -1 in forge_debug_settings.json means no override)\n"
 		"  static-opponents  The build's static opponent selection, with the keys `debug --opponent` takes\n"
 		"  imported-models   The agent's imported models, with the folder names `--imported` takes\n"
+		"  engines           The simulation engines in this program, with the ids `trainingEngineVersion` takes\n"
 		"\n"
 		"Options:\n"
 		"  --agent <name>    Agent to read (default: the GUI-selected agent, else example-agent)\n"
@@ -376,7 +409,6 @@ namespace {
 		"  --file <path>     forge_settings.json that names the default build\n"
 		"  --preset <name>   Preset to use: main (forge_settings.json) or a file in the agent's presets/ folder (default: the GUI-selected preset, else main)\n"
 		"  --json            Print JSON on stdout and the resolved values on stderr\n";
-
 }
 
 ListOutput RocketForge::Cli::ListSubject(const string& subject, const CliArgs& args)
@@ -399,6 +431,8 @@ ListOutput RocketForge::Cli::ListSubject(const string& subject, const CliArgs& a
 		return ListStageOptions(args);
 	if (known == "static-opponents")
 		return ListStaticOpponents(args);
+	if (known == "engines")
+		return ListEngines();
 
 	return ListImportedModels(args);
 }
@@ -428,7 +462,8 @@ vector<CliCommand> RocketForge::Cli::InspectCommands()
 	CliCommand list;
 	list.name = "list";
 	list.group = "Inspect";
-	list.summary = "Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents or imported models";
+	list.summary =
+		"Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents, imported models or engines";
 	list.usage = LIST_USAGE;
 	list.options.valueOptions = { "--agent", "--build", "--segment", "--stage", "--file", "--preset" };
 	list.options.switches = { "--json" };

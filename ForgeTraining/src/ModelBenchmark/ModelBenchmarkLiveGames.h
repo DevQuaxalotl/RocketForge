@@ -4,7 +4,7 @@
 #include <stdexcept>
 
 namespace RocketForgeTraining {
-	/** Emits immutable completed mirror groups; unfinished games can change in place. **/
+	/** Emits immutable completed mirror groups; unfinished games can change in place. */
 	class ModelBenchmarkLiveGameDeltas {
 	public:
 		int64_t Append(const std::vector<ModelBenchmarkGameMetadata>& games, ModelBenchmarkResult& snapshot) {
@@ -32,7 +32,7 @@ namespace RocketForgeTraining {
 		std::vector<size_t> _pending;
 	};
 
-	/** Reconstructs negotiated deltas before GUI progress updates can be coalesced. **/
+	/** Reconstructs negotiated deltas before GUI progress updates can be coalesced. */
 	class ModelBenchmarkLiveGames {
 	public:
 		void Reset() { _games.clear(); }

@@ -47,6 +47,12 @@ namespace RLGC {
 
 		virtual std::vector<DebugLine> GetDebugLines(int partIdx, const Player& player, const GameState& state) const { return {}; }
 
+		/**
+		 * The settings that change what any part pays, as text for people (see SettingsText); empty when there are none.
+		 * Training records it with each segment, so changing a setting, or the wording here, counts as a changed setup.
+		 */
+		virtual std::string DescribeSettings() const { return {}; }
+
 		/** The name parts are reported under; defaults to the class name, like Reward::GetName(). */
 		virtual std::string GetName();
 
@@ -95,6 +101,8 @@ namespace RLGC {
 		void GetAllRewardsInto(const GameState& state, bool isFinal, std::vector<float>& out) override;
 
 		std::string GetName() override { return _name; }
+
+		std::string DescribeSettings() const override { return _owner->DescribeSettings(); }
 
 		RewardCategory GetCategory() const override { return _owner->_parts[_partIdx].category; }
 

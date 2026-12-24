@@ -4,7 +4,7 @@
 
 #include "Utils/BotScaffold.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 
 #include <iostream>
 
@@ -20,7 +20,7 @@ namespace {
 		"Usage: ForgeConsoleTrainer create-bot <Name>\n"
 		"\n"
 		"Creates Bots/<Name> from ExampleBot: the agent <Name> and its stages\n"
-		"<name>-ball-chase, <name>-basic-score and <name>-advanced, renamed throughout.\n"
+		"<name>-basic-score and <name>-weight-tuning, renamed throughout.\n"
 		"Training state, models and RLBot binaries are not copied.\n"
 		"\n"
 		"<Name> is letters and digits, starting with a letter (at most 32 characters),\n"

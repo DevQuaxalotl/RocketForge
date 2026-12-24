@@ -18,6 +18,7 @@ namespace ForgeGUI
 		constexpr int CANCEL_WAIT_MS = 5000;
 		const char* const POWERSHELL_PROGRAM = "powershell.exe";
 		const char* const STEP_PREFIX = "==> ";
+		const char* const UNSUPPORTED_REASON = "Remote Sync needs Windows PowerShell and is not available on this platform.";
 	}
 
 	RemoteSyncPanel::RemoteSyncPanel(const QString& repoRoot, QWidget* parent)
@@ -73,6 +74,9 @@ namespace ForgeGUI
 		connect(m_runner,                &RemoteSyncRunner::Finished,     this,     &RemoteSyncPanel::OnRunnerFinished);
 		// clang-format on
 
+		if (!IsSupported())
+			SetStatus(UNSUPPORTED_REASON, Theme::TEXT_MUTED);
+
 		UpdateControls();
 	}
 
@@ -91,6 +95,10 @@ namespace ForgeGUI
 		UpdateControls();
 	}
 
+	void RemoteSyncPanel::SetFlushSettings(std::function<bool()> flushSettings) {
+		m_flushSettings = std::move(flushSettings);
+	}
+
 	bool RemoteSyncPanel::IsRunning() const
 	{
 		return m_runner->IsRunning();
@@ -103,6 +111,9 @@ namespace ForgeGUI
 
 	void RemoteSyncPanel::OnPullClicked()
 	{
+		if (!FlushSettings())
+			return;
+
 		PullOptions options;
 		options.agent = m_agent;
 		options.build = m_build;
@@ -111,20 +122,22 @@ namespace ForgeGUI
 		options.tempCheckpoints = m_tempCheckpointsCheck->isChecked();
 		options.allTempCheckpoints = m_allTempCheckpointsCheck->isChecked();
 
-		emit FlushSettingsRequested();
 		StartSync(RemoteSyncKind::Pull, BuildPowerShellArguments(ScriptPath(RemoteSyncKind::Pull), options));
 	}
 
 	void RemoteSyncPanel::OnPushClicked()
 	{
-		emit FlushSettingsRequested();
+		if (!FlushSettings())
+			return;
+
 		StartSync(RemoteSyncKind::Push, BuildPowerShellArguments(ScriptPath(RemoteSyncKind::Push), PushOptions{ m_agent, m_build, m_preset }));
 	}
 
 	void RemoteSyncPanel::OnPushImageClicked()
 	{
 		// The dialog's build-info call reads the preset's settings file, so flush before it opens.
-		emit FlushSettingsRequested();
+		if (!FlushSettings())
+			return;
 
 		PushImageDialog dialog(m_repoRoot, m_agent, m_build, m_preset, this);
 		if (dialog.exec() != QDialog::Accepted)
@@ -161,6 +174,14 @@ namespace ForgeGUI
 		emit Finished(kind, outcome, exitCode);
 	}
 
+	bool RemoteSyncPanel::FlushSettings() {
+		if (!m_flushSettings || m_flushSettings())
+			return true;
+
+		SetStatus("Not started: the last edits could not be saved", Theme::NEGATIVE);
+		return false;
+	}
+
 	void RemoteSyncPanel::StartSync(RemoteSyncKind kind, const QStringList& arguments)
 	{
 		if (arguments.isEmpty())
@@ -190,7 +211,7 @@ namespace ForgeGUI
 	void RemoteSyncPanel::UpdateControls()
 	{
 		const bool running = m_runner->IsRunning();
-		const bool canStart = !running && !m_agent.trimmed().isEmpty();
+		const bool canStart = IsSupported() && !running && !m_agent.trimmed().isEmpty();
 
 		if (m_allModelsCheck->isChecked())
 			m_tempCheckpointsCheck->setChecked(false);
@@ -200,9 +221,9 @@ namespace ForgeGUI
 		m_pullButton->setEnabled(canStart && m_canPull);
 		m_pushButton->setEnabled(canStart && m_canPush);
 		m_pushImageButton->setEnabled(canStart && m_canPush);
-		m_allModelsCheck->setEnabled(!running);
-		m_tempCheckpointsCheck->setEnabled(!running && !m_allModelsCheck->isChecked());
-		m_allTempCheckpointsCheck->setEnabled(!running && m_tempCheckpointsCheck->isChecked());
+		m_allModelsCheck->setEnabled(IsSupported() && !running);
+		m_tempCheckpointsCheck->setEnabled(IsSupported() && !running && !m_allModelsCheck->isChecked());
+		m_allTempCheckpointsCheck->setEnabled(IsSupported() && !running && m_tempCheckpointsCheck->isChecked());
 		m_cancelButton->setVisible(running);
 	}
 }

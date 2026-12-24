@@ -7,10 +7,16 @@
 #include "Storage/TrainingBuildLock.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Core/SaveFormat.h>
+#include <TrainingSetup/TrainingSetupSnapshot.h>
+#include <TrainingSetup/VersionManagement.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -25,7 +31,7 @@ namespace {
 	const char* const MODEL_AGENT = "model-command-test-agent";
 	const char* const MODEL_BUILD = "V1";
 	const char* const MODEL_SEGMENT = "v1.0";
-	const char* const MODEL_STAGE = "example-ball-chase";
+	const char* const MODEL_STAGE = "example-basic-score";
 
 	struct ModelFixture {
 		fs::path modelsRoot;
@@ -47,7 +53,7 @@ namespace {
 		segment.stageName = MODEL_STAGE;
 
 		for (int timesteps : checkpoints)
-			fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
+			RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
 
 		storage.SaveSegment(segment);
 
@@ -60,16 +66,17 @@ namespace {
 		return fixture;
 	}
 
-	/** Registers the test agent over a fresh temp Models folder holding build V1 with segment v1.0. */
+	/** Registers a 3v3 test agent, which MODEL_STAGE needs, over a fresh temp Models folder holding build V1 with segment v1.0. */
 	ModelFixture MakeModelFixture(const std::string& label, const std::vector<int>& checkpoints)
 	{
 		const fs::path modelsRoot = RocketForgeTests::TestTempDir(label) / "Agent" / "Models";
 		fs::create_directories(modelsRoot);
 
-		AgentRegistry::Register(MODEL_AGENT, [modelsRoot] {
+		AgentRegistry::RegisterOrReplace(MODEL_AGENT, [modelsRoot] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = MODEL_AGENT;
 			agent->modelPath = modelsRoot;
+			agent->maxTeamSize = 3;
 			return agent;
 		});
 
@@ -327,7 +334,7 @@ TEST(ModelCommands, DeleteSummaryCountsAutosaves)
 {
 	ROCKETFORGE_REQUIRE_ROCKETSIM();
 	const ModelFixture fixture = MakeModelFixture("model_delete_summary", { 100 });
-	fs::create_directories(fixture.segmentRoot / BuildStorage::TEMP_CHECKPOINTS_FOLDER_NAME / "150");
+	RocketForgeTests::MakeCheckpointFolder(fixture.segmentRoot / BuildStorage::TEMP_CHECKPOINTS_FOLDER_NAME / "150");
 
 	std::string output;
 	const bool interactive = false;
@@ -379,5 +386,159 @@ TEST(ModelCommands, ExportSubmittalRejectsAnUnknownDevice)
 		FAIL() << "only cpu and gpu are devices";
 	} catch (const CliUsageError& error) {
 		EXPECT_NE(std::string(error.what()).find("--device must be cpu or gpu"), std::string::npos) << error.what();
+	}
+}
+
+TEST(ModelCommands, UpgradeSavesInsideAnotherSaveRootIsAUsageError) {
+	const ModelFixture fixture = MakeModelFixture("model_upgrade_nested", {100});
+
+	const std::vector<CliCommand> commands = ModelCommands();
+	const auto upgradeSaves =
+		std::find_if(commands.begin(), commands.end(), [](const CliCommand& command) { return command.name == "upgrade-saves"; });
+	ASSERT_NE(upgradeSaves, commands.end());
+
+	std::ostringstream out;
+	try {
+		RunUpgradeSavesCommand(CliArgs::Parse({fixture.buildRoot.string()}, upgradeSaves->options), out);
+		FAIL() << "a build folder shares its Models folder's save format";
+	} catch (const CliUsageError& error) {
+		EXPECT_NE(std::string(error.what()).find("convert that folder instead"), std::string::npos) << error.what();
+	}
+
+	EXPECT_THROW(
+		RunUpgradeSavesCommand(CliArgs::Parse({fixture.modelsRoot.string(), "--agent", "example-agent"}, upgradeSaves->options), out),
+		CliUsageError
+	) << "a folder and an agent can name different saves";
+}
+
+TEST(ModelCommands, ExportRlbotMultiModeExportsAndRemoves) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	const ModelFixture fixture = MakeModelFixture("model_export_multimode", {100});
+	RocketForge::WriteSaveFormatMarker(fixture.modelsRoot);
+
+	const fs::path rlbotDir = fixture.modelsRoot.parent_path() / "rlbot";
+	fs::create_directories(rlbotDir);
+	{
+		std::ofstream exe(rlbotDir / "RLBot.exe", std::ios::binary);
+		exe << "stub";
+		std::ofstream toml(rlbotDir / "bot.toml", std::ios::binary);
+		toml << "[settings]\nname = \"TestBot\"\n";
+		std::ofstream device(rlbotDir / "device.txt", std::ios::binary);
+		device << "cpu\n";
+	}
+
+	const std::vector<CliCommand> commands = ModelCommands();
+	const auto exportCmd =
+		std::find_if(commands.begin(), commands.end(), [](const CliCommand& command) { return command.name == "export-rlbot"; });
+	ASSERT_NE(exportCmd, commands.end());
+
+	const CliArgs exportArgs = CliArgs::Parse(
+		{
+			"--agent",
+			MODEL_AGENT,
+			"--build",
+			MODEL_BUILD,
+			"--name",
+			"CliCombo",
+			"--route",
+			std::string("soccar:1v1=") + MODEL_SEGMENT,
+			"--route",
+			std::string("any:2v2=") + MODEL_BUILD + ":" + MODEL_SEGMENT,
+			"--default-segment",
+			MODEL_SEGMENT,
+		},
+		exportCmd->options
+	);
+	EXPECT_EQ(RunExportRlbotCommand(exportArgs), 0);
+	EXPECT_EQ(ListMultiModeRLBotExports(MODEL_AGENT).size(), 1u);
+
+	// Removing by --name works without --build.
+	const CliArgs removeArgs = CliArgs::Parse({"--agent", MODEL_AGENT, "--remove", "--name", "CliCombo"}, exportCmd->options);
+	EXPECT_EQ(RunExportRlbotCommand(removeArgs), 0);
+	EXPECT_TRUE(ListMultiModeRLBotExports(MODEL_AGENT).empty());
+
+	// Removing a nonexistent export fails with a runtime error.
+	EXPECT_THROW(RunExportRlbotCommand(removeArgs), CliRuntimeError);
+}
+
+TEST(ModelCommands, ExportMultiModeRejectsInvalidUsage) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	const ModelFixture fixture = MakeModelFixture("model_export_mm_bad", {100});
+
+	// Record a maxTeamSize=1 setup snapshot on the segment so max_team_size validation can be verified.
+	Agent oneVsOneAgent;
+	oneVsOneAgent.agentName = MODEL_AGENT;
+	oneVsOneAgent.trainingEngineVersion = 2;
+	oneVsOneAgent.maxTeamSize = 1;
+	RocketForge::TrainingSetupSnapshot setup = {};
+	setup.agentName = MODEL_AGENT;
+	setup.stageName = MODEL_STAGE;
+	setup.versionId = MODEL_SEGMENT;
+	setup.engineVersion = oneVsOneAgent.trainingEngineVersion;
+	setup.agentSetup = RocketForge::CaptureAgentSetupSnapshot(oneVsOneAgent);
+	std::string saveError;
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, fixture.segmentRoot / RocketForge::TrainingSetupSnapshot::FILE_NAME, &saveError))
+		<< saveError;
+
+	const std::vector<CliCommand> commands = ModelCommands();
+	const auto exportCmd =
+		std::find_if(commands.begin(), commands.end(), [](const CliCommand& command) { return command.name == "export-rlbot"; });
+	const auto submittalCmd =
+		std::find_if(commands.begin(), commands.end(), [](const CliCommand& command) { return command.name == "export-submittal"; });
+	ASSERT_NE(exportCmd, commands.end());
+	ASSERT_NE(submittalCmd, commands.end());
+
+	struct Case {
+		const char* label;
+		const CliCommand* command;
+		std::vector<std::string> args;
+	};
+
+	const Case cases[] = {
+		{
+			"missing equals in route",
+			&(*exportCmd),
+			{"--agent", MODEL_AGENT, "--build", MODEL_BUILD, "--name", "Bad", "--route", "1v1"},
+		},
+		{
+			"multiple colons in segment ref",
+			&(*exportCmd),
+			{"--agent", MODEL_AGENT, "--build", MODEL_BUILD, "--name", "Bad", "--route", "1v1=A:B:C"},
+		},
+		{
+			"unknown build in route",
+			&(*exportCmd),
+			{"--agent", MODEL_AGENT, "--name", "Bad", "--route", "1v1=NoSuchBuild:v1.0"},
+		},
+		{
+			"team size exceeds segment maxTeamSize",
+			&(*exportCmd),
+			{"--agent", MODEL_AGENT, "--build", MODEL_BUILD, "--name", "Bad", "--route", "soccar:3v3=v1.0"},
+		},
+		{
+			"remove name combined with route",
+			&(*exportCmd),
+			{"--agent", MODEL_AGENT, "--remove", "--name", "Bad", "--route", "1v1=V1:v1.0"},
+		},
+		{
+			"submittal multi-mode missing out",
+			&(*submittalCmd),
+			{"--agent", MODEL_AGENT, "--build", MODEL_BUILD, "--route", "1v1=v1.0"},
+		},
+		{
+			"submittal multi-mode unknown segment",
+			&(*submittalCmd),
+			{"--agent", MODEL_AGENT, "--build", MODEL_BUILD, "--out", fixture.modelsRoot.parent_path().string(), "--route", "1v1=v9.9"},
+		},
+	};
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testCase.label);
+		const CliArgs parsed = CliArgs::Parse(testCase.args, testCase.command->options);
+
+		if (testCase.command->name == "export-rlbot")
+			EXPECT_THROW(RunExportRlbotCommand(parsed), CliUsageError);
+		else
+			EXPECT_THROW(RunExportSubmittalCommand(parsed), CliUsageError);
 	}
 }

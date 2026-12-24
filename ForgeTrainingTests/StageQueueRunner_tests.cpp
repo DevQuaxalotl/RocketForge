@@ -14,7 +14,7 @@
 #include "TrainingStage.h"
 
 #include <ATen/Parallel.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <RocketSim/Engine.h>
 #include <nlohmann/json.hpp>
 
@@ -448,7 +448,7 @@ TEST(Runner, ContinueExisting_WithVersionOverride_StartsNewFromSelectedSameStage
 	st.targetTotalTimesteps = 1000;
 	st.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
 	st.bootstrap.selectedExistingVersionId = "v1.00";
-	st.versionOverride = GGL::SegmentVersionNumber{ 1, 1 };
+	st.versionOverride = RocketForge::SegmentVersionNumber{1, 1};
 	s.stages = { st };
 
 	StageAction a = DecideAction(s, 0, InspectorFor("v1.00", 500));
@@ -507,6 +507,38 @@ TEST(Runner, NextMajorFromSelectedSegment_UsesHighestExistingMajor)
 	fs::remove_all(root);
 }
 
+TEST(Runner, NewVersionOverrideNeverTakesAnExistingId) {
+	fs::path root = TempStageQueueStorageRoot("override_taken");
+	BuildStorage storage(root, "V1");
+	SaveSegmentForVersionTest(storage, "v1.00");
+
+	StageSettings st;
+	st.versionOverride = RocketForge::SegmentVersionNumber{1, 0};
+	EXPECT_THROW(ResolveNewSegmentId(storage, st, {}, {}), SegmentVersionTakenError) << "a saved segment's id";
+
+	st.versionOverride = RocketForge::SegmentVersionNumber{1, 1};
+	EXPECT_THROW(ResolveNewSegmentId(storage, st, {}, {}, {"v1.01"}), SegmentVersionTakenError) << "an id planned for an earlier row";
+	EXPECT_EQ(ResolveNewSegmentId(storage, st, {}, {}), std::string("v1.01"));
+
+	fs::remove_all(root);
+}
+
+// A new segment that took the number of a damaged one would train into the damaged one's folder.
+TEST(Runner, NewSegmentSkipsTheIdOfAFolderItCannotRead) {
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root, "V1");
+	SaveSegmentForVersionTest(storage, "v1.00");
+	SaveSegmentForVersionTest(storage, "v1.01");
+	std::ofstream(storage.SegmentRoot(storage.MakeSegmentFolderName("v1.01", "stage")) / "segment.json") << "{ damaged";
+	ASSERT_FALSE(storage.LoadSegmentById("v1.01").has_value());
+
+	StageSettings next;
+	EXPECT_EQ(ResolveNewSegmentId(storage, next, {}, "v1.00"), "v1.02");
+
+	next.versionOverride = RocketForge::SegmentVersionNumber{1, 1};
+	EXPECT_THROW(ResolveNewSegmentId(storage, next, {}, {}), SegmentVersionTakenError);
+}
+
 TEST(Runner, ContinueExisting_WithAllocatedOverrideTarget_ResumesCreatedSegment)
 {
 	ForgeSettings s;
@@ -516,7 +548,7 @@ TEST(Runner, ContinueExisting_WithAllocatedOverrideTarget_ResumesCreatedSegment)
 	st.createdSegmentId = "v1.01";
 	st.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
 	st.bootstrap.selectedExistingVersionId = "v1.01";
-	st.versionOverride = GGL::SegmentVersionNumber{ 1, 1 };
+	st.versionOverride = RocketForge::SegmentVersionNumber{1, 1};
 	s.stages = { st };
 
 	StageAction a = DecideAction(s, 0, InspectorFor("v1.01", 500));
@@ -650,6 +682,98 @@ TEST(Runner, QueueLineage_ClearsLaterIdsWhenEarlierSegmentWillContinue)
 	ASSERT_TRUE(s.stages[1].createdSegmentId.empty());
 }
 
+// Recording a segment replaces the row's numbering, which the segment that takes its place still needs.
+TEST(Runner, QueueLineage_RecreatedRowKeepsTheNumberingItWasGiven) {
+	StageSettings first;
+	first.stageName = "warmup";
+	first.targetTotalTimesteps = 1000;
+	FlipBootstrapToContinueExisting(first, "v1.00");
+
+	StageSettings major;
+	major.stageName = "main";
+	major.targetTotalTimesteps = 2000;
+	major.versionIncrement = VersionIncrement::Major;
+
+	StageSettings branch = major;
+	branch.versionIncrement = VersionIncrement::None;
+	branch.branchName = "experiment";
+	branch.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
+
+	StageSettings numbered = major;
+	numbered.versionIncrement = VersionIncrement::None;
+	numbered.versionOverride = RocketForge::SegmentVersionNumber{3, 0};
+
+	ForgeSettings s;
+	s.stages = {first, major, branch, numbered};
+	const std::vector<std::string> trainedIds = {"v1.00", "v2.00", "v2.01", "v3.00"};
+
+	for (size_t i = 1; i < s.stages.size(); i++) {
+		SaveRequestedSetup(s.stages[i]);
+		s.stages[i].branchName = "main";
+		FlipBootstrapToContinueExisting(s.stages[i], trainedIds[i]);
+	}
+
+	// The first row's segment is behind its target, so every later row is trained again.
+	const SegmentInspector inspect = [&](const std::string&, const std::string&, const std::string& id) {
+		CheckpointInfo info;
+		info.segmentExists = info.hasCheckpoints = std::ranges::find(trainedIds, id) != trainedIds.end();
+		info.latestTimesteps = 500;
+		return info;
+	};
+	ASSERT_TRUE(PrepareQueueLineage(s, inspect));
+
+	for (size_t i = 1; i < s.stages.size(); i++)
+		EXPECT_TRUE(s.stages[i].createdSegmentId.empty()) << i;
+
+	EXPECT_EQ(s.stages[1].versionIncrement, VersionIncrement::Major);
+	EXPECT_EQ(s.stages[2].branchName, "experiment");
+	EXPECT_EQ(s.stages[2].bootstrap.branchMode, BootstrapConfig::BranchMode::CreateNew);
+	ASSERT_TRUE(s.stages[3].versionOverride.has_value());
+	EXPECT_EQ(s.stages[3].versionOverride->major, 3);
+	EXPECT_EQ(s.stages[3].versionOverride->minor, 1) << "v3.00 still exists, so its replacement is the next one";
+}
+
+// A row after a parent in the requested major version would otherwise take the same number as a plain row before it.
+TEST(Runner, QueueLineage_RecreatedOverrideLeavesPlainRowsTheirNumbers) {
+	StageSettings first;
+	first.stageName = "warmup";
+	first.targetTotalTimesteps = 1000;
+	FlipBootstrapToContinueExisting(first, "v1.00");
+
+	StageSettings plain;
+	plain.stageName = "main";
+	plain.targetTotalTimesteps = 2000;
+
+	StageSettings startsMajor = plain;
+	startsMajor.versionOverride = RocketForge::SegmentVersionNumber{3, 0};
+
+	StageSettings laterMinor = plain;
+	laterMinor.versionOverride = RocketForge::SegmentVersionNumber{3, 5};
+
+	ForgeSettings s;
+	s.stages = {first, startsMajor, plain, laterMinor};
+	const std::vector<std::string> trainedIds = {"v1.00", "v3.00", "v3.01", "v3.05"};
+
+	for (size_t i = 1; i < s.stages.size(); i++) {
+		SaveRequestedSetup(s.stages[i]);
+		FlipBootstrapToContinueExisting(s.stages[i], trainedIds[i]);
+	}
+
+	const SegmentInspector inspect = [&](const std::string&, const std::string&, const std::string& id) {
+		CheckpointInfo info;
+		info.segmentExists = info.hasCheckpoints = std::ranges::find(trainedIds, id) != trainedIds.end();
+		info.latestTimesteps = 500;
+		return info;
+	};
+	ASSERT_TRUE(PrepareQueueLineage(s, inspect));
+
+	ASSERT_TRUE(s.stages[1].versionOverride.has_value()) << "its parent is in another major version";
+	EXPECT_EQ(s.stages[1].versionOverride->major, 3);
+	EXPECT_EQ(s.stages[1].versionOverride->minor, 2);
+	EXPECT_FALSE(s.stages[2].versionOverride.has_value());
+	EXPECT_FALSE(s.stages[3].versionOverride.has_value()) << "a plain minor revision is the next free one";
+}
+
 TEST(Runner, QueueLineage_LaterBranchChangeClearsOnlyDescendants)
 {
 	ForgeSettings s;
@@ -754,7 +878,7 @@ TEST(Runner, NewSegmentCreated_FlipsBootstrapToContinueExisting)
 	StageSettings entry;
 	entry.bootstrap.mode = BootstrapConfig::Mode::New;
 	entry.versionIncrement = VersionIncrement::Major;
-	entry.versionOverride = GGL::SegmentVersionNumber{ 2, 0 };
+	entry.versionOverride = RocketForge::SegmentVersionNumber{2, 0};
 
 	FlipBootstrapToContinueExisting(entry, "v1.05");
 	ASSERT_EQ(entry.createdSegmentId, std::string("v1.05"));
@@ -1299,16 +1423,24 @@ namespace {
 			stageName = ENGINE_QUEUE_STAGE;
 			timestepsPerIteration = ENGINE_QUEUE_ITERATION;
 			learnerConfig.numGames = 2;
-			learnerConfig.deviceType = GGL::LearnerDeviceType::CPU;
-			learnerConfig.ppo.tsPerItr = ENGINE_QUEUE_ITERATION;
-			learnerConfig.ppo.batchSize = ENGINE_QUEUE_ITERATION;
-			learnerConfig.ppo.microBatchSize = ENGINE_QUEUE_ITERATION;
-			learnerConfig.ppo.epochs = 1;
-			learnerConfig.ppo.maxEpisodeDuration = 1.0;
+			learnerConfig.PPO().useEntropyController.reset();
+			learnerConfig.compute.deviceType = RocketForge::LearnerDeviceType::CPU;
+			learnerConfig.rollout.timestepsPerIteration = ENGINE_QUEUE_ITERATION;
+			learnerConfig.rollout.batchSize = ENGINE_QUEUE_ITERATION;
+			learnerConfig.rollout.microBatchSize = ENGINE_QUEUE_ITERATION;
+			learnerConfig.PPO().epochs = 1;
 			learnerConfig.tsPerSave = ENGINE_QUEUE_ITERATION;
 			learnerConfig.skillTracker.enabled = false;
 			learnerConfig.sendMetrics = false;
 			learnerConfig.randomSeed = 123;
+		}
+	};
+
+	/** A fixture stage that enables static opponents itself. */
+	class StaticEngineQueueStage : public EngineQueueStage {
+	public:
+		explicit StaticEngineQueueStage(std::unique_ptr<Agent> agent) : EngineQueueStage(std::move(agent)) {
+			learnerConfig.opponents.trainAgainstStaticOpponents = true;
 		}
 	};
 
@@ -1326,21 +1458,31 @@ namespace {
 	};
 
 	/** (Re)registers the fixture agent with its own default engines; a zero prediction engine follows the training engine. */
-	void RegisterEngineQueueFixtures(const fs::path& modelsRoot, int engineVersion, int predictionEngineVersion = 0) {
-		AgentRegistry::Register(ENGINE_QUEUE_AGENT, [modelsRoot, engineVersion, predictionEngineVersion] {
+	void RegisterEngineQueueFixtures(
+		const fs::path& modelsRoot,
+		int engineVersion,
+		int predictionEngineVersion = 0,
+		std::optional<int> actionDelay = std::nullopt
+	) {
+		AgentRegistry::RegisterOrReplace(ENGINE_QUEUE_AGENT, [modelsRoot, engineVersion, predictionEngineVersion, actionDelay] {
 			auto agent = std::make_unique<Agent>();
 			agent->agentName = ENGINE_QUEUE_AGENT;
 			agent->trainingEngineVersion = engineVersion;
 			agent->ballPredictionEngineVersion = predictionEngineVersion;
+			if (actionDelay)
+				agent->actionDelay = *actionDelay;
+
 			agent->modelPath = modelsRoot;
 			agent->sharedHead.layerSizes = { 16 };
 			agent->policy.layerSizes = { 16 };
 			agent->critic.layerSizes = { 16 };
 			return agent;
 		});
-		RocketForge::StageRegistry::Register(ENGINE_QUEUE_STAGE, [](std::unique_ptr<Agent> agent) {
-			return RocketForge::TrainingStage::Create<EngineQueueStage>(std::move(agent));
-		}, {});
+		RocketForge::StageRegistry::RegisterOrReplace(
+			ENGINE_QUEUE_STAGE,
+			[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<EngineQueueStage>(std::move(agent)); },
+			{}
+		);
 	}
 
 	StageSettings MakeEngineQueueStage(uint64_t targetTimesteps) {
@@ -1413,6 +1555,308 @@ namespace {
 				return segment;
 		return std::nullopt;
 	}
+}
+
+TEST(StageQueueRunner, TransferTargetHandsItsCheckpointToTheNextStage)
+{
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	RegisterEngineQueueFixtures(root / "Models", 2);
+	const std::string teacherId = TrainNewSegment(storage, root / "teacher.json");
+	const auto teacher = storage.LoadSegmentById(teacherId);
+	ASSERT_TRUE(teacher);
+	const auto checkpoint = storage.LatestSegmentCheckpoint(teacher->folderName);
+	ASSERT_TRUE(checkpoint);
+
+	StageSettings transfer = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	transfer.transfer.emplace();
+	transfer.transfer->teacherAgent = ENGINE_QUEUE_AGENT;
+	transfer.transfer->teacherCheckpoint = checkpoint->folder.string();
+	ForgeSettings queue = MakeEngineQueue({ transfer, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2) });
+	std::vector<std::string> started;
+	StageEvents events;
+	events.onStageStarted = [&](int, const std::string&, const std::string& id) { started.push_back(id); };
+	const RunResult result = RunTraining(queue, root / "queue.json", events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	ASSERT_EQ(started.size(), 2u);
+
+	const auto student = storage.LoadSegmentById(started[0]);
+	const auto next = storage.LoadSegmentById(started[1]);
+	ASSERT_TRUE(student && next);
+	ASSERT_GE(student->endTimestep, transfer.targetTotalTimesteps);
+	EXPECT_LT(student->endTimestep, ENGINE_QUEUE_ITERATION * 2);
+	EXPECT_TRUE(fs::exists(storage.SegmentCheckpointsRoot(student->folderName) / std::to_string(student->endTimestep) / "TRANSFER_ADAM.lt"));
+	EXPECT_EQ(next->parentSegmentId, student->segmentId);
+	EXPECT_EQ(next->startTimestep, student->endTimestep);
+	EXPECT_GE(next->endTimestep, ENGINE_QUEUE_ITERATION * 2);
+}
+
+TEST(StageQueueRunner, FinishedQueueListsItsSegmentsUntilTheNextRun) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	RegisterEngineQueueFixtures(root / "Models", 2);
+
+	const fs::path settingsPath = root / "queue.json";
+	const std::string firstId = TrainNewSegment(storage, settingsPath);
+	ASSERT_FALSE(firstId.empty());
+
+	const ForgeSettingsLoadResult finished = LoadForgeSettings(settingsPath);
+	ASSERT_TRUE(finished.ok);
+	EXPECT_TRUE(finished.value.stages[0].createdSegmentId.empty());
+	EXPECT_EQ(finished.value.finishedRunSegmentIds, std::vector<std::string>({firstId}));
+
+	const SegmentInspector inspect = [](const std::string&, const std::string&, const std::string&) { return CheckpointInfo{}; };
+	const std::vector<std::string> ids = ResolveQueueSegmentIds(finished.value, storage, inspect);
+	EXPECT_NE(std::find(ids.begin(), ids.end(), firstId), ids.end());
+
+	// The list a run saves while it trains belongs to that run alone.
+	ForgeSettings nextRun = finished.value;
+	std::vector<std::string> listedWhileTraining = {"not read"};
+	StageEvents events;
+	events.onStageStarted = [&](int, const std::string&, const std::string&) {
+		listedWhileTraining = LoadForgeSettings(settingsPath).value.finishedRunSegmentIds;
+	};
+	const RunResult result = RunTraining(nextRun, settingsPath, events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_TRUE(listedWhileTraining.empty());
+}
+
+TEST(StageQueueRunner, ContinuedTransferKeepsItsSegmentAndFade) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	RegisterEngineQueueFixtures(root / "Models", 2);
+	const std::string teacherId = TrainNewSegment(storage, root / "teacher.json");
+	const auto teacher = storage.LoadSegmentById(teacherId);
+	ASSERT_TRUE(teacher);
+	const auto checkpoint = storage.LatestSegmentCheckpoint(teacher->folderName);
+	ASSERT_TRUE(checkpoint);
+
+	StageSettings transfer = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	transfer.transfer.emplace();
+	transfer.transfer->teacherAgent = ENGINE_QUEUE_AGENT;
+	transfer.transfer->teacherCheckpoint = checkpoint->folder.string();
+	std::vector<std::string> started;
+	StageEvents events;
+	events.onStageStarted = [&](int, const std::string&, const std::string& id) { started.push_back(id); };
+	ForgeSettings firstRun = MakeEngineQueue({transfer});
+	RunResult result = RunTraining(firstRun, root / "queue.json", events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	ASSERT_EQ(started.size(), 1u);
+
+	transfer.targetTotalTimesteps = ENGINE_QUEUE_ITERATION * 2;
+	FlipBootstrapToContinueExisting(transfer, started[0]);
+	ForgeSettings secondRun = MakeEngineQueue({transfer});
+	result = RunTraining(secondRun, root / "queue.json", events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	ASSERT_EQ(started.size(), 2u);
+	EXPECT_EQ(started[1], started[0]);
+
+	const auto student = storage.LoadSegmentById(started[0]);
+	ASSERT_TRUE(student);
+	const auto finished = storage.LatestSegmentCheckpoint(student->folderName);
+	ASSERT_TRUE(finished);
+	std::ifstream statsFile(finished->folder / "RUNNING_STATS.json");
+	const nlohmann::json stats = nlohmann::json::parse(statsFile);
+	EXPECT_GE(student->endTimestep, transfer.targetTotalTimesteps);
+	EXPECT_EQ(stats.at("transfer_timesteps"), stats.at("total_timesteps"));
+}
+
+TEST(StageQueueRunner, FreshStartHandsItsOwnCheckpointAndCurrentDelayToTheNextStage) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	const fs::path models = root / "Models";
+	BuildStorage storage(models, ENGINE_QUEUE_BUILD);
+	constexpr int trainingEngine = 2;
+	constexpr int samePredictionEngine = 0;
+	constexpr int savedDelay = 7;
+	constexpr int currentDelay = 0;
+	RegisterEngineQueueFixtures(models, trainingEngine, samePredictionEngine, savedDelay);
+	const std::string previousId = TrainNewSegment(storage, root / "previous.json");
+	const auto previous = storage.LoadSegmentById(previousId);
+	ASSERT_TRUE(previous);
+	const auto saved = RocketForge::LoadTrainingSetupSnapshot(TrainingSetupPath(storage, *previous));
+	ASSERT_TRUE(saved && saved->agentSetup);
+	ASSERT_EQ(saved->agentSetup->actionDelay, savedDelay);
+
+	RegisterEngineQueueFixtures(models, trainingEngine, samePredictionEngine, currentDelay);
+	StageSettings first = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	first.bootstrap.mode = BootstrapConfig::Mode::New;
+	first.versionIncrement = VersionIncrement::Minor;
+	first.createdSegmentId = previousId;
+	ForgeSettings queue = MakeEngineQueue({first, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2)});
+
+	// Even a stale in-memory choice from a previous preflight must not override a fresh chain.
+	for (StageSettings& entry : queue.stages)
+		entry.agentSetupOverride = saved->agentSetup;
+
+	// A completed queue clears its progress, so record the ids while the stages run.
+	std::vector<std::string> started;
+	std::vector<int> delays;
+	StageEvents events;
+	events.onStageStarted = [&](int, const std::string&, const std::string& id) { started.push_back(id); };
+	events.onStageCreated = [&](int, RocketForge::TrainingStage* stage) { delays.push_back(stage->learnerConfig.actionDelay); };
+
+	const RunResult result = RunTraining(queue, root / "queue.json", events);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	ASSERT_EQ(started.size(), 2u);
+	EXPECT_EQ(delays, (std::vector<int>{currentDelay, currentDelay}));
+
+	const auto fresh = storage.LoadSegmentById(started[0]);
+	const auto next = storage.LoadSegmentById(started[1]);
+	ASSERT_TRUE(fresh && next);
+	EXPECT_NE(fresh->segmentId, previousId);
+	EXPECT_TRUE(fresh->parentSegmentId.empty());
+	EXPECT_TRUE(fresh->sourceCheckpointPath.empty());
+	EXPECT_EQ(fresh->startTimestep, 0u);
+
+	const auto checkpoint = storage.LatestSegmentCheckpoint(fresh->folderName);
+	ASSERT_TRUE(checkpoint);
+	EXPECT_EQ(next->parentSegmentId, fresh->segmentId);
+	EXPECT_EQ(next->sourceCheckpointPath, storage.MakeRelativeToBuild(checkpoint->folder));
+	EXPECT_EQ(next->startTimestep, fresh->endTimestep);
+	EXPECT_GT(next->endTimestep, next->startTimestep);
+}
+
+// Builds from before checkpoints counted game ticks can have trained their segments at different tick skips.
+TEST(StageQueueRunner, UncountedGameTicksUseEachSegmentsTickSkip) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	const int engine = 2;
+	RegisterEngineQueueFixtures(root / "Models", engine);
+
+	const auto runningStats = [&](const TrainingSegmentMetadata& segment) {
+		return storage.LatestSegmentCheckpoint(segment.folderName).value().folder / "RUNNING_STATS.json";
+	};
+	const auto forgetGameTicks = [&](const TrainingSegmentMetadata& segment) {
+		const fs::path path = runningStats(segment);
+		nlohmann::json stats;
+		std::ifstream(path) >> stats;
+		EXPECT_EQ(stats.erase("total_game_ticks"), 1u);
+		std::ofstream(path) << stats;
+	};
+
+	const auto gameTicks = [&](const TrainingSegmentMetadata& segment) {
+		std::ifstream file(runningStats(segment));
+		return nlohmann::json::parse(file).at("total_game_ticks").get<uint64_t>();
+	};
+
+	const auto continueFrom = [](const TrainingSegmentMetadata& segment) {
+		StageSettings stage = MakeEngineQueueStage(segment.endTimestep + ENGINE_QUEUE_ITERATION);
+		FlipBootstrapToContinueExisting(stage, segment.segmentId);
+		return stage;
+	};
+
+	// Trains stage to its target at tickSkip and returns the segment it trained.
+	const auto train = [&](StageSettings stage, int tickSkip) {
+		stage.parameterOverrides = {{StageParameterOverrideKind::Hyperparameter, "Environment", "Tick Skip", std::to_string(tickSkip)}};
+
+		std::string started;
+		StageEvents events;
+		events.onStageStarted = [&](int, const std::string&, const std::string& id) { started = id; };
+		ForgeSettings queue = MakeEngineQueue({stage});
+		const RunResult result = RunTraining(queue, root / "queue.json", events);
+		EXPECT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+		return storage.LoadSegmentById(started);
+	};
+
+	const int firstTickSkip = 8, secondTickSkip = 4;
+	const auto first = train(MakeEngineQueueStage(ENGINE_QUEUE_ITERATION), firstTickSkip);
+	ASSERT_TRUE(first);
+	forgetGameTicks(*first);
+
+	// The changed tick skip starts a new segment from the first one's checkpoint.
+	const auto second = train(continueFrom(*first), secondTickSkip);
+	ASSERT_TRUE(second);
+	ASSERT_EQ(second->parentSegmentId, first->segmentId);
+	EXPECT_EQ(gameTicks(*second), first->endTimestep * firstTickSkip + (second->endTimestep - second->startTimestep) * secondTickSkip);
+
+	// Continuing the second segment has to look past it, to the tick skip of its parent.
+	forgetGameTicks(*second);
+	const auto continued = train(continueFrom(*second), secondTickSkip);
+	ASSERT_TRUE(continued);
+	ASSERT_EQ(continued->segmentId, second->segmentId);
+	EXPECT_EQ(
+		gameTicks(*continued),
+		first->endTimestep * firstTickSkip + (continued->endTimestep - continued->startTimestep) * secondTickSkip
+	);
+
+	// A stage told to branch from the first segment never continues it, so it reads the parent's setup on its own path.
+	StageSettings branchStage = MakeEngineQueueStage(first->endTimestep + ENGINE_QUEUE_ITERATION);
+	branchStage.branchName = "branch";
+	branchStage.bootstrap.mode = BootstrapConfig::Mode::LoadFromOtherStage;
+	branchStage.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
+	branchStage.bootstrap.sourceStage = first->stageName;
+	branchStage.bootstrap.sourceVersionId = first->segmentId;
+	const auto branch = train(branchStage, secondTickSkip);
+	ASSERT_TRUE(branch);
+	ASSERT_EQ(branch->parentSegmentId, first->segmentId);
+	EXPECT_EQ(gameTicks(*branch), first->endTimestep * firstTickSkip + (branch->endTimestep - branch->startTimestep) * secondTickSkip);
+
+	// Allowing the mismatch keeps the segment and overwrites the tick skip its setup recorded.
+	StageSettings mismatched = continueFrom(*first);
+	mismatched.allowSegmentSetupMismatch = true;
+	const auto kept = train(mismatched, secondTickSkip);
+	ASSERT_TRUE(kept);
+	ASSERT_EQ(kept->segmentId, first->segmentId);
+	EXPECT_EQ(gameTicks(*kept), first->endTimestep * firstTickSkip + (kept->endTimestep - first->endTimestep) * secondTickSkip);
+}
+
+TEST(StageQueueRunner, SkippingTheFirstRowBeforeItStartsKeepsItsStartingPoint) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	const fs::path settingsPath = root / "forge_settings.json";
+	const BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	RegisterEngineQueueFixtures(root / "Models", 2);
+
+	const std::string chosenId = TrainNewSegment(storage, settingsPath);
+	ASSERT_FALSE(chosenId.empty());
+
+	StageSettings skipped = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2);
+	skipped.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+	skipped.bootstrap.branchMode = BootstrapConfig::BranchMode::CreateNew;
+	skipped.bootstrap.selectedExistingVersionId = chosenId;
+	ForgeSettings settings = MakeEngineQueue({skipped, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2)});
+
+	// Creating the agent comes after the run clears old signals and before its first row.
+	const auto createAgent = [modelsRoot = root / "Models", skipRequested = std::make_shared<bool>(false)] {
+		if (!std::exchange(*skipRequested, true))
+			RequestSkipStage();
+
+		auto agent = std::make_unique<Agent>();
+		agent->agentName = ENGINE_QUEUE_AGENT;
+		agent->trainingEngineVersion = 2;
+		agent->modelPath = modelsRoot;
+		agent->sharedHead.layerSizes = agent->policy.layerSizes = agent->critic.layerSizes = {16};
+		return agent;
+	};
+	AgentRegistry::RegisterOrReplace(ENGINE_QUEUE_AGENT, createAgent);
+
+	std::vector<int> skippedRows;
+	StageEvents events;
+	StageSettings recorded;
+	events.onStageSkipped = [&](int index, const std::string&) {
+		skippedRows.push_back(index);
+		recorded = LoadForgeSettings(settingsPath).value.stages.at(0);
+	};
+	const RunResult result = RunTraining(settings, settingsPath, events);
+
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_EQ(skippedRows, std::vector<int>{0});
+	EXPECT_EQ(recorded.createdSegmentId, chosenId);
+	EXPECT_EQ(recorded.targetTotalTimesteps, ENGINE_QUEUE_ITERATION) << "a relaunch must not train the chosen segment further";
+	EXPECT_TRUE(ChildSegment(storage, chosenId)) << "the next row trains from the chosen segment, not from scratch";
 }
 
 TEST(StageQueueRunner, StaleCreatedSegmentIdDoesNotChangeTheBootstrapEngine)
@@ -1493,7 +1937,7 @@ TEST(StageQueueRunner, StopDuringPreparationEndsTheRunBeforeAnyStage)
 
 	// The engine precheck creates the agent before any stage, so a stop raised there arrives mid-preparation.
 	const std::shared_ptr<bool> stopRaised = std::make_shared<bool>(false);
-	AgentRegistry::Register(ENGINE_QUEUE_AGENT, [modelsRoot, stopRaised] {
+	AgentRegistry::RegisterOrReplace(ENGINE_QUEUE_AGENT, [modelsRoot, stopRaised] {
 		if (!*stopRaised) {
 			*stopRaised = true;
 			RequestStop();
@@ -1581,7 +2025,7 @@ namespace {
 		snapshot.agentSetup->trainingEngineVersion = engineVersion;
 		snapshot.agentSetup->ballPredictionEngineVersion = 0;
 		nlohmann::json saved;
-		GGL::JsonSave(snapshot, saved);
+		RocketForge::JsonSave(snapshot, saved);
 		return saved.dump();
 	}
 }
@@ -1628,6 +2072,31 @@ TEST(StageQueueRunner, UnavailableStaticOpponentEngineFailsBeforeAnyWork)
 	EXPECT_FALSE(fs::exists(root / "Models" / ENGINE_QUEUE_BUILD / "segments"));
 }
 
+TEST(StageQueueRunner, UnsetStaticOpponentsSettingFollowsTheStageWhenPickingEngines) {
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	RegisterEngineQueueFixtures(root / "Models", 2);
+	RocketForge::StageRegistry::RegisterOrReplace(
+		"EngineQueueStaticTest",
+		[](std::unique_ptr<Agent> agent) { return RocketForge::TrainingStage::Create<StaticEngineQueueStage>(std::move(agent)); },
+		{}
+	);
+	const StaticOpponentSelectionEntry opponent = MakeOpponentSegment(root / "Models", SetupTextWithTrainingEngine(3));
+	SaveStaticOpponentSelection(ENGINE_QUEUE_AGENT, ENGINE_QUEUE_BUILD, {opponent});
+
+	StageSettings stage = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	stage.stageName = "EngineQueueStaticTest";
+	ForgeSettings followsStage = MakeEngineQueue({stage});
+	EXPECT_EQ(
+		ResolveTrainingSimulation(followsStage),
+		(std::vector<RocketSim::EngineId>{RocketSim::EngineId::V2, RocketSim::EngineId::V3})
+	);
+
+	stage.staticOpponentsEnabled = false;
+	ForgeSettings turnedOff = MakeEngineQueue({stage});
+	EXPECT_EQ(ResolveTrainingSimulation(turnedOff), (std::vector<RocketSim::EngineId>{RocketSim::EngineId::V2}));
+}
+
 TEST(StageQueueRunner, PersistedGlobalsKeepRunOverridesOutOfTheSettingsFile)
 {
 	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
@@ -1639,7 +2108,7 @@ TEST(StageQueueRunner, PersistedGlobalsKeepRunOverridesOutOfTheSettingsFile)
 
 	ForgeSettings saved = MakeEngineQueue({ MakeEngineQueueStage(ENGINE_QUEUE_ITERATION) });
 	saved.globals.persistSegmentSnapshotsDuringTraining = false;
-	ASSERT_TRUE(GGL::JsonSaveToFile(saved, settingsPath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(saved, settingsPath));
 
 	ForgeSettings run = saved;
 	run.globals.persistSegmentSnapshotsDuringTraining = true;
@@ -1647,14 +2116,36 @@ TEST(StageQueueRunner, PersistedGlobalsKeepRunOverridesOutOfTheSettingsFile)
 	ASSERT_EQ(RunTraining(run, persistence).status, RunStatus::Completed);
 
 	ForgeSettings reloaded;
-	std::vector<std::string> errors;
-	ASSERT_TRUE(GGL::JsonLoadFromFile(settingsPath, reloaded, errors));
+	std::vector<RocketForge::JsonError> errors;
+	ASSERT_TRUE(RocketForge::JsonLoadFromFile(settingsPath, reloaded, errors));
 	EXPECT_FALSE(reloaded.globals.persistSegmentSnapshotsDuringTraining);
 	ASSERT_EQ(reloaded.stages.size(), 1u);
 
 	// The completion reset is runner bookkeeping and must still reach the file.
 	EXPECT_TRUE(reloaded.stages[0].createdSegmentId.empty());
 	EXPECT_FALSE(reloaded.stages[0].requestedSetup.has_value());
+}
+
+TEST(StageQueueRunner, RefusesASettingsFileThatChangedWhileItStarted) {
+	const fs::path root = RocketForgeTests::TestTempDir();
+	const fs::path settingsPath = root / "forge_settings.json";
+	RegisterEngineQueueFixtures(root / "Models", 2);
+
+	ForgeSettings run = MakeEngineQueue({MakeEngineQueueStage(ENGINE_QUEUE_ITERATION)});
+	RunPersistence persistence{settingsPath};
+	persistence.loadedFile = run;
+
+	ForgeSettings changed = run;
+	changed.stages[0].targetTotalTimesteps *= 2;
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(changed, settingsPath));
+
+	const RunResult result = RunTraining(run, persistence);
+	EXPECT_EQ(result.status, RunStatus::Error);
+	EXPECT_NE(result.errorMessage.find("changed while the run was starting"), std::string::npos) << result.errorMessage;
+
+	const ForgeSettingsLoadResult kept = LoadForgeSettings(settingsPath);
+	ASSERT_TRUE(kept.ok);
+	EXPECT_EQ(kept.value.stages[0].targetTotalTimesteps, changed.stages[0].targetTotalTimesteps);
 }
 
 TEST(StageQueueRunner, EmptySettingsPathNeverWritesTheSettingsFile)
@@ -1668,7 +2159,7 @@ TEST(StageQueueRunner, EmptySettingsPathNeverWritesTheSettingsFile)
 	RegisterEngineQueueFixtures(root / "Models", 2);
 
 	const ForgeSettings queue = MakeEngineQueue({ MakeEngineQueueStage(ENGINE_QUEUE_ITERATION), MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2) });
-	ASSERT_TRUE(GGL::JsonSaveToFile(queue, settingsPath));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(queue, settingsPath));
 
 	const auto readBytes = [&] {
 		std::ifstream in(settingsPath, std::ios::binary);
@@ -1756,6 +2247,60 @@ TEST(PlanQueue, MinorChainStartsFromOneSourceContinueTheNumbering)
 	fs::remove_all(root);
 }
 
+TEST(PlanQueue, NamesTheSegmentAnEntryNeedsAndTheBuildLacks) {
+	StageSettings continued;
+	continued.stageName = "main";
+	continued.targetTotalTimesteps = 1000;
+	continued.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+	continued.bootstrap.selectedExistingVersionId = "v5.12";
+
+	struct Case {
+		std::string label;
+		StageSettings start;
+	};
+
+	const std::vector<Case> cases = {
+		{"continues a segment", continued},
+		{"starts from a segment", ChainStartFromSource("arm", VersionIncrement::Minor, "v5.12")},
+	};
+
+	for (const Case& testCase : cases) {
+		SCOPED_TRACE(testCase.label);
+		ForgeSettings settings;
+		settings.stages = {testCase.start, MinorFollower("late")};
+		const BuildStorage storage(TempStageQueueStorageRoot("plan_missing_segment"), "V1");
+
+		const std::vector<QueuePlanEntry> missing = PlanQueue(settings, storage, NullInspector());
+		EXPECT_EQ(missing[0].missingSegmentId, "v5.12");
+		EXPECT_TRUE(missing[1].missingSegmentId.empty());
+
+		const std::vector<QueuePlanEntry> present = PlanQueue(settings, storage, InspectorFor("v5.12", 500));
+		EXPECT_TRUE(present[0].missingSegmentId.empty());
+	}
+}
+
+TEST(PlanQueue, NamesATrainedSegmentWhoseCheckpointsAreElsewhere) {
+	StageSettings start = ChainStartFromSource("arm", VersionIncrement::Minor, "v5.12");
+	ForgeSettings settings;
+	settings.stages = {start, MinorFollower("late")};
+	const BuildStorage storage(TempStageQueueStorageRoot("plan_missing_checkpoints"), "V1");
+
+	for (const bool trained : {false, true}) {
+		SCOPED_TRACE(trained);
+		const auto inspect = [trained](const std::string&, const std::string&, const std::string& id) {
+			CheckpointInfo info;
+			info.segmentExists = id == "v5.12";
+			info.trained = info.segmentExists && trained;
+			return info;
+		};
+
+		const std::vector<QueuePlanEntry> plan = PlanQueue(settings, storage, inspect);
+		EXPECT_EQ(plan[0].missingCheckpointsSegmentId, trained ? "v5.12" : "");
+		EXPECT_TRUE(plan[0].missingSegmentId.empty());
+		EXPECT_TRUE(plan[1].missingCheckpointsSegmentId.empty());
+	}
+}
+
 TEST(PlanQueue, MajorBumpInABuildWithHistoryStartsAfterTheNewestMajor)
 {
 	ForgeSettings settings;
@@ -1812,7 +2357,7 @@ namespace {
 		{
 			RunResult result;
 			std::string error;
-			if (!GGL::JsonSaveToFile(settings, settingsPath, &error)) {
+			if (!RocketForge::JsonSaveToFile(settings, settingsPath, &error)) {
 				result.status = RunStatus::Error;
 				result.errorMessage = error;
 				return result;
@@ -1841,17 +2386,20 @@ namespace {
 		return events;
 	}
 
-	std::optional<GGL::ModelOptimType> RecordedOptimType(const BuildStorage& storage, const std::string& segmentId)
+	std::optional<std::string> RecordedCriticOptimizer(const BuildStorage& storage, const std::string& segmentId)
 	{
 		const std::optional<TrainingSegmentMetadata> segment = storage.LoadSegmentById(segmentId);
 		if (!segment)
 			return std::nullopt;
 
 		const std::optional<RocketForge::TrainingSetupSnapshot> snapshot = RocketForge::LoadTrainingSetupSnapshot(TrainingSetupPath(storage, *segment));
-		if (!snapshot || !snapshot->agentSetup)
+		if (!snapshot)
 			return std::nullopt;
 
-		return snapshot->agentSetup->optimType;
+		for (const RocketForge::TrainingSetupParameter& parameter : snapshot->hyperparameters)
+			if (parameter.group == "Training" && parameter.name == "Critic Optimizer")
+				return parameter.value;
+		return std::nullopt;
 	}
 
 	const std::vector<std::string> TWO_ARMS = { "arm-a", "arm-b" };
@@ -2003,7 +2551,7 @@ TEST(ParamTestBenchmarkSetup, RunLeavesTheSetupAloneWhenNoArmFinished)
 
 	EXPECT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
 	EXPECT_FALSE(result.benchmarkSetupWritten);
-	EXPECT_NE(result.benchmarkSetupError.find("no arm has finished"), std::string::npos) << result.benchmarkSetupError;
+	EXPECT_NE(result.benchmarkSetupError.find("no finished arm"), std::string::npos) << result.benchmarkSetupError;
 	EXPECT_FALSE(fs::exists(benchmarkPath));
 }
 
@@ -2274,7 +2822,7 @@ TEST(ParamTestRun, OptimizerArmResumesWithoutASetupMismatch)
 	const std::set<std::string> ids = SegmentIds(build.storage);
 	EXPECT_EQ(ids.size(), 2u);
 	for (const std::string& id : ids)
-		EXPECT_EQ(RecordedOptimType(build.storage, id), std::optional<GGL::ModelOptimType>(GGL::ModelOptimType::MUON)) << id;
+		EXPECT_EQ(RecordedCriticOptimizer(build.storage, id), std::optional<std::string>("MUON")) << id;
 }
 
 TEST(QueueReset, MatchesAQueueThatJustCompleted)
@@ -2294,12 +2842,16 @@ TEST(QueueReset, MatchesAQueueThatJustCompleted)
 	ResetQueueProgress(reset);
 
 	ASSERT_EQ(build.Run(halfRun).status, RunStatus::Completed);
-	const ForgeSettings completed = build.Reload();
+	ForgeSettings completed = build.Reload();
+
+	// Only a completed queue lists what it trained, for remote sync.
+	EXPECT_EQ(completed.finishedRunSegmentIds, std::vector<std::string>({"v1.00", "v1.01"}));
+	completed.finishedRunSegmentIds.clear();
 
 	nlohmann::json resetJson;
 	nlohmann::json completedJson;
-	GGL::JsonSave(reset, resetJson);
-	GGL::JsonSave(completed, completedJson);
+	RocketForge::JsonSave(reset, resetJson);
+	RocketForge::JsonSave(completed, completedJson);
 	EXPECT_EQ(resetJson, completedJson);
 }
 
@@ -2360,8 +2912,8 @@ TEST(QueueReset, PutsBackWhatTheRunRewrote)
 	for (size_t i = 0; i < requested.size(); ++i) {
 		nlohmann::json resetJson;
 		nlohmann::json requestedJson;
-		GGL::JsonSave(settings.stages[i], resetJson);
-		GGL::JsonSave(requested[i], requestedJson);
+		RocketForge::JsonSave(settings.stages[i], resetJson);
+		RocketForge::JsonSave(requested[i], requestedJson);
 		EXPECT_EQ(resetJson, requestedJson) << i;
 	}
 }
@@ -2414,4 +2966,596 @@ TEST(QueueReset, SavedSetupSurvivesUntilTheEntryStartsOver)
 	entry.targetTotalTimesteps = 1500;
 	SaveRequestedSetup(entry);
 	EXPECT_EQ(entry.requestedSetup->targetTotalTimesteps, 2000u) << "a recorded entry keeps the setup it ran with";
+}
+
+TEST(Runner, MetricsProjectFallsBackToTheAgentName) {
+	ForgeSettings settings;
+	settings.agentName = "agent";
+	EXPECT_EQ(MetricsProjectName(settings), "agent");
+
+	settings.globals.metricsProject = "shared";
+	EXPECT_EQ(MetricsProjectName(settings), "shared");
+}
+
+TEST(Runner, RunNamesStartWithTheBranchOffMain) {
+	TrainingSegmentMetadata segment;
+	segment.segmentId = "v1.02";
+	segment.stageName = "stage";
+	EXPECT_EQ(MakeWandbRunName("V1", segment), "V1 - v1.02 - stage");
+
+	segment.branchName = "fisher-on";
+	EXPECT_EQ(MakeWandbRunName("V1", segment), "fisher-on - V1 - v1.02 - stage");
+}
+
+TEST(StageQueueRunner, NewRowWithATakenVersionLeavesThatSegmentAlone) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	RegisterEngineQueueFixtures(root / "Models", static_cast<int>(RocketSim::EngineId::V2));
+
+	const std::string existingId = TrainNewSegment(storage, root / "seed.json");
+	ASSERT_EQ(existingId, "v1.00");
+
+	StageSettings fresh = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2);
+	fresh.bootstrap.mode = BootstrapConfig::Mode::New;
+	fresh.versionOverride = RocketForge::SegmentVersionNumber{1, 0};
+	fresh.versionNotes = "replacement";
+	ForgeSettings settings = MakeEngineQueue({fresh});
+
+	EXPECT_EQ(RunTraining(settings, root / "fresh.json").status, RunStatus::Error);
+
+	const std::optional<TrainingSegmentMetadata> existing = storage.LoadSegmentById(existingId);
+	ASSERT_TRUE(existing.has_value());
+	EXPECT_EQ(existing->endTimestep, ENGINE_QUEUE_ITERATION);
+	EXPECT_NE(existing->notes, "replacement");
+}
+
+TEST(StageQueueRunner, SegmentWithOnlyAnAutosaveResumesFromIt) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	RegisterEngineQueueFixtures(root / "Models", static_cast<int>(RocketSim::EngineId::V2));
+
+	ForgeSettings seed = MakeEngineQueue({MakeEngineQueueStage(ENGINE_QUEUE_ITERATION), MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2)});
+	const RunResult seeded = RunTraining(seed, root / "seed.json");
+	ASSERT_EQ(seeded.status, RunStatus::Completed) << seeded.errorMessage;
+
+	std::optional<TrainingSegmentMetadata> child = storage.LoadSegmentById("v1.01");
+	ASSERT_TRUE(child.has_value());
+	const std::optional<ResolvedCheckpoint> source = storage.LatestSegmentCheckpoint(child->folderName);
+	ASSERT_TRUE(source.has_value());
+
+	// A copy of the child as a crash leaves it: an autosave in temp_checkpoints and no durable save.
+	const fs::path setup = TrainingSetupPath(storage, *child);
+	child->segmentId = "v1.02";
+	child->folderName = storage.MakeSegmentFolderName(child->segmentId, child->stageName);
+	child->checkpoints.clear();
+	child->endTimestep = 0;
+	storage.SaveSegment(*child);
+	fs::copy_file(setup, TrainingSetupPath(storage, *child));
+
+	const fs::path autosave = storage.SegmentTempCheckpointsRoot(child->folderName) / std::to_string(source->timesteps);
+	fs::create_directories(autosave.parent_path());
+	fs::copy(source->folder, autosave, fs::copy_options::recursive);
+
+	StageSettings row = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 3);
+	row.createdSegmentId = child->segmentId;
+	row.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+	row.bootstrap.selectedExistingVersionId = child->segmentId;
+	ForgeSettings settings = MakeEngineQueue({row});
+
+	const std::vector<QueueCheckpoint> plan = ResolveQueueCheckpoints(settings, storage);
+	ASSERT_EQ(plan.size(), 1u);
+	EXPECT_EQ(plan[0].kind, ActionKind::Continue);
+	EXPECT_EQ(plan[0].segmentId, child->segmentId);
+
+	testing::internal::CaptureStdout();
+	const RunResult resumed = RunTraining(settings, root / "resume.json");
+	const std::string output = testing::internal::GetCapturedStdout();
+	ASSERT_EQ(resumed.status, RunStatus::Completed) << resumed.errorMessage;
+	EXPECT_NE(output.find("v1.02_" + std::string(ENGINE_QUEUE_STAGE)), std::string::npos) << output;
+	EXPECT_EQ(output.find("v1.00_" + std::string(ENGINE_QUEUE_STAGE)), std::string::npos) << "resumed from the parent instead";
+}
+
+TEST(StageQueueRunner, EmptyCheckpointFolderNeverCompletesAStage) {
+	const fs::path root = RocketForgeTests::TestTempDir();
+	BuildStorage storage(root / "Models", ENGINE_QUEUE_BUILD);
+	RegisterEngineQueueFixtures(root / "Models", static_cast<int>(RocketSim::EngineId::V2));
+
+	TrainingSegmentMetadata saved;
+	saved.segmentId = "v1.00";
+	saved.stageName = ENGINE_QUEUE_STAGE;
+	saved.folderName = storage.MakeSegmentFolderName(saved.segmentId, saved.stageName);
+	storage.SaveSegment(saved);
+	fs::create_directories(storage.SegmentCheckpointsRoot(saved.folderName) / std::to_string(ENGINE_QUEUE_ITERATION));
+
+	StageSettings row = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	row.createdSegmentId = saved.segmentId;
+	row.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+	row.bootstrap.selectedExistingVersionId = saved.segmentId;
+
+	const std::vector<QueueCheckpoint> plan = ResolveQueueCheckpoints(MakeEngineQueue({row}), storage);
+	ASSERT_EQ(plan.size(), 1u);
+	EXPECT_NE(plan[0].kind, ActionKind::Skip);
+}
+
+namespace {
+	StageParameterOverride EnvironmentOverride(const std::string& name, const std::string& value) {
+		StageParameterOverride override;
+		override.kind = StageParameterOverrideKind::Hyperparameter;
+		override.group = "Environment";
+		override.name = name;
+		override.value = value;
+		return override;
+	}
+
+	/** Runs a two-row queue and stops it in the second row, so the first is finished and still recorded. */
+	ForgeSettings RunUntilFirstRowFinished(const EngineParamTestBuild& build, const StageSettings& first) {
+		ForgeSettings queue = MakeEngineQueue({first, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 3)});
+		EXPECT_EQ(build.Run(queue, OnStageStarted(1, [] { RequestStop(); })).status, RunStatus::Stopped);
+		return build.Reload();
+	}
+}
+
+TEST(FinishedEntryChanges, ReportsOnlyOverridesEditedAfterTraining) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+
+	StageSettings first = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	first.parameterOverrides = {EnvironmentOverride("Team Sizes", "1v1"), EnvironmentOverride("Tick Skip", "8")};
+	ForgeSettings queue = RunUntilFirstRowFinished(build, first);
+	ASSERT_EQ(queue.stages.size(), 2u);
+	const std::string finished = queue.stages[0].createdSegmentId;
+	ASSERT_FALSE(finished.empty());
+
+	const std::optional<TrainingSegmentMetadata> segment = build.storage.LoadSegmentById(finished);
+	ASSERT_TRUE(segment);
+	const auto recorded = RocketForge::LoadTrainingSetupSnapshot(TrainingSetupPath(build.storage, *segment));
+	ASSERT_TRUE(recorded);
+	EXPECT_EQ(recorded->parameterOverrides, first.parameterOverrides);
+	EXPECT_TRUE(FindFinishedEntriesWithChangedOverrides(queue, build.storage).empty());
+
+	std::reverse(queue.stages[0].parameterOverrides.begin(), queue.stages[0].parameterOverrides.end());
+	EXPECT_TRUE(FindFinishedEntriesWithChangedOverrides(queue, build.storage).empty()) << "the order means nothing";
+
+	queue.stages[0].parameterOverrides = {EnvironmentOverride("Tick Skip", "8"), EnvironmentOverride("Team Sizes", "1v1 x2")};
+	const std::vector<FinishedEntryChange> changed = FindFinishedEntriesWithChangedOverrides(queue, build.storage);
+	ASSERT_EQ(changed.size(), 1u);
+	EXPECT_EQ(changed[0].stageIndex, 0u);
+	EXPECT_EQ(changed[0].segmentId, finished);
+	EXPECT_FALSE(changed[0].changes.empty());
+}
+
+TEST(FinishedEntryChanges, OverridesAreNotPartOfTheSetupHash) {
+	RocketForge::TrainingSetupSnapshot plain;
+	plain.stageName = "stage-a";
+	RocketForge::TrainingSetupSnapshot overridden = plain;
+	overridden.parameterOverrides = {EnvironmentOverride("Team Sizes", "1v1")};
+	EXPECT_EQ(BuildStorage::MakeSetupHash(plain), BuildStorage::MakeSetupHash(overridden));
+
+	nlohmann::json json;
+	RocketForge::JsonSave(plain, json);
+	EXPECT_FALSE(json.contains("parameter_overrides"));
+}
+
+TEST(FinishedEntryChanges, ResetEntryTrainsAgainAsANewSegment) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings queue = RunUntilFirstRowFinished(build, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION));
+	ASSERT_EQ(queue.stages.size(), 2u);
+	const std::string finished = queue.stages[0].createdSegmentId;
+	const std::string follower = queue.stages[1].createdSegmentId;
+
+	queue.stages[0].parameterOverrides = {EnvironmentOverride("Team Sizes", "1v1 x2")};
+	ResetEntryProgress(queue, 0);
+	EXPECT_TRUE(queue.stages[0].createdSegmentId.empty());
+	EXPECT_FALSE(queue.stages[0].requestedSetup.has_value());
+
+	std::vector<std::string> started;
+	StageEvents events;
+	events.onStageStarted = [&](int, const std::string&, const std::string& segmentId) { started.push_back(segmentId); };
+	ASSERT_EQ(build.Run(queue, events).status, RunStatus::Completed);
+
+	ASSERT_EQ(started.size(), 2u);
+	EXPECT_NE(started[0], finished);
+	EXPECT_NE(started[1], follower) << "a row built on the retrained one starts over too";
+	EXPECT_TRUE(build.storage.LoadSegmentById(finished)) << "the finished segment stays in the build";
+}
+
+TEST(FinishedEntryChanges, SkippedRowWithEditedOverridesIsReported) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings queue = RunUntilFirstRowFinished(build, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION));
+	ASSERT_EQ(queue.stages.size(), 2u);
+	queue.stages[0].parameterOverrides = {EnvironmentOverride("Team Sizes", "1v1 x2")};
+
+	testing::internal::CaptureStderr();
+	const RunResult result = build.Run(queue);
+	const std::string output = testing::internal::GetCapturedStderr();
+	EXPECT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_NE(output.find("the overrides of stage 1 changed after it finished"), std::string::npos) << output;
+}
+
+TEST(StageQueueRunner, LaterRowKeepsTheSegmentItsEditedSetupBranched) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings queue = RunUntilFirstRowFinished(build, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION));
+	ASSERT_EQ(queue.stages.size(), 2u);
+	const std::string first = queue.stages[0].createdSegmentId;
+	const std::string partial = queue.stages[1].createdSegmentId;
+
+	// Far enough that the branched segment is still unfinished after its first iteration.
+	queue.stages[1].targetTotalTimesteps = ENGINE_QUEUE_ITERATION * 5;
+	queue.stages[1].parameterOverrides = {EnvironmentOverride("Team Sizes", "1v1 x2")};
+	ASSERT_EQ(build.Run(queue, OnStageStarted(1, [] { RequestStop(); })).status, RunStatus::Stopped);
+	ForgeSettings stopped = build.Reload();
+	const std::string branched = stopped.stages[1].createdSegmentId;
+	ASSERT_NE(branched, partial);
+
+	const std::optional<TrainingSegmentMetadata> segment = build.storage.LoadSegmentById(branched);
+	ASSERT_TRUE(segment);
+	EXPECT_EQ(segment->parentSegmentId, partial);
+	EXPECT_EQ(segment->rowParentSegmentId, first);
+
+	const std::vector<QueueCheckpoint> plan = ResolveQueueCheckpoints(stopped, build.storage);
+	ASSERT_EQ(plan.size(), 2u);
+	EXPECT_EQ(plan[1].kind, ActionKind::Continue);
+	EXPECT_EQ(plan[1].segmentId, branched);
+}
+
+TEST(StageQueueRunner, BranchedSegmentWithoutCheckpointsRetrainsFromTheRowsEarlierSegment) {
+	ForgeSettings queue = MakeEngineQueue({MakeEngineQueueStage(ENGINE_QUEUE_ITERATION), MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 3)});
+	queue.stages[0].createdSegmentId = "v1.00";
+	queue.stages[1].createdSegmentId = "v1.02";
+
+	const auto inspect = [](const std::string&, const std::string&, const std::string&) {
+		CheckpointInfo info;
+		info.segmentExists = true;
+		info.parentSegmentId = "v1.01";
+		info.rowParentSegmentId = "v1.00";
+		return info;
+	};
+
+	const StageAction action = DecideAction(queue, 1, inspect);
+	EXPECT_EQ(action.kind, ActionKind::StartNew);
+	EXPECT_EQ(action.startNewReuseSegmentId, "v1.02");
+	EXPECT_EQ(action.startNewSourceSegmentId, "v1.01");
+}
+
+namespace {
+	/** Saves a segment's metadata without checkpoints. */
+	void SaveBareSegment(BuildStorage& storage, const std::string& segmentId, const std::string& parentSegmentId) {
+		TrainingSegmentMetadata segment;
+		segment.segmentId = segmentId;
+		segment.parentSegmentId = parentSegmentId;
+		segment.stageName = ENGINE_QUEUE_STAGE;
+		segment.folderName = storage.MakeSegmentFolderName(segmentId, segment.stageName);
+		storage.SaveSegment(segment);
+	}
+
+	/** Records that the entry trained segmentId, as a run does. */
+	void RecordTrained(StageSettings& entry, const std::string& segmentId) {
+		SaveRequestedSetup(entry);
+		FlipBootstrapToContinueExisting(entry, segmentId);
+	}
+}
+
+TEST(RestartFinishedEntries, StartsWhereTheRowDidAndRestoresLaterRows) {
+	BuildStorage storage(RocketForgeTests::TestTempDir() / "Models", ENGINE_QUEUE_BUILD);
+	SaveBareSegment(storage, "v1.00", "");
+	SaveBareSegment(storage, "v1.01", "v1.00");
+	SaveBareSegment(storage, "v2.00", "v1.01");
+
+	StageSettings first = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	first.bootstrap.mode = BootstrapConfig::Mode::ContinueLatest;
+	first.versionIncrement = VersionIncrement::Minor;
+	StageSettings second = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2);
+	second.versionIncrement = VersionIncrement::Major;
+	StageSettings neverRan = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 3);
+	SaveRequestedSetup(neverRan);
+	neverRan.targetTotalTimesteps = ENGINE_QUEUE_ITERATION * 4;
+
+	ForgeSettings queue = MakeEngineQueue({first, second, neverRan});
+	RecordTrained(queue.stages[0], "v1.01");
+	RecordTrained(queue.stages[1], "v2.00");
+
+	RestartFinishedEntries(queue, storage, {{0, "v1.01", {}}});
+
+	EXPECT_TRUE(queue.stages[0].createdSegmentId.empty());
+	EXPECT_EQ(queue.stages[0].bootstrap.mode, BootstrapConfig::Mode::ContinueExisting);
+	EXPECT_EQ(queue.stages[0].bootstrap.selectedExistingVersionId, "v1.00") << "not v2.00, the latest segment now";
+	EXPECT_TRUE(queue.stages[1].createdSegmentId.empty());
+	EXPECT_EQ(queue.stages[1].versionIncrement, VersionIncrement::Major);
+	EXPECT_EQ(queue.stages[2].targetTotalTimesteps, ENGINE_QUEUE_ITERATION * 4) << "a row that never ran keeps later edits";
+}
+
+TEST(RestartFinishedEntries, TakenVersionOverrideBecomesAMinorRevision) {
+	BuildStorage storage(RocketForgeTests::TestTempDir() / "Models", ENGINE_QUEUE_BUILD);
+	SaveBareSegment(storage, "v2.00", "");
+
+	StageSettings row = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION);
+	row.versionOverride = RocketForge::SegmentVersionNumber{2, 0};
+	ForgeSettings queue = MakeEngineQueue({row});
+	RecordTrained(queue.stages[0], "v2.00");
+
+	RestartFinishedEntries(queue, storage, {{0, "v2.00", {}}});
+
+	EXPECT_FALSE(queue.stages[0].versionOverride.has_value());
+	EXPECT_EQ(queue.stages[0].versionIncrement, VersionIncrement::Minor);
+}
+
+TEST(StageQueueRunner, FinishedArmEditedAfterwardsIsNotReusedSilently) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+
+	ForgeSettings settings = MakeEngineParamTest({"baseline"}, {ENGINE_QUEUE_ITERATION});
+	ASSERT_EQ(build.Run(settings).status, RunStatus::Completed);
+	ForgeSettings edited = build.Reload();
+	ASSERT_TRUE(edited.paramTest);
+	const std::string finished = edited.paramTest->arms[0].segmentIds.at(0);
+	const std::optional<std::string> optimizer = RecordedCriticOptimizer(build.storage, finished);
+	ASSERT_TRUE(optimizer);
+
+	StageParameterOverride change;
+	change.kind = StageParameterOverrideKind::Hyperparameter;
+	change.group = "Training";
+	change.name = "Optimizer Type";
+	change.value = *optimizer == "MUON" ? "ADAM" : "MUON";
+	edited.paramTest->arms[0].parameterOverrides = {change};
+	ExpandParamTest(edited);
+
+	bool started = false;
+	const RunResult result = build.Run(edited, OnStageStarted(0, [&] { started = true; }));
+	EXPECT_EQ(result.status, RunStatus::Error);
+	EXPECT_NE(result.errorMessage.find("baseline"), std::string::npos) << result.errorMessage;
+	EXPECT_FALSE(started);
+	EXPECT_EQ(build.Reload().paramTest->arms[0].segmentIds.at(0), finished);
+}
+
+TEST(StageQueueRunner, TrainedSegmentWithoutItsCheckpointsIsNotRestarted) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	ForgeSettings queue = RunUntilFirstRowFinished(build, MakeEngineQueueStage(ENGINE_QUEUE_ITERATION));
+	const std::string partial = queue.stages[1].createdSegmentId;
+	const std::set<std::string> before = SegmentIds(build.storage);
+
+	TrainingSegmentMetadata segment = build.storage.LoadSegmentById(partial).value();
+	segment.lastTrainedAt = "20260101-010101";
+	build.storage.SaveSegment(segment);
+	fs::remove_all(build.storage.SegmentCheckpointsRoot(segment.folderName));
+	fs::remove_all(build.storage.SegmentTempCheckpointsRoot(segment.folderName));
+
+	const std::vector<std::string> errors = ValidateQueuePlan(queue);
+	ASSERT_EQ(errors.size(), 1u);
+	EXPECT_NE(errors[0].find(partial), std::string::npos) << errors[0];
+
+	const RunResult result = build.Run(queue);
+	EXPECT_EQ(result.status, RunStatus::Error);
+	EXPECT_EQ(result.errorMessage, errors[0]);
+	EXPECT_EQ(SegmentIds(build.storage), before);
+	EXPECT_EQ(build.Reload().stages[1].createdSegmentId, partial) << "the row must resume once the checkpoints are pulled";
+}
+
+TEST(StageQueueRunner, ReplacedSetupIsSavedOnlyOnceTheModelLoads) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	const std::string trained = TrainNewSegment(build.storage, build.settingsPath);
+	ASSERT_FALSE(trained.empty());
+
+	const fs::path setupPath = TrainingSetupPath(build.storage, build.storage.LoadSegmentById(trained).value());
+	const auto readSetup = [&setupPath] {
+		nlohmann::json setup;
+		std::ifstream(setupPath) >> setup;
+		return setup;
+	};
+	const nlohmann::json original = readSetup();
+
+	StageSettings row = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2);
+	row.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+	row.bootstrap.selectedExistingVersionId = trained;
+	row.allowSegmentSetupMismatch = true;
+
+	// The networks no longer fit the checkpoint.
+	const fs::path models = build.root / "Models";
+	AgentRegistry::RegisterOrReplace(ENGINE_QUEUE_AGENT, [models] {
+		auto agent = std::make_unique<Agent>();
+		agent->agentName = ENGINE_QUEUE_AGENT;
+		agent->trainingEngineVersion = static_cast<int>(RocketSim::EngineId::V2);
+		agent->modelPath = models;
+		agent->sharedHead.layerSizes = {32};
+		agent->policy.layerSizes = {32};
+		agent->critic.layerSizes = {32};
+		return agent;
+	});
+
+	ForgeSettings unfit = MakeEngineQueue({row});
+	EXPECT_EQ(build.Run(unfit).status, RunStatus::Error);
+	EXPECT_EQ(readSetup(), original);
+	EXPECT_TRUE(build.Reload().stages[0].allowSegmentSetupMismatch);
+
+	RegisterEngineQueueFixtures(models, static_cast<int>(RocketSim::EngineId::V2));
+	row.parameterOverrides = {EnvironmentOverride("Team Sizes", "1v1 x2")};
+	ForgeSettings fitting = MakeEngineQueue({row});
+	const RunResult result = build.Run(fitting);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+	EXPECT_NE(readSetup(), original);
+	EXPECT_EQ(SegmentIds(build.storage), std::set<std::string>{trained});
+}
+
+TEST(StageQueueRunner, SavedAgentSetupReachesTheRowsThatFollow) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	const fs::path models = build.root / "Models";
+	const int engine = static_cast<int>(RocketSim::EngineId::V2);
+	const int followTrainingEngine = 0;
+	const int savedDelay = 3;
+	const int currentDelay = 0;
+
+	RegisterEngineQueueFixtures(models, engine, followTrainingEngine, savedDelay);
+	const std::string trained = TrainNewSegment(build.storage, build.settingsPath);
+	const auto recordedDelay = [&](const std::string& segmentId) {
+		const TrainingSegmentMetadata segment = build.storage.LoadSegmentById(segmentId).value();
+		return RocketForge::LoadTrainingSetupSnapshot(TrainingSetupPath(build.storage, segment))->agentSetup->actionDelay;
+	};
+	ASSERT_EQ(recordedDelay(trained), savedDelay);
+	RegisterEngineQueueFixtures(models, engine, followTrainingEngine, currentDelay);
+
+	StageSettings first = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2);
+	first.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+	first.bootstrap.selectedExistingVersionId = trained;
+	first.preserveRestoredAgentSetup = true;
+	first.agentSetupOverride =
+		RocketForge::LoadTrainingSetupSnapshot(TrainingSetupPath(build.storage, build.storage.LoadSegmentById(trained).value()))
+			->agentSetup;
+
+	StageSettings second = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 3);
+	second.preserveRestoredAgentSetup = true;
+	second.agentSetupOverride = first.agentSetupOverride;
+
+	ForgeSettings queue = MakeEngineQueue({first, second});
+	const RunResult result = build.Run(queue);
+	ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+
+	const std::optional<TrainingSegmentMetadata> child = ChildSegment(build.storage, trained);
+	ASSERT_TRUE(child);
+	EXPECT_EQ(recordedDelay(child->segmentId), savedDelay);
+}
+
+TEST(StageQueueRunner, NewerFilesAreDeletedOnlyWhenAsked) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+
+	for (const bool deleteNewer : {false, true}) {
+		SCOPED_TRACE(deleteNewer);
+		const EngineParamTestBuild build;
+		const std::string trained = TrainNewSegment(build.storage, build.settingsPath);
+
+		const fs::path newer = build.storage.SkillBenchmarksRoot() / "newer";
+		fs::create_directories(newer);
+		std::ofstream(
+			newer / "STATS.json"
+		) << nlohmann::json({{"source_version_id", trained}, {"timesteps", ENGINE_QUEUE_ITERATION * 50}}).dump();
+
+		StageSettings row = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2);
+		row.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+		row.bootstrap.selectedExistingVersionId = trained;
+		row.versionIncrement = VersionIncrement::Minor;
+		ForgeSettings queue = MakeEngineQueue({row});
+		queue.globals.deleteUnusedPolicies = deleteNewer;
+
+		testing::internal::CaptureStdout();
+		const RunResult result = build.Run(queue);
+		const std::string output = testing::internal::GetCapturedStdout();
+		ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+		EXPECT_EQ(fs::exists(newer), !deleteNewer);
+		EXPECT_NE(output.find(deleteNewer ? "Deleting 1 skill benchmark" : "Keeping 1 skill benchmark"), std::string::npos) << output;
+	}
+}
+
+TEST(ParamTestRun, ArmWhoseSetupChangedPartwayStops) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+
+	// Stops after the first iteration of a segment that needs several.
+	ForgeSettings settings = MakeEngineParamTest({"baseline"}, {ENGINE_QUEUE_ITERATION * 4});
+	ASSERT_EQ(build.Run(settings, OnStageStarted(0, [] { RequestStop(); })).status, RunStatus::Stopped);
+	ForgeSettings edited = build.Reload();
+	const std::set<std::string> before = SegmentIds(build.storage);
+	ASSERT_EQ(before.size(), 1u);
+
+	edited.paramTest->arms[0].parameterOverrides = {EnvironmentOverride("Team Sizes", "1v1 x2")};
+	ExpandParamTest(edited);
+	const RunResult result = build.Run(edited);
+
+	EXPECT_EQ(result.status, RunStatus::Error);
+	EXPECT_NE(result.errorMessage.find("baseline"), std::string::npos) << result.errorMessage;
+	EXPECT_NE(result.errorMessage.find("Reset the arm"), std::string::npos) << result.errorMessage;
+	EXPECT_EQ(SegmentIds(build.storage), before) << "the arm must not branch into a second segment";
+}
+
+TEST(StageQueueRunner, HeadsTheStageTurnsOnStayOffUntilTheUserConfirms) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+
+	for (const bool confirmed : {false, true}) {
+		SCOPED_TRACE(confirmed);
+		const EngineParamTestBuild build;
+		const std::string trained = TrainNewSegment(build.storage, build.settingsPath);
+		ASSERT_FALSE(trained.empty());
+		const fs::path setupPath = TrainingSetupPath(build.storage, build.storage.LoadSegmentById(trained).value());
+
+		RocketForge::StageRegistry::RegisterOrReplace(
+			ENGINE_QUEUE_STAGE,
+			[](std::unique_ptr<Agent> agent) {
+				auto stage = RocketForge::TrainingStage::Create<EngineQueueStage>(std::move(agent));
+				stage->learnerConfig.critic.useHlGauss.emplace();
+				return stage;
+			},
+			{}
+		);
+
+		StageSettings row = MakeEngineQueueStage(ENGINE_QUEUE_ITERATION * 2);
+		row.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+		row.bootstrap.selectedExistingVersionId = trained;
+		row.allowSegmentSetupMismatch = confirmed;
+		row.setupChangesConfirmed = confirmed;
+		ForgeSettings queue = MakeEngineQueue({row});
+
+		const RunResult result = build.Run(queue);
+		ASSERT_EQ(result.status, RunStatus::Completed) << result.errorMessage;
+		EXPECT_EQ(SegmentIds(build.storage), std::set<std::string>{trained});
+
+		const auto setup = RocketForge::LoadTrainingSetupSnapshot(setupPath);
+		ASSERT_TRUE(setup);
+		const bool savedOn = std::any_of(setup->hyperparameters.begin(), setup->hyperparameters.end(), [](const auto& parameter) {
+			return parameter.name == "HL-Gauss" && parameter.value == "true";
+		});
+		EXPECT_EQ(savedOn, confirmed);
+	}
+
+	RegisterEngineQueueFixtures(fs::path(), static_cast<int>(RocketSim::EngineId::V2));
+}
+
+TEST(StageQueueRunner, OlderSegmentRecordsItsStageSetupWhenItContinues) {
+	ROCKETFORGE_REQUIRE_COLLISION_MESHES();
+	const TorchThreadCountGuard threadCountGuard;
+	const EngineParamTestBuild build;
+	const std::string trained = TrainNewSegment(build.storage, build.settingsPath);
+	ASSERT_FALSE(trained.empty());
+
+	const fs::path setupPath = TrainingSetupPath(build.storage, build.storage.LoadSegmentById(trained).value());
+	RocketForge::TrainingSetupSnapshot setup = RocketForge::LoadTrainingSetupSnapshot(setupPath).value();
+	const RocketForge::StageSetupRecord recorded = setup.stageSetup;
+	ASSERT_FALSE(recorded.empty());
+
+	const auto continueTo = [&](uint64_t target) {
+		StageSettings row = MakeEngineQueueStage(target);
+		row.bootstrap.mode = BootstrapConfig::Mode::ContinueExisting;
+		row.bootstrap.selectedExistingVersionId = trained;
+		ForgeSettings queue = MakeEngineQueue({row});
+		return build.Run(queue).status;
+	};
+
+	setup.stageSetup.clear();
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, setupPath));
+	ASSERT_EQ(continueTo(ENGINE_QUEUE_ITERATION * 2), RunStatus::Completed);
+	EXPECT_EQ(SegmentIds(build.storage), std::set<std::string>{trained}) << "a missing record must not split the segment";
+	setup = RocketForge::LoadTrainingSetupSnapshot(setupPath).value();
+	EXPECT_EQ(setup.stageSetup, recorded);
+
+	setup.stageSetup.begin()->second["Changed"] = "since";
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(setup, setupPath));
+	ASSERT_EQ(continueTo(ENGINE_QUEUE_ITERATION * 3), RunStatus::Completed);
+	EXPECT_EQ(SegmentIds(build.storage).size(), 2u) << "a changed record starts a new segment";
 }

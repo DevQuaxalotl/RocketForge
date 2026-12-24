@@ -13,7 +13,7 @@ class QLineEdit;
 class QPushButton;
 class QTableWidget;
 
-/** One override target the editor offers: a reward of a stage's table, or an entry of TrainingStage::HyperparameterOverrides(). */
+/** One override target the editor offers: a reward of a stage's table, a hyperparameter, or a setting of a bot's add-on or optimizer. */
 struct OverrideChoice {
 	RocketForgeTraining::StageParameterOverrideKind kind = RocketForgeTraining::StageParameterOverrideKind::Hyperparameter;
 	QString group;
@@ -29,7 +29,8 @@ struct OverrideChoice {
 };
 
 /**
- * Reward choices from each named stage's reward table (each name once), then every hyperparameter override in table order.
+ * Reward choices from each named stage's reward table (each name once), then every hyperparameter override in table order,
+ * then the settings of the stages' training add-ons and custom optimizers (each once), which a stage without either has none of.
  * Hyperparameters show the first stage's value when its setup snapshot has one; a stage that cannot be built adds no rewards.
  */
 std::vector<OverrideChoice> BuildOverrideChoices(const QString& agentName, const QStringList& stageNames);

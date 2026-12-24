@@ -2,6 +2,12 @@
 
 #include <algorithm>
 
+namespace {
+	// A turtled car rests upside down near the floor.
+	constexpr float TURTLE_MAX_HEIGHT = 60.f;
+	constexpr float TURTLE_MAX_UP_Z = -0.9f;
+}
+
 RLGC::DefaultAction::DefaultAction() {
 	constexpr float
 		// Boolean input
@@ -61,7 +67,6 @@ RLGC::DefaultAction::DefaultAction() {
 	}
 
 	groundMask.resize(actions.size());
-	airMask.resize(actions.size());
 	jumpMask.resize(actions.size());
 	boostMask.resize(actions.size());
 
@@ -76,20 +81,9 @@ RLGC::DefaultAction::DefaultAction() {
 
 		if (i < numGroundActions)
 			groundMask[i] = true;
-
-		if (i >= numGroundActions && !action.jump)
-			airMask[i] = true;
-
-		// Add additional yaw-only actions to air mask
-		// These actions were skipped during air action generation to prevent duplicates
-		if (i < numGroundActions) {
-			if (action.throttle == action.boost && (action.yaw != 0) == (action.handbrake != 0)) {
-				airMask[i] = true;
-			}
-		}
 	}
 
-	BuildCachedMasks();
+	BuildMasks();
 }
 
 std::vector<uint8_t> RLGC::DefaultAction::GetActionMask(const Player& player, const GameState& state) {
@@ -99,46 +93,78 @@ std::vector<uint8_t> RLGC::DefaultAction::GetActionMask(const Player& player, co
 }
 
 void RLGC::DefaultAction::GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& result) {
-	bool isTurtled = player.worldContact.hasContact && player.worldContact.contactNormal.z > 0.9f;
-	int maskIdx = (player.isOnGround ? 1 : 0)
-		| (player.boost != 0 ? 2 : 0)
-		| ((player.HasFlipOrJump() || isTurtled) ? 4 : 0);
+	int maskIdx = (player.isOnGround ? 1 : 0) | (player.boost != 0 ? 2 : 0) | ((player.HasFlipOrJump() || IsTurtled(player)) ? 4 : 0);
 	const std::vector<uint8_t>& cached = cachedMasks[maskIdx];
 	result.resize(cached.size());
 	std::copy(cached.begin(), cached.end(), result.begin());
 }
 
-void RLGC::DefaultAction::BuildCachedMasks() {
-	auto fnBuildMask = [&](bool onGround, bool hasBoost, bool canJump) {
-		std::vector<uint8_t> result(actions.size(), false);
+bool RLGC::DefaultAction::AirUsesGroundAction(const Action& action) const {
+	return action.throttle == action.boost && (action.yaw == 0 || action.handbrake == 0);
+}
 
-		auto fnApplyMask = [&](const std::vector<uint8_t>& mask, bool add) {
-			if (add) {
-				for (int i = 0; i < actions.size(); i++)
-					result[i] |= mask[i];
-			} else {
-				for (int i = 0; i < actions.size(); i++)
-					result[i] &= ~mask[i];
-			}
-		};
+bool RLGC::DefaultAction::IsTurtled(const Player& player) const {
+	return !player.isOnGround && player.pos.z >= 0.f && player.pos.z <= TURTLE_MAX_HEIGHT && player.rotMat.up.z < TURTLE_MAX_UP_Z;
+}
 
-		fnApplyMask(onGround ? groundMask : airMask, true);
+std::vector<uint8_t> RLGC::DefaultAction::CombineMasks(bool onGround, bool hasBoost, bool canJump) const {
+	const std::vector<uint8_t>& movementMask = onGround ? groundMask : airMask;
+	std::vector<uint8_t> result(actions.size(), false);
 
-		if (!hasBoost)
-			fnApplyMask(boostMask, false);
+	for (int i = 0; i < actions.size(); i++) {
+		const bool eligible = movementMask[i] || (canJump && jumpMask[i]);
+		result[i] = eligible && (hasBoost || !boostMask[i]);
+	}
 
-		if (canJump)
-			fnApplyMask(jumpMask, true);
+	return result;
+}
 
-		return result;
-	};
+void RLGC::DefaultAction::BuildMasks() {
+	// Air actions without a jump, plus the ground actions they skip as duplicates.
+	airMask.resize(actions.size());
+	for (int i = 0; i < actions.size(); i++)
+		airMask[i] = groundMask[i] ? AirUsesGroundAction(actions[i]) : !actions[i].jump;
 
 	for (int onGround = 0; onGround <= 1; onGround++) {
 		for (int hasBoost = 0; hasBoost <= 1; hasBoost++) {
 			for (int canJump = 0; canJump <= 1; canJump++) {
 				int maskIdx = onGround | (hasBoost << 1) | (canJump << 2);
-				cachedMasks[maskIdx] = fnBuildMask(onGround != 0, hasBoost != 0, canJump != 0);
+				cachedMasks[maskIdx] = CombineMasks(onGround != 0, hasBoost != 0, canJump != 0);
 			}
 		}
 	}
+}
+
+RLGC::DefaultActionV1::DefaultActionV1() {
+	BuildMasks();
+}
+
+std::string RLGC::DefaultActionV1::GetPolicyCompatibilityKey() {
+	return StableTypeName(typeid(DefaultAction));
+}
+
+bool RLGC::DefaultActionV1::AirUsesGroundAction(const Action& action) const {
+	return action.throttle == action.boost && (action.yaw != 0) == (action.handbrake != 0);
+}
+
+bool RLGC::DefaultActionV1::IsTurtled(const Player& player) const {
+	return player.worldContact.hasContact && player.worldContact.contactNormal.z > 0.9f;
+}
+
+std::vector<uint8_t> RLGC::DefaultActionV1::CombineMasks(bool onGround, bool hasBoost, bool canJump) const {
+	const std::vector<uint8_t>& movementMask = onGround ? groundMask : airMask;
+	std::vector<uint8_t> result(actions.size(), false);
+
+	for (int i = 0; i < actions.size(); i++) {
+		bool allowed = movementMask[i];
+		if (!hasBoost && boostMask[i])
+			allowed = false;
+
+		if (canJump && jumpMask[i])
+			allowed = true;
+
+		result[i] = allowed;
+	}
+
+	return result;
 }

@@ -18,8 +18,6 @@ void DebugRenderWorker::Run(QString agentName, QString stageName, QString checkp
                             bool isImported, bool showRewards, int playerIndex,
                             QString buildName, bool includeStaticOpponent, QString staticOpponentSelectionKey)
 {
-    m_stop.store(false, std::memory_order_relaxed);
-
     try {
         RocketForge::InferenceDebugRenderConfig cfg;
         cfg.agentName        = agentName.toStdString();
@@ -60,6 +58,10 @@ void DebugRenderWorker::Run(QString agentName, QString stageName, QString checkp
     } catch (...) {
         emit Failed("Unknown error during debug render.", false);
     }
+}
+
+void DebugRenderWorker::ClearStop() {
+    m_stop.store(false, std::memory_order_relaxed);
 }
 
 void DebugRenderWorker::Stop()

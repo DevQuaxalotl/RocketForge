@@ -4,7 +4,7 @@
 #include "PredictionContext.h"
 
 namespace RLGC {
-    /** Applies one model's predictor without changing the arena or other models' observations. **/
+    /** Applies one model's predictor without changing the arena or other models' observations. */
     class ProfiledObsBuilder final : public ObsBuilder {
     public:
         ProfiledObsBuilder(ObsBuilder* builder, RocketSim::EngineId engine) : _inner(builder), _engine(engine) {}
@@ -24,8 +24,10 @@ namespace RLGC {
             _inner->BuildObsInto(player, state, out);
         }
 
+        const ObsBuilder& Inner() const { return *_inner; }
+
     private:
-        /** Points `state` at a context until the build returns or throws, then restores the one it had. **/
+        /** Points `state` at a context until the build returns or throws, then restores the one it had. */
         class ScopedPredictionContext {
         public:
             ScopedPredictionContext(const GameState& state, BallPrediction::Context* context)

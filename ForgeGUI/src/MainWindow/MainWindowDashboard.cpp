@@ -5,10 +5,12 @@
 #include "MainWindow/DashboardFormatting.h"
 #include "MainWindow/MetricCardLayout.h"
 #include "MainWindow/SkillRatingsPanel.h"
+#include "MainWindow/TransferDashboardCards.h"
 #include "TrainingSetup/TrainingQueueWidget.h"
 #include "Widgets/TrainingMonitorWindow.h"
 
 #include <AgentModelPaths.h>
+#include <RocketForgeLearner/Metrics/DisplayedMetrics.h>
 #include <Storage/BuildStorage.h>
 
 #include <QGridLayout>
@@ -50,6 +52,14 @@ namespace
 
         return totalSeconds;
     }
+
+    /** Shows a running total, with every digit in the tooltip when the label shortens it. */
+    void SetTrainingTotal(QLabel* label, const QString& key, const QString& raw) {
+        const QString text = FormatTrainingTotal(key, raw);
+        const QString exact = FormatTrainingMetric(key, raw);
+        label->setText(text);
+        label->setToolTip(text == exact ? QString() : exact);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -62,35 +72,35 @@ void MainWindow::ConfigureDashboardBlocks()
         return;
 
     m_iterationMetricLabels = {
-        { "Collected Timesteps",                           ui->collectTimestepsValueLabel },
-        { "Average Step Reward",                           ui->collectAvgRewardValueLabel },
-        { "Episode Length",                                ui->collectEpisodeLengthValueLabel },
-        { "Average Episode Length",                        ui->collectEpisodeLengthValueLabel },
-        { "Avg Episode Length",                            ui->collectEpisodeLengthValueLabel },
-        { "GAE/Avg Advantage",                             ui->gaeAvgAdvantageValueLabel },
-        { "GAE/Avg Return",                                ui->gaeAvgReturnValueLabel },
-        { "GAE/Avg Val Target",                            ui->gaeAvgTargetValueLabel },
-        { "GAE/Returns STD",                               ui->gaeReturnStdValueLabel },
-        { "Clipped Reward Portion",                        ui->gaeRewardClipValueLabel },
-        { "LossAndEntropy/Policy Entropy",                 ui->lossEntropyValueLabel },
-        { "Policy Entropy",                                ui->lossEntropyValueLabel },
-        { "LossAndEntropy/Mean KL Divergence",             ui->lossKlValueLabel },
-        { "LossAndEntropy/SB3 Clip Fraction",              ui->lossClipValueLabel },
-        { "LossAndEntropy/Policy Loss",                    ui->lossPolicyValueLabel },
-        { "LossAndEntropy/Critic Loss",                    ui->lossCriticValueLabel },
-        { "LossAndEntropy/Policy Update Magnitude",        ui->updatePolicyValueLabel },
-        { "LossAndEntropy/Critic Update Magnitude",        ui->updateCriticValueLabel },
-        { "LossAndEntropy/Shared Head Update Magnitude",   ui->updateSharedHeadValueLabel },
-        { "Steps Per Second/Overall",                      ui->throughputOverallValueLabel },
-        { "Overall Steps/Second",                          ui->throughputOverallValueLabel },
-        { "Steps Per Second/Collection",                   ui->throughputCollectionValueLabel },
-        { "Steps Per Second/Consumption",                  ui->throughputConsumptionValueLabel },
-        { "Collection Time",                               ui->timingCollectionValueLabel },
-        { "Consumption Time",                              ui->timingConsumptionValueLabel },
-        { "Inference Time",                                ui->timingInferenceValueLabel },
-        { "Env Step Time",                                 ui->timingEnvStepValueLabel },
-        { "Reward Time",                                   ui->timingRewardValueLabel },
-        { "Iteration Time",                                ui->timingIterationValueLabel },
+        {"Progress/Collected Timesteps", ui->collectTimestepsValueLabel},
+        {"Rewards/Average Step Reward", ui->collectAvgRewardValueLabel},
+        {"Gameplay/Episode Length", ui->collectEpisodeLengthValueLabel},
+        {"Average Episode Length", ui->collectEpisodeLengthValueLabel},
+        {"Avg Episode Length", ui->collectEpisodeLengthValueLabel},
+        {"Critic/Mean Absolute Advantage", ui->gaeAvgAdvantageValueLabel},
+        {"Critic/Mean Absolute Return", ui->gaeAvgReturnValueLabel},
+        {"Critic/Mean Absolute Value Target", ui->gaeAvgTargetValueLabel},
+        {"Critic/Returns STD", ui->gaeReturnStdValueLabel},
+        {"Rewards/Clipped Reward Portion", ui->gaeRewardClipValueLabel},
+        {"Policy/Entropy", ui->lossEntropyValueLabel},
+        {"Policy Entropy", ui->lossEntropyValueLabel},
+        {"Policy/KL Divergence", ui->lossKlValueLabel},
+        {"Policy/Clip Fraction", ui->lossClipValueLabel},
+        {"Policy/Loss", ui->lossPolicyValueLabel},
+        {"Critic/Loss", ui->lossCriticValueLabel},
+        {"Policy/Update Magnitude", ui->updatePolicyValueLabel},
+        {"Critic/Update Magnitude", ui->updateCriticValueLabel},
+        {"Policy/Shared Head Update Magnitude", ui->updateSharedHeadValueLabel},
+        {"Progress/Steps Per Second", ui->throughputOverallValueLabel},
+        {"Overall Steps/Second", ui->throughputOverallValueLabel},
+        {"Progress/Collection Steps Per Second", ui->throughputCollectionValueLabel},
+        {"Progress/Consumption Steps Per Second", ui->throughputConsumptionValueLabel},
+        {"Timing/Collection Time", ui->timingCollectionValueLabel},
+        {"Timing/Consumption Time", ui->timingConsumptionValueLabel},
+        {"Timing/Inference Time", ui->timingInferenceValueLabel},
+        {"Timing/Env Step Time", ui->timingEnvStepValueLabel},
+        {"Timing/Reward Time", ui->timingRewardValueLabel},
+        {"Timing/Iteration Time", ui->timingIterationValueLabel},
     };
 
     // One grid keeps all three rows aligned while retaining the existing cards.
@@ -162,6 +172,24 @@ void MainWindow::ConfigureDashboardBlocks()
     cardGrid->addWidget(ui->throughputMetricsGroup, 2, 1);
     cardGrid->addWidget(ui->updateMetricsGroup, 2, 2);
 
+    // The transfer cards share the slots of the PPO cards they replace; ShowTransferLayout shows one set at a time.
+    const int imitationColumns = 2;
+    m_transferCards =
+        std::make_unique<TransferDashboardCards>(ui->metricsRowsWidget, ui->collectMetricsGridLayout, ui->timingMetricsGridLayout);
+    cardGrid->addWidget(m_transferCards->MatchesCard(), 0, 2);
+    cardGrid->addWidget(m_transferCards->ImitationCard(), 1, 1, 1, imitationColumns);
+    cardGrid->addWidget(m_transferCards->ProgressCard(), 2, 2);
+
+    m_runInfoTeacherNameLabel = new QLabel("Teacher:", ui->runInfoGroup);
+    m_runInfoTeacherValueLabel = new QLabel(ui->runInfoGroup);
+    m_runInfoTeacherValueLabel->setObjectName("teacherValueLabel");
+    const int teacherRow = ui->runInfoGridLayout->rowCount();
+    const int teacherValueColumns = 3;
+    ui->runInfoGridLayout->addWidget(m_runInfoTeacherNameLabel, teacherRow, 0);
+    ui->runInfoGridLayout->addWidget(m_runInfoTeacherValueLabel, teacherRow, 1, 1, teacherValueColumns);
+    m_runInfoTeacherNameLabel->hide();
+    m_runInfoTeacherValueLabel->hide();
+
     ui->timingMetricsGroup->setTitle("Timing (s)");
     ui->updateMetricsGroup->setToolTip(
         "L2 magnitude of parameter changes during learning. "
@@ -226,8 +254,12 @@ void MainWindow::BeginActiveStage(int index, const QString& buildName, const QSt
 
     LoadActiveTrainingDurationBaselines(versionId);
     ResetIterationMetrics();
-    ui->totalIterationsLabel->setText("N/A");
-    ui->totalTimestepsLabel->setText(QLocale(QLocale::English).toString(m_lastTotalTimesteps));
+    m_transferCards->Reset();
+    ShowTransferLayout(false);
+    UpdateTeacherRunInfo();
+    SetTrainingTotal(ui->totalIterationsLabel, "Progress/Total Iterations", {});
+    SetTrainingTotal(ui->gameHoursLabel, "Progress/Game Hours", {});
+    SetTrainingTotal(ui->totalTimestepsLabel, "Progress/Total Timesteps", QString::number(m_lastTotalTimesteps));
     SeedSkillRatingsFromActiveSegment();
 
     m_trainingDurationTimer.restart();
@@ -249,6 +281,59 @@ void MainWindow::EndActiveStage()
     m_activeStageName.clear();
     m_activeVersionId.clear();
     UpdateProgressBlock();
+}
+
+void MainWindow::ShowTransferLayout(bool transferRun) {
+    m_transferCards->SetVisible(transferRun);
+    for (QGroupBox* card : {ui->skillRatingsGroup, ui->gaeMetricsGroup, ui->lossMetricsGroup, ui->updateMetricsGroup})
+        card->setVisible(!transferRun);
+
+    // A transfer iteration spends its consumption time training the student on the batch.
+    const QString consumptionName = transferRun ? "Training:" : "Consumption:";
+
+    for (QLabel* consumption : {ui->timingConsumptionValueLabel, ui->throughputConsumptionValueLabel}) {
+        if (QLabel* name = MetricRowNameLabel(consumption))
+            name->setText(consumptionName);
+    }
+
+    // Rows a transfer iteration never prints, such as Avg Reward, would read N/A for the whole run, so they hide.
+    const std::vector<std::string> transferKeys = RocketForge::TransferConsoleMetricKeys();
+    QMap<QLabel*, bool> printedForTransfer;
+
+    for (auto it = m_iterationMetricLabels.cbegin(); it != m_iterationMetricLabels.cend(); ++it) {
+        const bool printed = std::find(transferKeys.begin(), transferKeys.end(), it.key().toStdString()) != transferKeys.end();
+        printedForTransfer[it.value()] = printedForTransfer.value(it.value()) || printed;
+    }
+
+    for (auto it = printedForTransfer.cbegin(); it != printedForTransfer.cend(); ++it) {
+        const bool visible = !transferRun || it.value();
+        it.key()->setVisible(visible);
+        if (QLabel* name = MetricRowNameLabel(it.key()))
+            name->setVisible(visible);
+    }
+}
+
+void MainWindow::UpdateTeacherRunInfo() {
+    const std::vector<StageSettings> stages = m_queueWidget->Stages();
+    const bool transferStage =
+        m_activeStageIndex >= 0 && m_activeStageIndex < (int)stages.size() && stages[m_activeStageIndex].transfer.has_value();
+    m_runInfoTeacherNameLabel->setVisible(transferStage);
+    m_runInfoTeacherValueLabel->setVisible(transferStage);
+
+    if (!transferStage)
+        return;
+
+    const TransferSettings& transfer = *stages[m_activeStageIndex].transfer;
+    QString teacherText = QString::fromStdString(transfer.teacherAgent);
+
+    // A checkpoint folder sits in its segment's checkpoints folder, so its grandparent names the segment.
+    if (!transfer.teacherCheckpoint.empty()) {
+        const std::filesystem::path segmentFolder = std::filesystem::path(transfer.teacherCheckpoint).parent_path().parent_path();
+        teacherText += " / " + QString::fromStdString(segmentFolder.filename().string());
+    }
+
+    m_runInfoTeacherValueLabel->setText(teacherText);
+    m_runInfoTeacherValueLabel->setToolTip(QString::fromStdString(transfer.teacherCheckpoint));
 }
 
 void MainWindow::LoadActiveTrainingDurationBaselines(const QString& segmentId)
@@ -279,7 +364,7 @@ void MainWindow::LoadActiveTrainingDurationBaselines(const QString& segmentId)
 
     quint64 latestSegmentTimesteps = segment->endTimestep;
     if (!segment->checkpoints.empty())
-        latestSegmentTimesteps = std::max(latestSegmentTimesteps, segment->checkpoints.back().timesteps);
+        latestSegmentTimesteps = std::max<quint64>(latestSegmentTimesteps, segment->checkpoints.back().timesteps);
     m_lastTotalTimesteps = std::max(latestSegmentTimesteps, m_activeSegmentStartTimesteps);
 }
 
@@ -323,7 +408,7 @@ void MainWindow::UpdateProgressBlock(const QString& etaText)
         return;
     }
 
-    const quint64 target = stages[m_activeStageIndex].targetTotalTimesteps;
+    const quint64 target = stages[m_activeStageIndex].EffectiveTarget();
     const quint64 current = m_lastTotalTimesteps;
     const quint64 segmentSteps = current > m_activeSegmentStartTimesteps
         ? current - m_activeSegmentStartTimesteps
@@ -392,14 +477,10 @@ void MainWindow::UpdateTrainingDurationDisplays()
 void MainWindow::ResetIterationMetrics(const QSet<QLabel*>& keep)
 {
     // Skill results survive between tests; iteration-specific values must not.
-    for (QGridLayout* layout : { ui->collectMetricsGridLayout, ui->gaeMetricsGridLayout, ui->lossMetricsGridLayout,
-            ui->timingMetricsGridLayout, ui->throughputMetricsGridLayout, ui->updateMetricsGridLayout }) {
-        for (int row = 0; row < layout->rowCount(); ++row) {
-            if (QLayoutItem* item = layout->itemAtPosition(row, 1)) {
-                auto* label = qobject_cast<QLabel*>(item->widget());
-                if (label && !keep.contains(label)) label->setText("N/A");
-            }
-        }
+    // The transfer rows in the Collect and Timing cards belong to m_transferCards, which clears them itself.
+    for (QLabel* label : m_iterationMetricLabels) {
+        if (!keep.contains(label))
+            label->setText("N/A");
     }
 }
 
@@ -456,10 +537,12 @@ void MainWindow::OnLogEvent(TrainingLogEvent event)
     // The log can deliver a report in pieces, so stale values are cleared only once the whole report has arrived.
     case TrainingLogEvent::Type::ReportStarted:
         m_reportedMetricLabels.clear();
+        m_transferCards->BeginReport();
         break;
 
     case TrainingLogEvent::Type::ReportFinished:
         ResetIterationMetrics(m_reportedMetricLabels);
+        m_transferCards->FinishReport();
         break;
 
     case TrainingLogEvent::Type::TrainingStat: {
@@ -468,16 +551,21 @@ void MainWindow::OnLogEvent(TrainingLogEvent event)
         const QString valueText = FormatTrainingMetric(key, rawValue);
         ui->trainingStatsGroup->setVisible(true);
 
-        if (key == "Total Timesteps")
-            ui->totalTimestepsLabel->setText(valueText);
-        else if (key == "Total Iterations")
-            ui->totalIterationsLabel->setText(valueText);
+        if (key == "Progress/Total Timesteps")
+            SetTrainingTotal(ui->totalTimestepsLabel, key, rawValue);
+        else if (key == "Progress/Total Iterations")
+            SetTrainingTotal(ui->totalIterationsLabel, key, rawValue);
+        else if (key == "Progress/Game Hours")
+            SetTrainingTotal(ui->gameHoursLabel, key, rawValue);
         else if (QLabel* metricLabel = m_iterationMetricLabels.value(key)) {
             metricLabel->setText(valueText);
             m_reportedMetricLabels.insert(metricLabel);
-        } else if (key.startsWith("SkillTest/Rating/")) {
-            m_skillRatings->UpdateRating(key.mid(QString("SkillTest/Rating/").length()), rawValue);
-        } else if (key == "SkillTest/TestTimeSeconds") {
+        } else if (m_transferCards->HandleMetric(key, rawValue)) {
+            if (!m_transferCards->IsVisible())
+                ShowTransferLayout(true);
+        } else if (const QString ratingPrefix = "Skill/Rating "; key.startsWith(ratingPrefix) && !key.startsWith("Skill/Rating Sigma")) {
+            m_skillRatings->UpdateRating(key.mid(ratingPrefix.length()), rawValue);
+        } else if (key == "Timing/Skill Test Time") {
             bool ok = false;
             const double seconds = QString(rawValue).remove(',').toDouble(&ok);
 
@@ -486,18 +574,18 @@ void MainWindow::OnLogEvent(TrainingLogEvent event)
                 m_hasLastSkillTest = true;
                 UpdateSkillTestTimingRows();
             }
-        } else if (key == "SkillTest/NextRunTimestep") {
+        } else if (key == "Skill/Next Run Timestep") {
             quint64 nextRun = 0;
 
             if (ParseMetricTimesteps(rawValue, nextRun)) {
+                // Every report repeats the deadline. Only the scheduling line gives the full interval between tests.
                 m_nextSkillTestTimestep = nextRun;
-                m_skillTestIntervalTimesteps = nextRun > m_lastTotalTimesteps ? nextRun - m_lastTotalTimesteps : 0;
                 m_hasNextSkillTest = true;
                 UpdateSkillTestTimingRows();
             }
         }
 
-        if (key == "Total Timesteps" && m_activeStageIndex >= 0) {
+        if (key == "Progress/Total Timesteps" && m_activeStageIndex >= 0) {
             quint64 totalTimesteps = 0;
 
             if (ParseMetricTimesteps(rawValue, totalTimesteps)) {
@@ -509,7 +597,7 @@ void MainWindow::OnLogEvent(TrainingLogEvent event)
             }
         }
 
-        if ((key == "Steps Per Second/Overall" || key == "Overall Steps/Second") && m_activeStageIndex >= 0) {
+        if ((key == "Progress/Steps Per Second" || key == "Overall Steps/Second") && m_activeStageIndex >= 0) {
             bool ok = false;
             const double stepsPerSecond = QString(rawValue).remove(',').toDouble(&ok);
 
@@ -585,9 +673,11 @@ void MainWindow::UpdateSkillTestEtaStateFromRawLine(const QString& line)
     static const QRegularExpression rxStarted(
         R"(^Running skill test at\s+([0-9.,]+[KMB]?)\b)",
         QRegularExpression::CaseInsensitiveOption);
+    // The line goes on to break the time down by phase, so only its start is matched.
     static const QRegularExpression rxCompleted(
-        R"(^Skill test completed in\s+([0-9]+(?:\.[0-9]+)?)s\s*$)",
-        QRegularExpression::CaseInsensitiveOption);
+        R"(^Skill test completed in\s+([0-9]+(?:\.[0-9]+)?)s\b)",
+        QRegularExpression::CaseInsensitiveOption
+    );
     static const QRegularExpression rxScheduled(
         R"(^Next skill test scheduled at\s+([0-9.,]+[KMB]?)\s+\(in\s+([0-9.,]+[KMB]?)\s+timesteps\)\s*$)",
         QRegularExpression::CaseInsensitiveOption);
@@ -623,9 +713,9 @@ void MainWindow::UpdateSkillTestEtaStateFromRawLine(const QString& line)
             m_hasLastSkillTest = true;
         }
 
+        // Keep the ETA until the next schedule arrives so the remaining tests don't briefly disappear.
         m_skillTestInProgress = false;
         UpdateSkillTestTimingRows();
-        UpdateActiveStageEta();
         return;
     }
 
@@ -654,18 +744,18 @@ void MainWindow::UpdateSkillTestEtaStateFromRawLine(const QString& line)
 
 double MainWindow::EstimateRemainingSkillTestSeconds(quint64 target, quint64 current) const
 {
-    if (m_avgSkillTestSecs <= 0.0 || target <= current)
+    if (m_avgSkillTestSecs <= 0.0 || target <= current || (!m_skillTestInProgress && !m_hasNextSkillTest))
         return 0.0;
 
-    quint64 estimatedTests = m_skillTestInProgress ? 1 : 0;
+    // While a test runs, use its start as the anchor until the trainer announces the next interval.
+    const quint64 firstTest = m_skillTestInProgress ? current : m_nextSkillTestTimestep;
 
-    if (m_hasNextSkillTest && m_nextSkillTestTimestep > current && m_nextSkillTestTimestep <= target) {
-        estimatedTests++;
-        if (m_skillTestIntervalTimesteps > 0 && target > m_nextSkillTestTimestep)
-            estimatedTests += (target - m_nextSkillTestTimestep) / m_skillTestIntervalTimesteps;
-    }
+    if (firstTest < current || firstTest > target)
+        return 0.0;
 
-    return (double)estimatedTests * m_avgSkillTestSecs;
+    const quint64 laterTests = m_skillTestIntervalTimesteps > 0 ? (target - firstTest) / m_skillTestIntervalTimesteps : 0;
+
+    return (1.0 + laterTests) * m_avgSkillTestSecs;
 }
 
 void MainWindow::UpdateActiveStageEta()
@@ -678,7 +768,7 @@ void MainWindow::UpdateActiveStageEta()
     if (m_activeStageIndex >= (int)stages.size())
         return;
 
-    const quint64 target = stages[m_activeStageIndex].targetTotalTimesteps;
+    const quint64 target = stages[m_activeStageIndex].EffectiveTarget();
     const quint64 current = m_lastTotalTimesteps;
 
     if (target == std::numeric_limits<quint64>::max()) {
@@ -704,7 +794,8 @@ void MainWindow::UpdateActiveStageEta()
         ? trainingSecs
         : (smoothing * trainingSecs + (1.0 - smoothing) * m_smoothedEtaSecs);
 
-    const double totalSecs = m_smoothedEtaSecs + EstimateRemainingSkillTestSeconds(target, current);
+    const double totalSecs = m_smoothedEtaSecs + EstimateRemainingSkillTestSeconds(target, current) +
+        m_transferCards->RemainingEvaluationSeconds(target - current);
     const QString etaText = FormatEta(totalSecs);
     m_queueWidget->UpdateLiveEta(m_activeStageIndex, etaText);
     UpdateProgressBlock(etaText);
@@ -741,7 +832,7 @@ TrainingMonitorSnapshot MainWindow::BuildTrainingMonitorSnapshot() const
     const std::vector<StageSettings> stages = m_queueWidget ? m_queueWidget->Stages() : std::vector<StageSettings>{};
 
     if (m_activeStageIndex >= 0 && m_activeStageIndex < (int)stages.size()) {
-        const quint64 target = stages[m_activeStageIndex].targetTotalTimesteps;
+        const quint64 target = stages[m_activeStageIndex].EffectiveTarget();
         const quint64 segmentSteps = m_lastTotalTimesteps > m_activeSegmentStartTimesteps
             ? m_lastTotalTimesteps - m_activeSegmentStartTimesteps
             : 0;

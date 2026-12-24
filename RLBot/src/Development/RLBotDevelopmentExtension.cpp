@@ -1,29 +1,11 @@
 #include "RLBotDevelopmentExtension.h"
 
-#include <GigaLearnInfer/InferUnit.h>
+#include "Runtime/RLBotPacketConversion.h"
+
+#include <RocketForgeInference/Inference/InferUnit.h>
 #include <RLGymCPP/Framework.h>
 
 #include <utility>
-
-namespace
-{
-    RLGC::Action ToAction(const rlbot::flat::ControllerState* input)
-    {
-        RLGC::Action action = {};
-        if (!input)
-            return action;
-
-        action.throttle = input->throttle();
-        action.steer = input->steer();
-        action.pitch = input->pitch();
-        action.yaw = input->yaw();
-        action.roll = input->roll();
-        action.jump = input->jump() ? 1.f : 0.f;
-        action.boost = input->boost() ? 1.f : 0.f;
-        action.handbrake = input->handbrake() ? 1.f : 0.f;
-        return action;
-    }
-}
 
 RLBotDevelopmentExtension::RLBotDevelopmentExtension(
     unsigned team,
@@ -191,11 +173,7 @@ void RLBotDevelopmentExtension::OnPolicyRuntimeReady(double startupMicros)
     runtimeStartupMicros_ = startupMicros;
 }
 
-void RLBotDevelopmentExtension::OnPolicyInference(
-    int actionId,
-    double inferenceMicros,
-    const GGL::InferUnit& inferUnit)
-{
+void RLBotDevelopmentExtension::OnPolicyInference(int actionId, double inferenceMicros, const RocketForge::InferUnit& inferUnit) {
     if (!callbackAnalysisActive_)
         return;
 
@@ -214,8 +192,8 @@ void RLBotDevelopmentExtension::OnPolicyBatchInference(
     const std::vector<unsigned>& indices,
     const std::vector<int>& actions,
     double inferenceMicros,
-    const GGL::InferUnit& inferUnit)
-{
+    const RocketForge::InferUnit& inferUnit
+) {
     if (!callbackAnalysisActive_)
         return;
 

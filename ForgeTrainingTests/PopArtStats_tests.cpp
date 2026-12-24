@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <GigaLearnCPP/PPO/PopArtStats.h>
+#include <RocketForgeLearner/Critic/PopArtStats.h>
 
 #include <torch/nn/modules/linear.h>
 
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-using namespace GGL;
+using namespace RocketForge;
 
 namespace {
 	bool Near(float a, float b, float tolerance = 1e-5f) {

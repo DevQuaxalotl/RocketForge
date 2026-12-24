@@ -30,6 +30,8 @@ else()
     )
 endif()
 
+rocketforge_long_path_aware(ForgeGUI)
+
 # Set C++ version to 20
 set_target_properties(ForgeGUI PROPERTIES LINKER_LANGUAGE CXX)
 set_target_properties(ForgeGUI PROPERTIES CXX_STANDARD 20)
@@ -37,11 +39,16 @@ set_target_properties(ForgeGUI PROPERTIES CXX_STANDARD 20)
 # Add linked libraries
 target_link_libraries(ForgeGUI PRIVATE Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Sql ForgeTraining Agents TrainingPlans)
 
-set_target_properties(ForgeGUI PROPERTIES
-    WIN32_EXECUTABLE TRUE
-)
+if(WIN32)
+    set_target_properties(ForgeGUI PROPERTIES
+        WIN32_EXECUTABLE TRUE
+    )
+endif()
 
 target_include_directories(ForgeGUI PRIVATE "src/")
+
+# The tools and the Remote Sync panel launch ForgeConsoleTrainer.exe, so a GUI build must not leave it stale.
+add_dependencies(ForgeGUI ForgeConsoleTrainer)
 
 # The Remote Sync panel launches the repo's tools/*.ps1 scripts.
 target_compile_definitions(ForgeGUI PRIVATE PROJECT_ROOT="${CMAKE_SOURCE_DIR}")
@@ -57,16 +64,19 @@ if(QT_VERSION_MAJOR EQUAL 6)
     qt_finalize_executable(ForgeGUI)
 endif()
 
-get_target_property(_qmake_executable Qt6::qmake IMPORTED_LOCATION)
-get_filename_component(_qt_bin_dir "${_qmake_executable}" DIRECTORY)
+# Windows has no system Qt, so the Qt DLLs are copied next to the exe. Linux loads Qt from the system install.
+if(WIN32)
+    get_target_property(_qmake_executable Qt6::qmake IMPORTED_LOCATION)
+    get_filename_component(_qt_bin_dir "${_qmake_executable}" DIRECTORY)
 
-# The GUI test exes share ForgeGUI's output folder and load the Qt deployed here,
-# and they run on the offscreen platform, which windeployqt leaves out by default.
-add_custom_command(TARGET ForgeGUI POST_BUILD
-    COMMAND "${_qt_bin_dir}/windeployqt.exe"
-            --include-plugins qoffscreen
-            "$<TARGET_FILE:ForgeGUI>"
-)
+    # The GUI test exes share ForgeGUI's output folder and load the Qt deployed here,
+    # and they run on the offscreen platform, which windeployqt leaves out by default.
+    add_custom_command(TARGET ForgeGUI POST_BUILD
+        COMMAND "${_qt_bin_dir}/windeployqt.exe"
+                --include-plugins qoffscreen
+                "$<TARGET_FILE:ForgeGUI>"
+    )
+endif()
 
 if(ROCKETFORGE_BUILD_TESTS)
     foreach(kind Picker SavedResults)
@@ -98,7 +108,6 @@ if(ROCKETFORGE_BUILD_TESTS)
     set(dashboard_sources ${PROJECT_SOURCES})
     list(FILTER dashboard_sources EXCLUDE REGEX "/main\\.cpp$")
     add_executable(ForgeTrainingDashboardTests tests/TrainingDashboard_tests.cpp
-        ../ForgeTraining/GigaLearn/src/public/GigaLearnCPP/Util/Report.cpp
         ${dashboard_sources} resources/resources.qrc)
     set_target_properties(ForgeTrainingDashboardTests PROPERTIES AUTOUIC_SEARCH_PATHS "${CMAKE_CURRENT_SOURCE_DIR}/src/MainWindow")
     target_include_directories(ForgeTrainingDashboardTests PRIVATE src tests)

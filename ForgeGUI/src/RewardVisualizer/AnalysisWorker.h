@@ -21,8 +21,8 @@
  * updates from a Start() that has just been cancelled).
  *
  * Cancel() is callable from any thread (including while Start() is running). It just
- * sets an atomic flag that is polled inside RunRewardAnalysis between episodes.
- **/
+ * sets an atomic run id that RunRewardAnalysis polls while it loads and while it plays.
+ */
 class AnalysisWorker : public QObject
 {
     Q_OBJECT
@@ -40,7 +40,7 @@ public slots:
      * timesteps == 0 lets the stage default to its own batch size.
      * versionPath is the version folder used for saving the cached result.
      * checkpointPath is the numbered checkpoint subfolder containing POLICY.lt / SHARED_HEAD.lt.
-     **/
+     */
     void Start(int runId,
                const QString& agentName,
                const QString& stageName,
@@ -50,23 +50,24 @@ public slots:
                int timesteps);
 
     /**
-     * Sets the cancel flag. Safe to call from any thread. RunRewardAnalysis polls
-     * this between episodes and exits early when set. Does NOT block.
-     **/
-    void Cancel();
+     * Cancels the runs up to lastRunId, including one that is still waiting for an earlier run to finish.
+     * Run ids must increase. Safe to call from any thread, and does NOT block:
+     * RunRewardAnalysis ends at its next check, which can take a few seconds while it loads.
+     */
+    void Cancel(int lastRunId);
 
 signals:
-    /** Emitted on the worker thread after each completed episode. **/
+    /** Emitted on the worker thread after each completed episode. */
     void progressUpdated(int runId, int current, int total, const QString& teamSizeLabel);
 
-    /** Emitted on the worker thread when the analysis completes successfully. **/
+    /** Emitted on the worker thread when the analysis completes successfully. */
     void analysisComplete(int runId, RocketForge::RewardAnalysisResult result);
 
-    /** Emitted on the worker thread on failure. Not emitted when cancelled. **/
+    /** Emitted on the worker thread on failure. Not emitted when cancelled. */
     void analysisFailed(int runId, const QString& error);
 
 private:
-    std::atomic<bool> m_cancelFlag { false };
+    std::atomic<int> m_lastCancelledRunId{-1};
 };
 
 Q_DECLARE_METATYPE(RocketForge::RewardAnalysisResult)

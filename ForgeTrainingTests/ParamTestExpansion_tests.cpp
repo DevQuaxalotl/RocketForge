@@ -7,7 +7,7 @@
 #include "StageQueue/StageQueueRunner.h"
 #include "Storage/BuildStorage.h"
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -359,7 +359,7 @@ TEST(ParamTestExpansion, LatestArmSegmentIdIsTheLastRecordedSlot)
 TEST(ParamTestExpansion, LoadExpandsAParamTestFile)
 {
 	const fs::path path = RocketForgeTests::TestTempDir("param_test_load") / "preset.json";
-	ASSERT_TRUE(GGL::JsonSaveToFile(ThreeArmParamTest(), path));
+	ASSERT_TRUE(RocketForge::JsonSaveToFile(ThreeArmParamTest(), path));
 
 	const ForgeSettingsLoadResult loaded = LoadForgeSettings(path);
 	ASSERT_TRUE(loaded.ok);
@@ -371,10 +371,10 @@ TEST(ParamTestExpansion, LoadRejectsAFileWithStagesAndParamTest)
 {
 	ForgeSettings queue = MakeDefaultForgeSettings("example-agent", "example-ball-chase");
 	nlohmann::json document;
-	GGL::JsonSave(queue, document);
+	RocketForge::JsonSave(queue, document);
 
 	nlohmann::json paramTestDocument;
-	GGL::JsonSave(ThreeArmParamTest(), paramTestDocument);
+	RocketForge::JsonSave(ThreeArmParamTest(), paramTestDocument);
 	document["paramTest"] = paramTestDocument["paramTest"];
 	document["schemaVersion"] = 2;
 
@@ -387,8 +387,8 @@ TEST(ParamTestExpansion, LoadRejectsAFileWithStagesAndParamTest)
 	const ForgeSettingsLoadResult loaded = LoadForgeSettings(path);
 	ASSERT_FALSE(loaded.ok);
 
-	const bool namesTheConflict = std::any_of(loaded.errors.begin(), loaded.errors.end(), [](const std::string& error) {
-		return error.find("a preset holds either stages or paramTest, not both") != std::string::npos;
+	const bool namesTheConflict = std::any_of(loaded.errors.begin(), loaded.errors.end(), [](const RocketForge::JsonError& error) {
+		return error.message == "a preset holds either stages or paramTest, not both";
 	});
 	ASSERT_TRUE(namesTheConflict);
 }

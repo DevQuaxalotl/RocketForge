@@ -4,11 +4,13 @@
 #include "ForgeSettings.h"
 #include "ParamTesting/ParamTestExpansion.h"
 #include "StageQueue/StageQueueRunner.h"
+#include "Storage/SettingsFileLock.h"
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <algorithm>
 #include <cctype>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 
@@ -183,6 +185,15 @@ namespace {
 		return true;
 	}
 
+	// Holds an existing preset's file while it is renamed or deleted. Null, with error set, when a run is using it.
+	unique_ptr<RocketForgeTraining::SettingsFileLock> LockPreset(const string& agentName, const string& name, string* error) {
+		try {
+			return make_unique<RocketForgeTraining::SettingsFileLock>(RocketForgeTraining::GetPresetSettingsPath(agentName, name));
+		} catch (const runtime_error& lockError) {
+			Fail(error, lockError.what());
+			return nullptr;
+		}
+	}
 }
 
 bool RocketForgeTraining::CreatePreset(const string& agentName, const string& presetName, const ForgeSettings& content, string* error)
@@ -191,7 +202,7 @@ bool RocketForgeTraining::CreatePreset(const string& agentName, const string& pr
 		return false;
 
 	string saveError;
-	if (!GGL::JsonSaveToFile(content, GetPresetSettingsPath(agentName, presetName), &saveError))
+	if (!RocketForge::JsonSaveToFile(content, GetPresetSettingsPath(agentName, presetName), &saveError))
 		return Fail(error, "could not write preset '" + presetName + "': " + saveError);
 
 	return true;
@@ -206,8 +217,11 @@ bool RocketForgeTraining::DuplicatePreset(const string& agentName, const string&
 		return false;
 
 	const ForgeSettingsLoadResult loaded = LoadForgeSettings(GetPresetSettingsPath(agentName, sourcePreset));
-	if (!loaded.ok)
-		return Fail(error, "could not load preset '" + sourcePreset + "': " + (loaded.errors.empty() ? string("unknown error") : loaded.errors.front()));
+
+	if (!loaded.ok) {
+		const string reason = loaded.errors.empty() ? "unknown error" : loaded.errors.front().ToString();
+		return Fail(error, "could not load preset '" + sourcePreset + "': " + reason);
+	}
 
 	ForgeSettings copy = loaded.value;
 	ClearPresetProgress(copy);
@@ -218,6 +232,10 @@ bool RocketForgeTraining::DuplicatePreset(const string& agentName, const string&
 bool RocketForgeTraining::RenamePreset(const string& agentName, const string& oldName, const string& newName, string* error)
 {
 	if (!CheckExistingPresetName(agentName, oldName, error) || !CheckNewPresetName(agentName, newName, error))
+		return false;
+
+	const unique_ptr<SettingsFileLock> lock = LockPreset(agentName, oldName, error);
+	if (!lock)
 		return false;
 
 	error_code renameError;
@@ -231,6 +249,10 @@ bool RocketForgeTraining::RenamePreset(const string& agentName, const string& ol
 bool RocketForgeTraining::DeletePreset(const string& agentName, const string& presetName, string* error)
 {
 	if (!CheckExistingPresetName(agentName, presetName, error))
+		return false;
+
+	const unique_ptr<SettingsFileLock> lock = LockPreset(agentName, presetName, error);
+	if (!lock)
 		return false;
 
 	error_code removeError;

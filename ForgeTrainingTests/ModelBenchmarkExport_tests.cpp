@@ -1,4 +1,5 @@
 #include "TestSupport.h"
+#include "CustomSimEngine/FlatFieldBackend.h"
 
 #include <ModelBenchmark/ModelBenchmarkExport.h>
 #include <ModelBenchmark/SpreadsheetXmlWriter.h>
@@ -212,6 +213,31 @@ TEST(ModelBenchmarkExport, MatchesTheGuiExportLayout)
 	}
 }
 
+TEST(ModelBenchmarkExport, NamesSimulatorIdsAndMissingRatings) {
+	const ModelBenchmarkConfig config = TwoModelConfig();
+	ModelBenchmarkResult result = TwoModelResult(config);
+	const int addedEngine = ForgeTests::FlatFieldBackend::ENGINE_ID;
+	result.rocketSimVersions = {3, addedEngine};
+	ASSERT_FALSE(result.pairwise.empty());
+	ASSERT_TRUE(result.pairwise.front().modeMmrAvailable);
+
+	ModelBenchmarkExportInput input;
+	input.result = &result;
+	const fs::path exportPath = RocketForgeTests::TestTempDir("ids") / "export.xml";
+	const std::string nextCell = "</Data></Cell><Cell><Data ss:Type=\"String\">";
+	const std::string missingRating = result.pairwise.front().modeName + nextCell + "N/A";
+	std::string error;
+
+	ASSERT_TRUE(WriteModelBenchmarkExport(exportPath, input, &error)) << error;
+	const std::string rated = ReadFile(exportPath);
+	EXPECT_NE(rated.find("Simulator IDs" + nextCell + "3, " + std::to_string(addedEngine)), std::string::npos);
+	EXPECT_EQ(rated.find(missingRating), std::string::npos);
+
+	result.pairwise.front().modeMmrAvailable = false;
+	ASSERT_TRUE(WriteModelBenchmarkExport(exportPath, input, &error)) << error;
+	EXPECT_NE(ReadFile(exportPath).find(missingRating), std::string::npos);
+}
+
 TEST(ModelBenchmarkExport, ReplacesTheTargetAndReportsUnwritablePaths)
 {
 	const ModelBenchmarkConfig config = TwoModelConfig();
@@ -283,7 +309,7 @@ TEST(ModelBenchmarkExport, RoundTripsThroughLibraryImport)
 		SCOPED_TRACE(result.rankings[i].modelName);
 		EXPECT_EQ(rebuilt.rankings[i].modelIndex, result.rankings[i].modelIndex);
 		EXPECT_EQ(rebuilt.rankings[i].rank, result.rankings[i].rank);
-		EXPECT_NEAR(rebuilt.rankings[i].relativeElo, result.rankings[i].relativeElo, 1e-9);
+		EXPECT_NEAR(rebuilt.rankings[i].relativeMmr, result.rankings[i].relativeMmr, 1e-9);
 	}
 }
 #else

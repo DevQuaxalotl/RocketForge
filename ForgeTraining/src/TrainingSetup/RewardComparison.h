@@ -2,7 +2,7 @@
 
 #include <RLGymCPP/Rewards/Reward.h>
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <string>
 #include <vector>
@@ -19,7 +19,7 @@ struct RewardTableEntry {
     RLGC::RewardValueRange range;
     RLGC::RewardCategory category;
 
-    void Serialize(GGL::JsonArchive& ar);
+    void Serialize(RocketForge::JsonArchive& ar);
 };
 
 struct RewardComparisonTable {

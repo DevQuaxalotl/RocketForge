@@ -2,14 +2,18 @@
 
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentComponentRegistry.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentComponentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <RLGymCPP/ActionParsers/ActionParser.h>
+#include <RLGymCPP/ActionParsers/DefaultAction.h>
+#include <RLGymCPP/ObsBuilders/AdvancedObsPadded.h>
+#include <RLGymCPP/ObsBuilders/DefaultObsPadded.h>
 #include <RLGymCPP/ObsBuilders/ObsBuilder.h>
 
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace
@@ -130,11 +134,37 @@ TEST(AgentComponentRegistry, LinkedExampleBotComponentNamesResolve)
 	std::unique_ptr<Agent> example = AgentRegistry::Create("example-agent");
 	ASSERT_TRUE(example != nullptr);
 	ASSERT_EQ(example->agentName, std::string("example-agent"));
-	ASSERT_EQ(example->obsBuilderName, std::string("AdvancedObsPadded"));
+	const bool usesAttention = example->sharedHead.HasEncoder() || example->policy.HasEncoder() || example->critic.HasEncoder();
+	ASSERT_EQ(example->ObsBuilderName(), usesAttention ? "EntityObs" : "AdvancedObsPadded");
 	ASSERT_EQ(example->actionParserName, std::string("DefaultAction"));
 
-	AssertObsBuilderResolves(*example, "AdvancedObsPadded");
+	AssertObsBuilderResolves(*example, example->ObsBuilderName());
 	AssertActionParserResolves(*example, "DefaultAction");
+}
+
+TEST(AgentComponentRegistry, AChosenObsBuilderSurvivesTheNetworkHelpers) {
+	Agent agent;
+	ASSERT_EQ(agent.ObsBuilderName(), RocketForge::DEFAULT_OBS_BUILDER_NAME);
+
+	agent.ConfigureDenseNetwork();
+	ASSERT_EQ(agent.ObsBuilderName(), RocketForge::DENSE_OBS_BUILDER_NAME);
+
+	agent.ConfigureEntityEncoder({.width = 32, .readout = {RocketForge::Entity::SelfToken{}}});
+	ASSERT_EQ(agent.ObsBuilderName(), RocketForge::ENTITY_OBS_BUILDER_NAME);
+
+	// A builder the bot chooses wins, in either order.
+	agent.obsBuilderName = RocketForge::DEFAULT_OBS_BUILDER_NAME;
+	agent.ConfigureDenseNetwork();
+	ASSERT_EQ(agent.ObsBuilderName(), RocketForge::DEFAULT_OBS_BUILDER_NAME);
+	agent.ConfigureEntityEncoder({.width = 32, .readout = {RocketForge::Entity::SelfToken{}}});
+	ASSERT_EQ(agent.ObsBuilderName(), RocketForge::DEFAULT_OBS_BUILDER_NAME);
+}
+
+TEST(AgentComponentRegistry, ObsSizeNeedsATeamSize) {
+	Agent agent;
+	agent.maxTeamSize = 0;
+
+	ASSERT_THROW(agent.GetObsSize(), std::invalid_argument);
 }
 
 TEST(AgentComponentRegistry, UnknownNamesThrow)
@@ -164,4 +194,28 @@ TEST(AgentComponentRegistry, UnknownNamesThrow)
 		sawActionThrow = std::string(e.what()).find("Unknown action parser") != std::string::npos;
 	}
 	ASSERT_TRUE(sawActionThrow);
+}
+
+TEST(AgentComponentRegistry, StockComponentsFollowTheBehaviorVersion) {
+	for (const int version : {RocketForge::FIRST_BEHAVIOR_VERSION, RocketForge::BEHAVIOR_VERSION_2}) {
+		SCOPED_TRACE(version);
+		Agent agent;
+		agent.behaviorVersion = version;
+		const bool version1 = version == RocketForge::FIRST_BEHAVIOR_VERSION;
+
+		agent.obsBuilderName = RocketForge::DEFAULT_OBS_BUILDER_NAME;
+		const std::unique_ptr<RLGC::ObsBuilder> defaultObs(agent.MakeObsBuilder());
+		ASSERT_TRUE(dynamic_cast<RLGC::DefaultObsPadded*>(defaultObs.get()) != nullptr);
+		EXPECT_EQ(dynamic_cast<RLGC::DefaultObsPaddedV1*>(defaultObs.get()) != nullptr, version1);
+
+		agent.obsBuilderName = RocketForge::DENSE_OBS_BUILDER_NAME;
+		const std::unique_ptr<RLGC::ObsBuilder> denseObs(agent.MakeObsBuilder());
+		ASSERT_TRUE(dynamic_cast<RLGC::AdvancedObsPadded*>(denseObs.get()) != nullptr);
+		EXPECT_EQ(dynamic_cast<RLGC::AdvancedObsPaddedV1*>(denseObs.get()) != nullptr, version1);
+
+		agent.actionParserName = RocketForge::DEFAULT_ACTION_PARSER_NAME;
+		const std::unique_ptr<RLGC::ActionParser> actionParser(agent.MakeActionParser());
+		ASSERT_TRUE(dynamic_cast<RLGC::DefaultAction*>(actionParser.get()) != nullptr);
+		EXPECT_EQ(dynamic_cast<RLGC::DefaultActionV1*>(actionParser.get()) != nullptr, version1);
+	}
 }

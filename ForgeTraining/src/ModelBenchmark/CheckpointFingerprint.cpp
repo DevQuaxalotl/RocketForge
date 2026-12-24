@@ -4,13 +4,18 @@
 #include <Utils/FileRevision.h>
 #include <Utils/Sha256.h>
 
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Networks/ModelNames.h>
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 using namespace RocketForge;
@@ -36,7 +41,8 @@ namespace
 	bool CollectWeightFiles(const fs::path& checkpointPath, std::vector<fs::path>& files)
 	{
 		std::error_code filesystemError;
-		for (const char* name : { "POLICY.lt", "SHARED_HEAD.lt" }) {
+
+		for (const char* name : {POLICY_FILE_NAME, "SHARED_HEAD.lt"}) {
 			const fs::path candidate = checkpointPath / name;
 			filesystemError.clear();
 			if (fs::is_regular_file(candidate, filesystemError) && !filesystemError)
@@ -264,4 +270,44 @@ std::string RocketForgeTraining::FingerprintCheckpoint(const fs::path& checkpoin
 	} catch (const std::exception&) {
 		return {};
 	}
+}
+
+// Saved in benchmark libraries and exported workbooks, so it can't change.
+static constexpr const char* SETUP_SEPARATOR = "-setup-";
+
+std::string RocketForgeTraining::FingerprintModelSetup(
+	const std::string& checkpointFingerprint,
+	const fs::path& trainingSetupPath,
+	const std::string& playedSetupJson
+) {
+	std::error_code existsError;
+	if (checkpointFingerprint.empty() || trainingSetupPath.empty() || !fs::exists(trainingSetupPath, existsError))
+		return checkpointFingerprint;
+
+	const std::optional<AgentSetupSnapshot> trained = LoadModelAgentSetup(trainingSetupPath);
+	if (!trained)
+		return checkpointFingerprint;
+
+	std::optional<AgentSetupSnapshot> played = AgentSetupSnapshotFromJson(nlohmann::json::parse(playedSetupJson));
+	if (!played)
+		throw std::runtime_error("The agent setup can't be read.");
+
+	// Only training uses these, so they don't change how the model plays a benchmark.
+	played->critic = trained->critic;
+	played->criticValueHeads = trained->criticValueHeads;
+	played->trainingEngineVersion = trained->trainingEngineVersion;
+
+	if (SameAgentSetupSnapshot(*trained, *played))
+		return checkpointFingerprint;
+
+	Sha256 hash;
+	hash.Update(AgentSetupSnapshotToHashJson(*played).dump());
+
+	// Setups are compared for one checkpoint at a time, so a short digest tells them apart.
+	const size_t digestLength = 16;
+	return checkpointFingerprint + SETUP_SEPARATOR + Sha256::ToHex(hash.Finish()).substr(0, digestLength);
+}
+
+std::string RocketForgeTraining::CheckpointOfModelFingerprint(const std::string& modelFingerprint) {
+	return modelFingerprint.substr(0, modelFingerprint.find(SETUP_SEPARATOR));
 }

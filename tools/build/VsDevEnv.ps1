@@ -34,3 +34,19 @@ function Get-VcvarsPath {
         "Run tools\setup\install_build_tools.ps1, or add the 'Desktop development with C++' workload in the Visual Studio Installer.")
     exit 1
 }
+
+# Returns how many compiles a build can run at once in the memory free right now, from 2 up to the logical core count.
+# A compile that includes libtorch commits close to 1 GB at its peak.
+# When the system runs out of commit, the MSVC compiler can't map its headers and reports them as missing (fatal error C1083),
+# so a build sized to the core count fails on a machine whose other programs already hold most of its memory.
+# Set ROCKETFORGE_BUILD_JOBS to choose the count yourself.
+function Get-BuildParallelism {
+    if ($env:ROCKETFORGE_BUILD_JOBS) { return [int]$env:ROCKETFORGE_BUILD_JOBS }
+
+    $gbPerCompile = 1.0
+    $reserveGb = 4.0
+    $freeCommitGb = (Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory / 1MB
+    $fitting = [math]::Floor(($freeCommitGb - $reserveGb) / $gbPerCompile)
+
+    return [int][math]::Max(2, [math]::Min([Environment]::ProcessorCount, $fitting))
+}

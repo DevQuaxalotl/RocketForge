@@ -39,7 +39,8 @@
       "displayName": "RLBot",
       "inherits": "base-windows",
       "cacheVariables": {
-        "RLBOT": "ON"
+        "RLBOT": "ON",
+        "ROCKETFORGE_CUDA_MODEL_KERNELS": "OFF"
       }
     },
     {
@@ -58,6 +59,15 @@
         "RLBOT": "OFF",
         "CMAKE_POSITION_INDEPENDENT_CODE": "ON",
         "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "${sourceDir}/out/build/${presetName}/bin"
+      }
+    },
+    {
+      "name": "forge-gui-linux",
+      "displayName": "Console, GUI, tests (Linux)",
+      "inherits": "forge-console-linux",
+      "cacheVariables": {
+        "BUILD_GUI": "ON",
+        "ROCKETFORGE_BUILD_TESTS": "ON"
       }
     }
   ],
@@ -119,6 +129,15 @@
       "name": "build-console-linux",
       "displayName": "Console (Linux)",
       "configurePreset": "forge-console-linux"
+    },
+    {
+      "name": "build-gui-linux",
+      "displayName": "GUI + Console (Linux)",
+      "configurePreset": "forge-gui-linux",
+      "targets": [
+        "ForgeGUI",
+        "ForgeConsoleTrainer"
+      ]
     }
   ],
   "testPresets": [

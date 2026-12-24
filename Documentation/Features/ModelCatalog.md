@@ -18,7 +18,7 @@ so the model lists follow changes made by another ForgeGUI window, the console t
 The lists keep your selected rows, column widths, and baseline choices across refreshes where they can.
 While a confirmation dialog is open in **File Management**, its list waits to refresh until you close the dialog.
 
-Imported models are discovered separately, and aren't part of the catalog.
+Imported models are listed too, but they don't belong to a build, so they don't count toward any build's totals.
 
 ## Refresh after you change model folders by hand
 
@@ -30,6 +30,23 @@ so the copied segments appear with their checkpoints and totals.
 Browsing the lists never writes to the model metadata;
 only training, **Refresh Files**, and the model-management actions do.
 
+## Files that can't be read
+
+A damaged `segment.json`, saved setup or other metadata file doesn't stop the rest of the agent's models from being listed.
+What the file describes is left out, or listed without the part that couldn't be read,
+and **File Management** and **Add Models…** in **Model Benchmarking** say how many files are affected; hover over the message for their names.
+**Param Testing** shows the same message on its start segment.
+
+What to do depends on the reason in the message:
+
+- A damaged file: restore it from a backup, and then click **Refresh Files**.
+- A save from an older RocketForge: [convert the agent's saves](../UpgradingToTheNewLearner.md).
+- A save from a newer RocketForge: open it with that version.
+
+A model whose saved setup can't be used is never benchmarked with the current agent's settings unless you choose **Current** for it.
+A file that can't be opened at all, for example because another program has it locked, stops the refresh instead,
+and the lists keep what they last showed.
+
 ## Checkpoints and autosaves
 
 A training segment has two kinds of saves:
@@ -38,6 +55,8 @@ A training segment has two kinds of saves:
   They appear in the checkpoint lists, and they count toward the build's totals.
 - *Autosaves*, in the segment's `temp_checkpoints/` folder, are temporary.
   You can resume training from an autosave and render it, but it doesn't appear in the permanent checkpoint list.
+
+A numbered folder without a checkpoint's files in it is ignored.
 
 To keep every autosave as a permanent checkpoint, turn on `persistSegmentSnapshotsDuringTraining` in [`forge_settings.json`](../CLI/SettingsFiles.md#globals).
 For the full folder layout, see [Model versioning](../Concepts/ModelVersioning.md#storage-layout).

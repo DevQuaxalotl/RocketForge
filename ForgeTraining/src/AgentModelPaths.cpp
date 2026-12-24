@@ -1,7 +1,8 @@
 #include "AgentModelPaths.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 
+#include <algorithm>
 #include <cctype>
 #include <memory>
 
@@ -126,4 +127,20 @@ std::string RocketForgeTraining::MakeRepoRelativePath(const fs::path& path)
 	if (relativePath.empty())
 		relativePath = path;
 	return relativePath.generic_string();   // forward slashes, for rclone
+}
+
+fs::path RocketForgeTraining::ResolveSavedRepoPath(const std::string& savedPath) {
+	// Linux doesn't split on backslashes, which a path saved on Windows uses.
+	std::string portable = savedPath;
+	std::replace(portable.begin(), portable.end(), '\\', '/');
+
+	if (fs::exists(portable))
+		return portable;
+
+	const std::string rooted = "/" + portable;
+	const size_t bots = rooted.rfind("/Bots/");
+	if (bots == std::string::npos)
+		return savedPath;
+
+	return fs::path(PROJECT_ROOT) / rooted.substr(bots + 1);
 }

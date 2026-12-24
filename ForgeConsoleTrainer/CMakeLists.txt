@@ -5,6 +5,7 @@ project("ForgeConsoleTrainer")
 # Add all headers and code files
 file(GLOB_RECURSE FILES_SRC "src/*.cpp" "src/*.h")
 add_executable(ForgeConsoleTrainer ${FILES_SRC})
+rocketforge_long_path_aware(ForgeConsoleTrainer)
 
 # Set C++ version to 20
 set_target_properties(ForgeConsoleTrainer PROPERTIES LINKER_LANGUAGE CXX)

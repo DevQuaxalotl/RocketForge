@@ -5,7 +5,7 @@
 #include <array>
 #include <unordered_map>
 
-/** Necto's attention observation, including published boost/demo timers. **/
+/** Necto's attention observation, including published boost/demo timers. */
 class NectoObs final : public RLGC::ObsBuilder
 {
 public:
@@ -21,14 +21,14 @@ private:
 	void UpdateTimers(const RLGC::GameState& state);
 };
 
-/** Nexto's player-relative attention observation. **/
+/** Nexto's player-relative attention observation. */
 class NextoObs final : public RLGC::ObsBuilder
 {
 public:
 	RLGC::FList BuildObs(const RLGC::Player& player, const RLGC::GameState& state) override;
 };
 
-/** Element's paired-opponent 1v1 observation. **/
+/** Element's paired-opponent 1v1 observation. */
 class ElementObs final : public RLGC::ObsBuilder
 {
 public:

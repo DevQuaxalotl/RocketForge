@@ -69,11 +69,34 @@ btVector3 Math::RandVec(const btVector3& min, const btVector3& max)
 	return randVec;
 }
 
+namespace {
+	thread_local std::default_random_engine* t_scopedEngine = nullptr;
+}
+
 std::default_random_engine& Math::GetRandEngine() {
+	if (t_scopedEngine)
+		return *t_scopedEngine;
+
 	static thread_local auto hashThreadID = std::hash<std::thread::id>();
 	static thread_local uint64_t seed = RS_CUR_MS() + hashThreadID(std::this_thread::get_id());
 	static thread_local std::default_random_engine randEngine = std::default_random_engine(seed);
 	return randEngine;
+}
+
+Math::ScopedRandEngine::ScopedRandEngine(std::default_random_engine& engine) : _previous(t_scopedEngine) {
+	t_scopedEngine = &engine;
+}
+
+Math::ScopedRandEngine::~ScopedRandEngine() {
+	t_scopedEngine = _previous;
+}
+
+uint64_t Math::MixSeed(uint64_t seed, uint64_t stream) {
+	// https://prng.di.unimi.it/splitmix64.c
+	uint64_t z = seed + (stream + 1) * 0x9E3779B97F4A7C15ULL;
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+	return z ^ (z >> 31);
 }
 
 float Math::WrapNormalizeFloat(float val, float minmax) {

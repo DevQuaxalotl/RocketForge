@@ -60,12 +60,6 @@ namespace ForgeDebug {
 		/** Change normalization mode at runtime */
 		void SetNormalizationMode(NormalizationMode mode);
 
-		/** Cycle to the next normalization mode */
-		void CycleNormalizationMode();
-
-		/** Cycle the reward display mode between Earned and Training */
-		void CycleRewardDisplayMode();
-
 		/** Set the reward display mode directly */
 		void SetRewardDisplayMode(RewardDisplayMode mode);
 
@@ -84,19 +78,13 @@ namespace ForgeDebug {
 		/** Force-enable or disable debug on all rewards */
 		void SetForceDebugAll(bool enabled);
 
-		/** Toggle force debug all */
-		void ToggleForceDebugAll();
-
-		/** Cycle the player index for debugging */
-		void CyclePlayerIndex(const RLGC::GameState& state);
-
-		/** Set the player index directly (clamped to [0, playerCount-1] at next RecordStep) **/
+		/** Set the player index directly (clamped to [0, playerCount-1] at next RecordStep) */
 		void SetPlayerIndex(int idx);
 
 		/** Get current player index */
 		int GetPlayerIndex() const { return playerIndex; }
 
-		/** Reset per-episode totals without changing debug settings or selected player. **/
+		/** Reset per-episode totals without changing debug settings or selected player. */
 		void ResetEpisodeTotals();
 
 		/** 
@@ -115,7 +103,7 @@ namespace ForgeDebug {
 		/** Maps reward index to eventTracker index (-1 if continuous) */
 		std::vector<int> eventTrackerMap;
 
-		/** Running sum of abs(weighted reward) for the selected player in the current episode. **/
+		/** Running sum of abs(weighted reward) for the selected player in the current episode. */
 		std::vector<float> episodeAbsWeightedSums;
 
 		/** Running sum of abs(head contribution) per critic head name, over the same span as episodeAbsWeightedSums. */
@@ -145,6 +133,8 @@ namespace ForgeDebug {
 
 		/** Re-apply effective debug state (forceDebugAll || desired) to every reward. */
 		void RecomputeEffective();
+
+		/** Each sets the rewards' normalized values as its NormalizationMode describes. */
 		void NormalizeRawWeighted(RewardDebugSnapshot& snapshot) const;
 		void NormalizePerReward(RewardDebugSnapshot& snapshot) const;
 		void NormalizeByCategory(RewardDebugSnapshot& snapshot) const;

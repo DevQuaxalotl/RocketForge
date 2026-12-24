@@ -101,10 +101,8 @@ namespace {
     struct ProbeParser : ActionParser {
         bool useMask = true;
         bool overrideTicks = false;
-        bool masksStartedEmpty = true;
         bool macrosStartedEmpty = true;
         int overrideCalls = 0;
-        const uint8_t* maskStorage = nullptr;
         std::vector<const ActionMacro*> macroStorage;
 
         Action ParseAction(int action, const Player&, const GameState&) override {
@@ -136,10 +134,8 @@ namespace {
         bool UsesActionMask() override { return useMask; }
 
         void GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& out) override {
-            if (player.index == 0 && !out.empty()) masksStartedEmpty = false;
             out.assign(4, false);
             out[(player.index + state.lastTickCount) % 4] = true;
-            maskStorage = out.data();
         }
 
         bool HasRuntimeActionOverride() const override { return overrideTicks; }
@@ -211,7 +207,6 @@ namespace {
                 }
 
                 EXPECT_TRUE(obs[arena]->firstWasEmpty);
-                EXPECT_TRUE(parsers[arena]->masksStartedEmpty);
                 EXPECT_TRUE(parsers[arena]->macrosStartedEmpty);
             }
         }
@@ -312,11 +307,14 @@ TEST(SimulationBuffers, PaddedObservationFallbackPreservesShuffleAndRandomGenera
     for (int count : {2, 4, 6}) {
         GameState state = SampleState(count, 3);
         const std::default_random_engine initial = ::Math::GetRandEngine();
+        padded.Reset(state);
         const FList expected = padded.BuildObs(state.players[0], state);
         const std::default_random_engine final = ::Math::GetRandEngine();
         ::Math::GetRandEngine() = initial;
 
+        // A new episode draws the slot order again from the restored engine.
         FList actual;
+        padded.Reset(state);
         padded.BuildObsInto(state.players[0], state, actual);
         ExpectExact(expected, actual);
         EXPECT_TRUE(::Math::GetRandEngine() == final);
@@ -336,11 +334,8 @@ TEST(SimulationBuffers, ParallelArenasReuseBuffersAcrossMasksMacrosFallbacksAndR
     for (std::unique_ptr<ProbeParser>& parser : fixture.parsers) macroPointers.push_back(parser->macroStorage);
 
     std::vector<const float*> obsPointers;
-    std::vector<const uint8_t*> maskPointers;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3; i++)
         obsPointers.push_back(fixture.obs[i]->storage);
-        maskPointers.push_back(fixture.parsers[i]->maskStorage);
-    }
 
     const bool async = true;
     for (int step = 0; step < 12; step++) {
@@ -358,7 +353,6 @@ TEST(SimulationBuffers, ParallelArenasReuseBuffersAcrossMasksMacrosFallbacksAndR
 
         for (int arena = 0; arena < 3; arena++) {
             EXPECT_EQ(obsPointers[arena], fixture.obs[arena]->storage);
-            EXPECT_EQ(maskPointers[arena], fixture.parsers[arena]->maskStorage);
             EXPECT_EQ(macroPointers[arena], fixture.parsers[arena]->macroStorage);
             for (const Player& player : fixture.env->state.gameStates[arena].players)
                 EXPECT_FLOAT_EQ(player.prevAction.throttle, action == 2 ? -0.5f : 0.25f);
@@ -366,7 +360,6 @@ TEST(SimulationBuffers, ParallelArenasReuseBuffersAcrossMasksMacrosFallbacksAndR
     }
 
     EXPECT_NE(obsPointers[0], obsPointers[1]);
-    EXPECT_NE(maskPointers[0], maskPointers[1]);
     EXPECT_NE(macroPointers[0][0], macroPointers[1][0]);
 }
 

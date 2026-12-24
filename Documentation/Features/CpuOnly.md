@@ -23,7 +23,7 @@ To run an RLBot export on the CPU, see [Choose the inference device](RLBot.md#ch
 ## How much slower it trains
 
 Training on the CPU runs about 7 times slower, mostly because the PPO update runs on the CPU too.
-On one machine (24-thread i9-12900K, RTX 3080), 150 seconds of `example-ball-chase` from a new policy measured:
+On one machine (24-thread i9-12900K, RTX 3080), 150 seconds of a 1v1 ball-chase stage from a new policy measured:
 
 | Build | Average steps per second | Steps in 150 s |
 |---|---|---|

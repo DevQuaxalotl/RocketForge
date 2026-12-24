@@ -1,12 +1,12 @@
 #include <gtest/gtest.h>
 
-#include <GigaLearnCPP/PPO/DecomposedGAE.h>
-#include <GigaLearnCPP/PPO/GAE.h>
+#include <RocketForgeLearner/Advantages/DecomposedGAE.h>
+#include <RocketForgeLearner/Advantages/GAE.h>
 #include <RLGymCPP/TerminalConditions/TerminalCondition.h>
 
 #include <vector>
 
-using namespace GGL;
+using namespace RocketForge;
 
 namespace {
 	bool AllClose(const torch::Tensor& a, const torch::Tensor& b, float tolerance = 1e-4f) {

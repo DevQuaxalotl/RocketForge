@@ -3,7 +3,9 @@
 #include "MultiPartReward.h"
 #include "../Math.h"
 
+#include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace RLGC {
 
@@ -27,7 +29,7 @@ namespace RLGC {
 		 * Explicit, compiler-independent name. The default Reward::GetName() derives from
 		 * typeid(*this).name(), which renders this template differently on MSVC (e.g.
 		 * "PlayerDataEventReward<0,0>") than on GCC/Clang.
-		 **/
+		 */
 		std::string GetName() override {
 			const char* field = "Unknown";
 			if      (VAR == &PlayerEventState::goal)     field = "Goal";
@@ -70,7 +72,10 @@ namespace RLGC {
 		}
 
 		RewardCategory GetCategory() const override { return RewardCategory::EVENT; }
-		RewardValueRange GetValueRange() const override { return { concedeScale, 1.f }; }
+
+		RewardValueRange GetValueRange() const override { return {concedeScale, 1.f}; }
+
+		std::string DescribeSettings() const override { return SettingsText({{"concede scale", concedeScale}}); }
 	};
 
 	// https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/reward_functions/common_rewards/misc_rewards.py
@@ -82,6 +87,7 @@ namespace RLGC {
 			return player.vel.Length() / CommonValues::CAR_MAX_SPEED * (1 - 2 * isNegative);
 		}
 
+		std::string DescribeSettings() const override { return SettingsText({{"negative", isNegative ? 1.f : 0.f}}); }
 		RewardValueRange GetValueRange() const override { return isNegative ? RewardValueRange{ -1.f, 0.f } : RewardValueRange{ 0.f, 1.f }; }
 	};
 
@@ -89,33 +95,43 @@ namespace RLGC {
 	class VelocityBallToGoalReward : public PerPlayerReward<VelocityBallToGoalReward> {
 	public:
 		bool ownGoal = false;
+
+		/** Aims at a goal, so using it in Dropshot, which has none, throws std::logic_error when the reward is computed. */
 		VelocityBallToGoalReward(bool ownGoal = false) : ownGoal(ownGoal) {}
 
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
-			bool targetOrangeGoal = player.team == Team::BLUE;
-			if (ownGoal)
-				targetOrangeGoal = !targetOrangeGoal;
-
-			Vec targetPos = targetOrangeGoal ? CommonValues::ORANGE_GOAL_BACK : CommonValues::BLUE_GOAL_BACK;
-
-			Vec ballDirToGoal = (targetPos - state.ball.pos).Normalized();
+			const Vec targetPos = TargetGoalPos(player, state);
+			const Vec ballDirToGoal = (targetPos - state.ball.pos).Normalized();
 			return ballDirToGoal.Dot(state.ball.vel / CommonValues::BALL_MAX_SPEED);
 		}
 
+		std::string DescribeSettings() const override { return SettingsText({{"own goal", ownGoal ? 1.f : 0.f}}); }
 		RewardValueRange GetValueRange() const override { return { -1.f, 1.f }; }
 
 		std::vector<DebugLine> GetDebugLines(const Player& player, const GameState& state) const override {
+			const Vec targetPos = TargetGoalPos(player, state);
+
+			// Draw line from ball toward target goal
+			const Vec ballDirToGoal = (targetPos - state.ball.pos).Normalized();
+			const float rewardVal = ballDirToGoal.Dot(state.ball.vel / CommonValues::BALL_MAX_SPEED);
+			const float g = RS_MAX(0, rewardVal);
+			const float r = RS_MAX(0, -rewardVal);
+			return {{state.ball.pos, targetPos, Vec(r, g, 0)}};
+		}
+
+	private:
+		Vec TargetGoalPos(const Player& player, const GameState& state) const {
 			bool targetOrangeGoal = player.team == Team::BLUE;
 			if (ownGoal)
 				targetOrangeGoal = !targetOrangeGoal;
-			Vec targetPos = targetOrangeGoal ? CommonValues::ORANGE_GOAL_BACK : CommonValues::BLUE_GOAL_BACK;
 
-			// Draw line from ball toward target goal
-			Vec ballDirToGoal = (targetPos - state.ball.pos).Normalized();
-			float rewardVal = ballDirToGoal.Dot(state.ball.vel / CommonValues::BALL_MAX_SPEED);
-			float g = RS_MAX(0, rewardVal);
-			float r = RS_MAX(0, -rewardVal);
-			return { { state.ball.pos, targetPos, Vec(r, g, 0) } };
+			if (state.gameMode == GameMode::DROPSHOT)
+				throw std::logic_error("VelocityBallToGoalReward can't be used in Dropshot, which has no goals to aim the ball at");
+
+			if (state.gameMode == GameMode::HOOPS)
+				return targetOrangeGoal ? CommonValues::ORANGE_GOAL_CENTER_HOOPS : CommonValues::BLUE_GOAL_CENTER_HOOPS;
+
+			return targetOrangeGoal ? CommonValues::ORANGE_GOAL_BACK : CommonValues::BLUE_GOAL_BACK;
 		}
 	};
 
@@ -123,6 +139,10 @@ namespace RLGC {
 	class VelocityPlayerToBallReward : public PerPlayerReward<VelocityPlayerToBallReward> {
 	public:
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
+			// A demolished car can't drive toward the ball.
+			if (player.isDemoed)
+				return 0;
+
 			Vec dirToBall = (state.ball.pos - player.pos).Normalized();
 			Vec normVel = player.vel / CommonValues::CAR_MAX_SPEED;
 			return dirToBall.Dot(normVel);
@@ -163,7 +183,8 @@ namespace RLGC {
 	class TouchBallReward : public PerPlayerReward<TouchBallReward> {
 	public:
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
-			return player.ballTouchedStep;
+			// A car demolished on the step it touched the ball gets nothing for the touch.
+			return player.ballTouchedStep && !player.isDemoed;
 		}
 
 		RewardCategory GetCategory() const override { return RewardCategory::EVENT; }
@@ -195,7 +216,8 @@ namespace RLGC {
 	class PickupBoostReward : public PerPlayerReward<PickupBoostReward> {
 	public:
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
-			if (!player.prev)
+			// A respawn refills boost without a pickup.
+			if (!player.prev || player.prev->isDemoed)
 				return 0;
 
 			if (player.boost > player.prev->boost) {
@@ -217,6 +239,8 @@ namespace RLGC {
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
 			return RS_CLAMP(powf(player.boost / 100, exponent), 0, 1);
 		}
+
+		std::string DescribeSettings() const override { return SettingsText({{"exponent", exponent}}); }
 	};
 
 
@@ -225,6 +249,36 @@ namespace RLGC {
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
 			return !player.isOnGround;
 		}
+	};
+
+	// Penalizes crowding a teammate: -1 on top of one, rising to 0 at minDistance or farther.
+	// Only the nearest teammate counts, and a demolished car neither gives nor receives the penalty.
+	class TeamSpacingPenalty : public PerPlayerReward<TeamSpacingPenalty> {
+	public:
+		float minDistance;
+
+		TeamSpacingPenalty(float minDistance = 1000.f) : minDistance(minDistance) {}
+
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			if (player.isDemoed)
+				return 0;
+
+			const float spacing = std::max(minDistance, 1.f);
+			float nearest = 0;
+
+			for (const Player& other : state.players) {
+				if (other.team != player.team || &other == &player || other.isDemoed)
+					continue;
+
+				const float distance = (other.pos - player.pos).Length();
+				nearest = std::min(nearest, distance / spacing - 1.f);
+			}
+
+			return nearest;
+		}
+
+		std::string DescribeSettings() const override { return SettingsText({{"min distance", minDistance}}); }
+		RewardValueRange GetValueRange() const override { return {-1.f, 0.f}; }
 	};
 
 	// Mostly based on the classic Necto rewards
@@ -279,6 +333,9 @@ namespace RLGC {
 			}
 		}
 
+		std::string DescribeSettings() const override {
+			return SettingsText({{"min speed", minRewardedVel}, {"max speed", maxRewardedVel}});
+		}
 		RewardCategory GetCategory() const override { return RewardCategory::EVENT; }
 	};
 
@@ -297,9 +354,12 @@ namespace RLGC {
 			const float heldValue = BoostValue(player.boost);
 			outPerPart[CONT] = heldValue;
 
-			if (player.prev && player.boost > player.prev->boost)
+			// A respawn refills boost without a pickup.
+			if (player.prev && !player.prev->isDemoed && player.boost > player.prev->boost)
 				outPerPart[EVENT] = heldValue - BoostValue(player.prev->boost);
 		}
+
+		std::string DescribeSettings() const override { return SettingsText({{"exponent", exponent}}); }
 
 	private:
 		float BoostValue(float boost) const { return powf(boost / 100.f, exponent); }

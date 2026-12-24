@@ -1,10 +1,19 @@
 #include "TestSupport.h"
 
+#ifdef ROCKETFORGE_TESTS_HAVE_CHILD_PROCESS_MODES
+#include "ChildProcessModes.h"
+#endif
+
 #ifdef ROCKETFORGE_TESTS_HAVE_QT
 #include <QCoreApplication>
 #endif
 
 int main(int argc, char** argv) {
+#ifdef ROCKETFORGE_TESTS_HAVE_CHILD_PROCESS_MODES
+	if (const std::optional<int> exitCode = RocketForgeTests::RunChildProcessMode(argc, argv))
+		return *exitCode;
+#endif
+
 	::testing::InitGoogleTest(&argc, argv);
 	RocketForgeTests::InstallTestEnvironment();
 

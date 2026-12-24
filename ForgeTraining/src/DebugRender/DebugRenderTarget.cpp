@@ -2,9 +2,8 @@
 
 #include "Storage/BuildStorage.h"
 #include "Storage/ImportedModelStorage.h"
+#include "TrainingSetup/SegmentVersioning.h"
 #include "TrainingSetup/VersionManagement.h"
-
-#include <GigaLearnCPP/SegmentVersioning.h>
 
 #include <algorithm>
 #include <optional>
@@ -81,8 +80,8 @@ DebugRenderTarget RocketForgeTraining::ResolveDebugRenderTarget(
 		return Unresolved("Select a segment of build '" + buildName + "' to render.");
 
 	const bool includeInactive = true;
-	const vector<GGL::SegmentVersionSummary> segments = ListBuildVersions(agentName, buildName, {}, includeInactive);
-	const auto found = std::find_if(segments.begin(), segments.end(), [&](const GGL::SegmentVersionSummary& summary) {
+	const vector<RocketForge::SegmentVersionSummary> segments = ListBuildVersions(agentName, buildName, {}, includeInactive);
+	const auto found = std::find_if(segments.begin(), segments.end(), [&](const RocketForge::SegmentVersionSummary& summary) {
 		return summary.id == segmentId;
 	});
 

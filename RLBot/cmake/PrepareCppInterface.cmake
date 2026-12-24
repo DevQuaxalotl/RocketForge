@@ -1,6 +1,10 @@
 # Keep upstream sources untouched, including in exported packages without Git metadata.
 # The patch preserves packet diagnostics and hivemind fixes from 3479769 and 25f234f
 # on top of upstream 8a7faf92d41e964fc3e1a4191a4bd21b433f212b.
+# It also pins a newer flatbuffers-schema, the first with Dropshot tiles and ball charge,
+# until an upstream cpp-interface release pins one.
+# It runs every bot on its own thread, where upstream runs the first on the socket reader thread:
+# a bot's thread takes the newest packet, while the reader thread hands over every packet in order.
 function(prepare_cpp_interface SOURCE_DIR PATCH_FILE OUTPUT_VAR)
     find_package(Git REQUIRED)
     if(NOT EXISTS "${SOURCE_DIR}/library/Client.cpp")

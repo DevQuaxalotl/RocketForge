@@ -45,7 +45,8 @@ PPO and PPG share the same foundation:
 - Both are on-policy algorithms,
   which means that they train on data collected by a recent version of the current policy.
 - Both use advantage estimates to decide whether sampled actions were better or worse than expected.
-- Both use a clipped policy objective to keep the policy from moving too far in one update.
+- PPG uses the classic clipped PPO objective during its policy phase.
+  RocketForge's PPO learner defaults to [CISPO-positive](../Features/PolicyUpdateSettings.md#cispo-positive).
 
 The main difference is how value learning affects the policy network.
 PPO usually updates the policy and critic together on each rollout.
@@ -98,6 +99,8 @@ The auxiliary phase relies on two ideas:
    which compares each sampled action's new probability with the old probability recorded during collection.
    If the new policy moves too far from the old one, clipping limits the update,
    which keeps policy learning stable and avoids destructive jumps.
+   The importance ratio uses the full difference between the new and rollout action log probabilities.
+   A state with one legal action contributes zero entropy to the exploration bonus.
 
    During this phase, RocketForge also trains the true critic against the target values.
    In PPG, the true critic is its own model and doesn't share a head with the policy,
@@ -113,8 +116,8 @@ The auxiliary phase relies on two ideas:
 1. **Wait for the auxiliary interval.**
 
    After each policy phase, RocketForge increments a phase counter.
-   When the counter reaches `auxPhaseInterval`, it runs the auxiliary phase.
-   For example, if `auxPhaseInterval` is 32,
+   When the counter reaches `auxiliary.phaseInterval`, it runs the auxiliary phase.
+   For example, if `auxiliary.phaseInterval` is 32,
    then RocketForge runs 32 policy phases before each auxiliary phase.
    This is what makes PPG *phasic*:
    policy learning happens frequently,
@@ -149,24 +152,28 @@ The auxiliary phase relies on two ideas:
 
 ## Hyperparameters
 
-PPG uses the normal PPO hyperparameters plus the following PPG-specific settings:
+To train with PPG, set the `Training / Algorithm` override to `PPG`, or call `learnerConfig.UsePPG()` in the stage.
+The settings below are fields of `learnerConfig.PPG()`.
 
 | Setting | Effect |
 |---|---|
 | `policyEpochs` | PPO-style policy epochs per rollout. |
 | `criticEpochs` | True critic training during the policy phase. |
-| `auxPhaseInterval` | Number of policy phases before each auxiliary phase. |
-| `auxEpochs` | Number of passes over the auxiliary buffer. |
-| `auxBatchSize` | Auxiliary optimizer batch size. 0 inherits the PPO batch size. |
-| `auxPolicyCloneLossScale` | How strongly the auxiliary phase preserves the policy distribution. |
-| `auxValueLossScale` | Strength of auxiliary value learning from policy features. |
-| `auxTrueCriticLossScale` | Strength of continued true critic learning during the auxiliary phase. |
+| `auxiliary.phaseInterval` | Number of policy phases before each auxiliary phase. |
+| `auxiliary.epochs` | Number of passes over the auxiliary buffer. |
+| `auxiliary.batchSize` | Auxiliary optimizer batch size. 0 uses the rollout batch size. |
+| `auxiliary.policyCloneLossScale` | How strongly the auxiliary phase preserves the policy distribution. |
+| `auxiliary.valueLossScale` | Strength of auxiliary value learning from policy features. |
+| `auxiliary.trueCriticLossScale` | Strength of continued true critic learning during the auxiliary phase. |
 
-The PPO `microBatchSize` setting still limits memory per microbatch for GPU training.
-The auxiliary phase also has optional learning-rate overrides.
+The rollout's `microBatchSize` still limits memory per microbatch for GPU training.
+The auxiliary phase also has optional learning rates, `auxiliary.policyLR` and `auxiliary.criticLR`;
+0 uses the policy or critic group's own rate.
 
-Because these settings are tightly coupled,
-RocketForge selects PPO or PPG in code rather than through a GUI toggle.
+PPG requires separate policy and critic networks, one scalar critic, and policy and critic epoch counts above zero.
+Its policy phase trains in FP32 or, on supported CUDA devices, BF16.
+Auxiliary learning rates and loss scales must be finite and nonnegative, and the auxiliary gradient clip, `auxiliary.gradClip`, finite and positive.
+The queue preview and training both check these settings, and report an incompatible combination before training starts.
 
 ## Summary
 

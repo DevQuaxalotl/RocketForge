@@ -1,10 +1,11 @@
 #include <RocketForge/ParityProbe/AdapterRegistry.h>
 #include <RocketForge/ParityProbe/Protocol.h>
 
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/AgentSetupSnapshot.h>
-#include <GigaLearnInfer/ModelManager.h>
-#include <GigaLearnInfer/Models.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentSetupSnapshot.h>
+#include <RocketForgeInference/Inference/ModelManager.h>
+#include <RocketForgeInference/Networks/Model.h>
+#include <RocketForgeInference/Networks/NetworkSet.h>
 
 #include <RocketSim/Includes.h>
 
@@ -166,7 +167,7 @@ namespace
 
 	FrameResult EvaluateFrame(
 		Agent& agent,
-		GGL::ModelSet& models,
+		const RocketForge::NetworkSet& models,
 		RLGC::ObsBuilder& obsBuilder,
 		RLGC::ActionParser& actionParser,
 		int obsSize,
@@ -176,8 +177,8 @@ namespace
 		const nlohmann::json& fixtureId,
 		const nlohmann::json& sequenceId,
 		const FrameFixture& fixture,
-		RLGC::GameState& state)
-	{
+		RLGC::GameState& state
+	) {
 		FrameHookContext hookContext{
 			agent,
 			obsBuilder,
@@ -204,11 +205,7 @@ namespace
 		if (static_cast<int>(observation.size()) != obsSize)
 			throw std::runtime_error("observation builder produced a size that differs from the cached agent dimension");
 
-		std::vector<uint8_t> actionMask;
-		if (actionParser.UsesActionMask())
-			actionParser.GetActionMaskInto(player, state, actionMask);
-		else
-			actionMask.assign(numActions, uint8_t{ 1 });
+		std::vector<uint8_t> actionMask = actionParser.LegalActions(player, state);
 		if (static_cast<int>(actionMask.size()) != numActions)
 			throw std::runtime_error("action parser produced a mask with an unexpected size");
 		for (uint8_t& enabled : actionMask)
@@ -219,10 +216,8 @@ namespace
 		torch::Tensor obsTensor = torch::tensor(
 			observation,
 			torch::TensorOptions().dtype(torch::kFloat32).device(device)).reshape({ 1, obsSize });
-		torch::Tensor featuresTensor = obsTensor;
-		if (models["shared_head"])
-			featuresTensor = models["shared_head"]->Forward(obsTensor, false);
-		torch::Tensor rawLogitsTensor = models["policy"]->Forward(featuresTensor, false);
+		torch::Tensor featuresTensor = models.SharedFeatures(obsTensor);
+		torch::Tensor rawLogitsTensor = models.Policy().Forward(featuresTensor);
 		torch::Tensor maskTensor = torch::tensor(
 			actionMask,
 			torch::TensorOptions().dtype(torch::kUInt8).device(device)).reshape({ 1, numActions }).to(torch::kBool);
@@ -325,14 +320,9 @@ namespace
 		if (obsSize <= 0 || numActions <= 0)
 			throw std::runtime_error("agent inference dimensions must be positive");
 
-		GGL::ModelSet models;
-		agent->MakeInferenceModels(
-			obsSize,
-			numActions,
-			device,
-			models);
-		models.Load(options.checkpointPath, false);
-		for (GGL::Model* model : models)
+		auto models = agent->MakeInferenceNetworks(obsSize, numActions, device);
+		models->Load(options.checkpointPath);
+		for (RocketForge::Model* model : models->Models())
 			model->eval();
 
 		std::unique_ptr<FrameAdapter> adapter = FrameAdapterRegistry::Create(options.adapterName);
@@ -363,7 +353,7 @@ namespace
 				LinkPreviousState(*state, stateHistory.empty() ? nullptr : stateHistory.back().get());
 				FrameResult result = EvaluateFrame(
 					*agent,
-					models,
+					*models,
 					*obsBuilder,
 					*actionParser,
 					obsSize,
@@ -379,7 +369,6 @@ namespace
 			}
 		}
 		output->flush();
-		models.Free();
 	}
 }
 

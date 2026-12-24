@@ -3,6 +3,8 @@
 #include "RLConst.h"
 #include "DataStream.h"
 
+#include <optional>
+
 namespace RocketSim {
 
 struct BallState : public PhysState {
@@ -35,6 +37,13 @@ struct BallState : public PhysState {
 		uint64_t lastDamageTick; // Only valid if hasDamaged
 	};
 	DropshotInfo dsInfo;
+
+	/**
+	 * Age of the kickoff, which Hoops and Dropshot launch the ball by; not serialized.
+	 * An engine that doesn't report it leaves it unset, and setting a ball without it keeps the arena's own count.
+	 * v2 reports the ticks since the ball was set, which is what it launches by, and starts over at every set whatever this holds.
+	 */
+	std::optional<uint64_t> ticksSinceKickoff;
 
 	BallState() : PhysState() {
 		pos.z = RLConst::BALL_REST_Z;

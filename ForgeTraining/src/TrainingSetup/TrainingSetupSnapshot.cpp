@@ -1,26 +1,53 @@
 #include <RocketSim/Engine.h>
 #include "TrainingSetupSnapshot.h"
+#include "HyperparameterOverrides.h"
 
-#include "AgentModelPaths.h"
 #include "Storage/BuildStorage.h"
 #include "StaticOpponents/StaticOpponentSelection.h"
+#include "TrainingSetup/HyperparameterOverrides.h"
 #include "TrainingStage.h"
 
-#include <GigaLearnCPP/PPO/PPOLearnerConfig.h>
+#include <RocketForgeLearner/LearnerConfig.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 using namespace RocketForge;
 
 namespace
 {
+	constexpr const char* TRANSFER_PARAMETER_GROUP = "Transfer Learning";
+	constexpr const char* TRANSFER_RECIPE_PARAMETER = "Recipe";
+
+	/** The microbatch in every transfer recipe's identity, whatever size it trains with. */
+	constexpr int TRANSFER_IDENTITY_MICRO_BATCH = 2048;
+
+	/** One line naming the file, then one for each error. */
+	std::string DescribeLoadErrors(
+		const char* heading,
+		const std::filesystem::path& path,
+		const std::vector<RocketForge::JsonError>& errors
+	) {
+		std::string text = heading + path.string() + ":";
+
+		for (const RocketForge::JsonError& error : errors)
+			text += "\n" + error.ToString();
+
+		return text;
+	}
+
 	std::string FormatValue(const std::string& value)
 	{
 		return value;
@@ -36,11 +63,6 @@ namespace
 		return value ? "true" : "false";
 	}
 
-	std::string FormatAlgorithm(GGL::LearnerAlgorithm algorithm)
-	{
-		return algorithm == GGL::LearnerAlgorithm::PPG ? "PPG" : "PPO";
-	}
-
 	template<typename T>
 	std::string FormatValue(T value)
 	{
@@ -49,9 +71,18 @@ namespace
 		return stream.str();
 	}
 
-	std::string FormatValue(const GGL::ScheduledFloat& value)
-	{
+	std::string FormatValue(const RocketForge::ScheduledFloat& value) {
 		return FormatValue(value.Get());
+	}
+
+	// Checkpoint compatibility compares exact settings, so each representable value needs a distinct setup hash.
+	template <typename T>
+	std::string FormatExactNumber(T value)
+	{
+		char buffer[64];
+		const auto [end, error] = std::to_chars(std::begin(buffer), std::end(buffer), value, std::chars_format::general);
+		RG_ASSERT(error == std::errc{});
+		return std::string(buffer, end);
 	}
 
 	std::string FormatTeamSizes(const std::vector<WeightedTeamSize>& teamSizes)
@@ -86,14 +117,17 @@ namespace
 		return category == RLGC::RewardCategory::EVENT ? "event" : "continuous";
 	}
 
-	void AddScheduledFloatParameters(TrainingSetupSnapshot& snapshot, const std::string& name, const GGL::ScheduledFloat& scheduled)
-	{
+	void AddScheduledFloatParameters(
+		TrainingSetupSnapshot& snapshot,
+		const std::string& name,
+		const RocketForge::ScheduledFloat& scheduled
+	) {
 		if (!scheduled.IsScheduled())
 			return;
 
-		// Omitted for the default sine shape so existing sine schedules keep their setup hash.
-		if (scheduled.shape != GGL::ScheduleShape::SINE)
-			AddParameter(snapshot, "Schedules", name + " Shape", std::string(GGL::SCHEDULE_SHAPE_NAMES.NameOf(scheduled.shape)));
+		// Omitted for the default sine shape, which keeps snapshots short.
+		if (scheduled.shape != RocketForge::ScheduleShape::SINE)
+			AddParameter(snapshot, "Schedules", name + " Shape", std::string(RocketForge::SCHEDULE_SHAPE_NAMES.NameOf(scheduled.shape)));
 
 		AddParameter(snapshot, "Schedules", name + " Target", scheduled.target);
 		AddParameter(snapshot, "Schedules", name + " Amplitude", scheduled.amplitude);
@@ -166,18 +200,51 @@ namespace
 
 	using ParameterKey = std::pair<std::string, std::string>;
 
+	// Hashed before they stopped counting as setup changes. They stay in the hash so existing segments keep theirs.
+	constexpr std::array<std::pair<std::string_view, std::string_view>, 9> HASHED_WITHOUT_IDENTITY = {{
+		{"Environment", "Games"},
+		{"Training", "Micro Batch Size"},
+		{"Training", "Reach Diagnostic Interval"},
+		{"Metrics", "Skill Tracker Enabled"},
+		{"Saving", "Timesteps / Save"},
+		{"Saving", "Checkpoints To Keep"},
+		{"Saving", "Warm Start Policy"},
+		{"Saving", "Warm Start Iterations"},
+		{"Saving", "Warm Start Policy LR Multiplier"},
+	}};
+
+	bool IsHashedWithoutIdentity(const TrainingSetupParameter& parameter) {
+		return std::ranges::any_of(HASHED_WITHOUT_IDENTITY, [&](const auto& setting) {
+			return setting.first == parameter.group && setting.second == parameter.name;
+		});
+	}
+
+	bool TrainsAgainstStaticOpponents(const std::vector<TrainingSetupParameter>& parameters) {
+		return std::ranges::any_of(parameters, [](const TrainingSetupParameter& parameter) {
+			return parameter.group == "Saving" && parameter.name == "Train Against Static Opponents" && parameter.value == "true";
+		});
+	}
+
 	std::map<ParameterKey, std::string> BuildIdentityParameterMap(const std::vector<TrainingSetupParameter>& parameters)
 	{
+		const bool usesStaticOpponents = TrainsAgainstStaticOpponents(parameters);
+
 		std::map<ParameterKey, std::string> result;
 		for (const TrainingSetupParameter& parameter : parameters) {
 			if (!TrainingSetupParameterAffectsIdentity(parameter))
+				continue;
+
+			// The build's list is recorded even for a stage that never plays it.
+			const bool listsStaticOpponents =
+				parameter.group == "Saving" && (parameter.name == "Static Opponent Count" || parameter.name == "Static Opponent Sources");
+			if (listsStaticOpponents && !usesStaticOpponents)
 				continue;
 
 			// Top-level snapshot fields report Agent, Stage, and Version ID.
 			if (parameter.group == "Versioning")
 				continue;
 
-			result[{ parameter.group, parameter.name }] = parameter.value;
+			result[{parameter.group, parameter.name}] = TrainingSetupIdentityValue(parameter);
 		}
 
 		return result;
@@ -212,26 +279,23 @@ RewardComparisonTable TrainingSetupSnapshot::BuildRewardTable() const
 	return RewardComparisonTable::Build(rewards);
 }
 
-void RLGC::SerializeFields(GGL::JsonArchive& ar, RLGC::RewardValueRange& range)
-{
+void RLGC::SerializeFields(RocketForge::JsonArchive& ar, RLGC::RewardValueRange& range) {
 	ar.Field("min", range.minValue, 0.f);
 	ar.Field("max", range.maxValue, 0.f);
 }
 
-const GGL::EnumNames<RLGC::RewardCategory> RocketForge::REWARD_CATEGORY_NAMES = { {
-	{ RLGC::RewardCategory::EVENT,      "event" },
-	{ RLGC::RewardCategory::CONTINUOUS, "continuous" },
-} };
+const RocketForge::EnumNames<RLGC::RewardCategory> RocketForge::REWARD_CATEGORY_NAMES = {{
+	{RLGC::RewardCategory::EVENT, "event"},
+	{RLGC::RewardCategory::CONTINUOUS, "continuous"},
+}};
 
-void RocketForge::TrainingSetupParameter::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForge::TrainingSetupParameter::Serialize(RocketForge::JsonArchive& ar) {
 	ar.Field("group", group);
 	ar.Field("name", name);
 	ar.Field("value", value);
 }
 
-void RocketForge::TrainingSetupSnapshot::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForge::TrainingSetupSnapshot::Serialize(RocketForge::JsonArchive& ar) {
 	// schema_version is a save-only forward-compatibility marker; loading ignores it.
 	if (ar.IsSaving())
 		(*ar.Raw())["schema_version"] = 1;
@@ -249,10 +313,39 @@ void RocketForge::TrainingSetupSnapshot::Serialize(GGL::JsonArchive& ar)
 
 	ar.Field("rewards", rewards);
 	ar.Field("hyperparameters", hyperparameters);
+
+	if (ar.IsLoading() || !parameterOverrides.empty())
+		ar.Field("parameter_overrides", parameterOverrides);
+
+	if (ar.IsLoading() || !stageSetup.empty())
+		ar.Field("stage_setup", stageSetup);
+}
+
+std::string RocketForge::TrainingSetupIdentityValue(const TrainingSetupParameter& parameter) {
+	// Converted segments already include the FP32 entry. Keep their hashes when training uses scaled FP16.
+	if (parameter.group == "Training" && parameter.name == "Training Precision" && parameter.value == "FP16")
+		return "FP32";
+
+	// A transfer's microbatch only splits its optimizer steps, so changing it must not start the transfer over.
+	// Every recipe hashes as if it had the size that segments were first saved with, which keeps their hashes.
+	if (parameter.group == TRANSFER_PARAMETER_GROUP && parameter.name == TRANSFER_RECIPE_PARAMETER) {
+		const bool allowExceptions = false;
+		nlohmann::json recipe = nlohmann::json::parse(parameter.value, nullptr, allowExceptions);
+
+		if (recipe.is_object()) {
+			recipe["microBatchSize"] = TRANSFER_IDENTITY_MICRO_BATCH;
+			return recipe.dump();
+		}
+	}
+
+	return parameter.value;
 }
 
 bool RocketForge::TrainingSetupParameterAffectsIdentity(const TrainingSetupParameter& parameter)
 {
+	if (IsExecutionSetting(parameter.group, parameter.name) || IsHashedWithoutIdentity(parameter))
+		return false;
+
 	if (parameter.group == "Versioning") {
 		if (parameter.name == "Version ID" || parameter.name == "Saved At" || parameter.name == "Run Name")
 			return false;
@@ -267,10 +360,43 @@ bool RocketForge::TrainingSetupParameterAffectsIdentity(const TrainingSetupParam
 		return false;
 	}
 
-	if (parameter.group == "Skill Test")
+	// Adaptive Fisher control needs the probe, so it isn't an execution setting, but it never changes a fixed-control update.
+	if (parameter.group == "Training" && parameter.name == "Fisher Gradient Probe")
+		return false;
+
+	if (parameter.group == "Skill Test" || parameter.group == "Transfer Evaluation")
 		return false;
 
 	return true;
+}
+
+bool RocketForge::TrainingSetupParameterInSetupHash(const TrainingSetupParameter& parameter) {
+	return IsHashedWithoutIdentity(parameter) || TrainingSetupParameterAffectsIdentity(parameter);
+}
+
+std::vector<TrainingSetupDiff> RocketForge::DiffStageSetups(const StageSetupRecord& saved, const StageSetupRecord& current) {
+	const std::string missing = "(missing)";
+	std::vector<TrainingSetupDiff> diffs;
+
+	for (const auto& [group, savedSettings] : saved) {
+		const auto found = current.find(group);
+		if (found == current.end())
+			continue;
+
+		const std::map<std::string, std::string>& currentSettings = found->second;
+
+		for (const auto& [name, value] : savedSettings) {
+			const auto match = currentSettings.find(name);
+			AddSetupDiff(diffs, group + " / " + name, value, match == currentSettings.end() ? missing : match->second);
+		}
+
+		for (const auto& [name, value] : currentSettings) {
+			if (!savedSettings.contains(name))
+				AddSetupDiff(diffs, group + " / " + name, missing, value);
+		}
+	}
+
+	return diffs;
 }
 
 std::vector<TrainingSetupDiff> RocketForge::DiffTrainingSetupSnapshots(
@@ -281,8 +407,7 @@ std::vector<TrainingSetupDiff> RocketForge::DiffTrainingSetupSnapshots(
 	AddSetupDiff(diffs, "Agent", saved.agentName, current.agentName);
 	AddSetupDiff(diffs, "Training Stage", saved.stageName, current.stageName);
 
-	// A zero (unrecorded) saved engine is legacy provenance, not a setup change.
-	if (saved.engineVersion != 0 && saved.engineVersion != current.engineVersion)
+	if (saved.engineVersion != current.engineVersion)
 		AddSetupDiff(diffs, "Simulator", std::to_string(saved.engineVersion), std::to_string(current.engineVersion));
 
 	AddSetupDiff(diffs, "Version ID", saved.versionId, current.versionId);
@@ -301,6 +426,28 @@ std::vector<TrainingSetupDiff> RocketForge::DiffTrainingSetupSnapshots(
 	AddRewardDiffs(diffs, saved.rewards, current.rewards);
 	AddHyperparameterDiffs(diffs, saved.hyperparameters, current.hyperparameters);
 
+	const std::vector<TrainingSetupDiff> stageDiffs = DiffStageSetups(saved.stageSetup, current.stageSetup);
+	diffs.insert(diffs.end(), stageDiffs.begin(), stageDiffs.end());
+
+	return diffs;
+}
+
+std::vector<TrainingSetupDiff> RocketForge::DiffWarmStartSettings(
+	const TrainingSetupSnapshot& saved,
+	const TrainingSetupSnapshot& current
+) {
+	std::vector<TrainingSetupDiff> diffs;
+
+	for (const TrainingSetupParameter& before : saved.hyperparameters) {
+		if (before.group != "Saving" || !before.name.starts_with("Warm Start"))
+			continue;
+
+		for (const TrainingSetupParameter& now : current.hyperparameters) {
+			if (now.group == before.group && now.name == before.name)
+				AddSetupDiff(diffs, before.group + " / " + before.name, before.value, now.value);
+		}
+	}
+
 	return diffs;
 }
 
@@ -312,6 +459,8 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 
 	snapshot.agentName = stage->agent ? stage->agent->agentName : std::string();
 	snapshot.stageName = stage->GetStageName();
+	snapshot.parameterOverrides = stage->GetParameterOverrides();
+	snapshot.stageSetup = stage->RecordSetup();
 	snapshot.versionId = !versionId.empty() ? versionId : stage->learnerConfig.runtime.versionId;
 	snapshot.savedAt = RocketForgeTraining::BuildStorage::MakeTimestamp();
 	snapshot.engineVersion = static_cast<int>(stage->learnerConfig.engine);
@@ -338,9 +487,38 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 		delete weightedReward.reward;
 	}
 
-	const GGL::LearnerConfig& config = stage->learnerConfig;
-	const GGL::PPOLearnerConfig& ppo = config.ppo;
-	const GGL::PPGLearnerConfig& ppg = config.ppg;
+	const RocketForge::LearnerConfig& config = stage->learnerConfig;
+
+	if (config.UsesReachability() && config.PPO().useReachability->gateEnabled) {
+		const int maxSize = stage->agent ? stage->agent->maxTeamSize : 1;
+
+		for (int size = 1; size <= maxSize; ++size) {
+			for (const auto& slot : stage->GetConfiguredRewards(size)) {
+				if (slot.reachGated)
+					AddParameter(
+						snapshot,
+						"Reach Gated Rewards",
+						"Max Team Size " + std::to_string(size) + "/" + slot.reward->GetName(),
+						true
+					);
+				delete slot.reward;
+			}
+		}
+	}
+
+	if (stage->transfer) {
+		const auto& evaluation = *stage->transfer;
+		AddParameter(snapshot, "Transfer Evaluation", "Interval (steps)", evaluation.evaluationIntervalSteps);
+		AddParameter(snapshot, "Transfer Evaluation", "Games per mode", evaluation.evaluationGamesPerMode);
+		AddParameter(snapshot, "Transfer Evaluation", "Seconds per game", evaluation.evaluationSeconds);
+
+		// Match settings can change on resume without changing the identity of the training recipe.
+		auto training = *stage->transfer;
+		static_cast<RocketForge::TransferEvaluationConfig&>(training) = {};
+		nlohmann::json recipe;
+		RocketForge::JsonSave(training, recipe);
+		AddParameter(snapshot, TRANSFER_PARAMETER_GROUP, TRANSFER_RECIPE_PARAMETER, recipe.dump());
+	}
 
 	AddParameter(snapshot, "Versioning", "Agent", snapshot.agentName);
 	AddParameter(snapshot, "Versioning", "Stage", snapshot.stageName);
@@ -349,53 +527,221 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 	AddParameter(snapshot, "Versioning", "Run Name", stage->GetRunName());
 
 	AddParameter(snapshot, "Environment", "Games", config.numGames);
-	AddParameter(snapshot, "Environment", "Tick Skip", config.tickSkip);
-	AddParameter(snapshot, "Environment", "Action Delay", config.actionDelay);
+	AddParameter(snapshot, TIMING_PARAMETER_GROUP, TICK_SKIP_PARAMETER, config.tickSkip);
+	AddParameter(snapshot, TIMING_PARAMETER_GROUP, ACTION_DELAY_PARAMETER, config.actionDelay);
 	AddParameter(snapshot, "Environment", "Team Sizes", FormatTeamSizes(stage->GetWeightedTeamSizes()));
 
-	AddParameter(snapshot, "Training", "Algorithm", FormatAlgorithm(config.algorithm));
+	AddParameter(snapshot, "Training", "Algorithm", std::string(RocketForge::LEARNER_ALGORITHM_NAMES.NameOf(config.Algorithm())));
 	AddParameter(snapshot, "Training", "Timesteps / Iteration", stage->GetTimestepsPerIteration());
-	AddParameter(snapshot, "Training", "Batch Size", ppo.batchSize);
-	AddParameter(snapshot, "Training", "Micro Batch Size", ppo.microBatchSize == 0 ? ppo.batchSize : ppo.microBatchSize);
-	AddParameter(snapshot, "Training", "Epochs", ppo.epochs);
+	AddParameter(snapshot, "Training", "Batch Size", config.rollout.batchSize);
+	AddParameter(snapshot, "Training", "Micro Batch Size", config.rollout.microBatchSize == 0 ? config.rollout.batchSize : config.rollout.microBatchSize);
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPO)
+		AddParameter(snapshot, "Training", "Epochs", config.PPO().epochs);
 	AddParameter(snapshot, "Training", "Random Seed", config.randomSeed);
 	AddParameter(snapshot, "Training", "Learning Rate", stage->GetLearningRate());
-	AddParameter(snapshot, "Training", "Policy LR", ppo.policyLR);
-	AddParameter(snapshot, "Training", "Critic LR", ppo.criticLR);
-	AddParameter(snapshot, "Training", "Entropy Scale", ppo.entropyScale);
-	AddParameter(snapshot, "Training", "GAE Gamma", ppo.gaeGamma);
-	AddParameter(snapshot, "Training", "GAE Lambda", ppo.gaeLambda);
-	AddParameter(snapshot, "Training", "Clip Range", ppo.clipRange);
-	AddParameter(snapshot, "Training", "Reward Clip Range", ppo.rewardClipRange);
-	AddParameter(snapshot, "Training", "Policy Temperature", ppo.policyTemperature);
-	AddParameter(snapshot, "Training", "Min Action Probability", ppo.minActionProbability);
-	AddParameter(snapshot, "Training", "Mask Entropy", ppo.maskEntropy);
-	AddParameter(snapshot, "Training", "Deterministic", ppo.deterministic);
-	AddParameter(snapshot, "Training", "Use Half Precision", ppo.useHalfPrecision);
-	AddParameter(snapshot, "Training", "Overbatching", ppo.overbatching);
-	AddParameter(snapshot, "Training", "Max Episode Duration", ppo.maxEpisodeDuration);
-	AddScheduledFloatParameters(snapshot, "PPO/Entropy Scale", ppo.entropyScale);
-	AddScheduledFloatParameters(snapshot, "PPO/Policy LR", ppo.policyLR);
-	AddScheduledFloatParameters(snapshot, "PPO/Critic LR", ppo.criticLR);
+	AddParameter(snapshot, "Training", "Policy LR", config.training.policy.learningRate);
+	AddParameter(snapshot, "Training", "Critic LR", config.training.critic.learningRate);
+	AddParameter(snapshot, "Training", "Entropy Scale", config.policyUpdate.entropyScale);
 
-	// Recorded only when non-default so agents on defaults keep their existing setup hash.
-	if (ppo.normalizeAdvantages)
-	{
-		AddParameter(snapshot, "Training", "Normalize Advantages", ppo.normalizeAdvantages);
-		AddParameter(snapshot, "Training", "Advantage Norm Epsilon", ppo.advantageNormEpsilon);
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPO && config.PPO().useEntropyController) {
+		const RocketForge::EntropyControllerConfig& control = *config.PPO().useEntropyController;
+		AddParameter(snapshot, "Training", "Entropy Controller", std::string(RocketForge::ENTROPY_CONTROL_MODE_NAMES.NameOf(control.mode)));
+		AddParameter(snapshot, "Training", "Entropy Window Timesteps", control.windowTimesteps);
+		AddParameter(snapshot, "Training", "Entropy Arena Groups", control.arenaGroups);
+		AddParameter(snapshot, "Training", "Entropy Target Ratio", control.targetRatio);
+		AddParameter(snapshot, "Training", "Entropy Gain Per Million Steps", control.gainPerMillionSteps);
+		AddParameter(snapshot, "Training", "Entropy Minimum Coefficient", control.minCoefficient);
+		AddParameter(snapshot, "Training", "Entropy Maximum Coefficient", control.maxCoefficient);
+		AddParameter(snapshot, "Training", "Entropy Upper Gate", control.maxEntropy);
+		AddParameter(snapshot, "Training", "Entropy Lower Gate", control.minEntropy);
+	}
+	AddParameter(snapshot, "Training", "GAE Gamma", config.advantages.gamma);
+	AddParameter(snapshot, "Training", "GAE Lambda", config.advantages.lambda);
+	const RocketForge::PolicyObjective objective = config.policyUpdate.policyObjective.EffectivePPOMode();
+	const bool cispoPositive =
+		config.Algorithm() == RocketForge::LearnerAlgorithm::PPO && objective == RocketForge::PolicyObjective::CispoPositive;
+	AddParameter(snapshot, "Training", "Clip Range",
+		config.Algorithm() == RocketForge::LearnerAlgorithm::PPO ? FormatExactNumber(config.policyUpdate.clipRange) : FormatValue(config.policyUpdate.clipRange));
+	if (cispoPositive) {
+		AddParameter(snapshot, "Training", "Policy Objective", RocketForge::POLICY_OBJECTIVE_NAMES.NameOf(objective));
+		AddParameter(snapshot, "Training", "CISPO Lower Clip", FormatExactNumber(config.policyUpdate.policyObjective.lowerClip));
+		AddParameter(snapshot, "Training", "CISPO Upper Clip", FormatExactNumber(config.policyUpdate.policyObjective.upperClip));
 	}
 
-	if (ppo.useTF32Matmul)
-		AddParameter(snapshot, "Training", "Use TF32 Matmul", ppo.useTF32Matmul);
+	if (config.UsesReachability()) {
+		const RocketForge::ReachabilityConfig& reach = *config.PPO().useReachability;
+		const RocketForge::ModelActivationType reachActivation = reach.activationType.value_or(config.auxiliaryActivation);
+		AddParameter(snapshot, "Training", "Reachability", true);
+		AddParameter(snapshot, "Training", "Reach Reward Gate", reach.gateEnabled);
+		AddParameter(snapshot, "Training", "Reach Car State", reach.carStateHead);
+		AddParameter(snapshot, "Training", "Reach Activation", RocketForge::MODEL_ACTIVATION_NAMES.NameOf(reachActivation));
 
-	if (ppo.useHalfPrecisionTraining)
-		AddParameter(snapshot, "Training", "Use Half Precision Training", ppo.useHalfPrecisionTraining);
+		AddParameter(snapshot, "Training", "Reach LR", FormatExactNumber(reach.learningRate));
+		AddParameter(snapshot, "Training", "Reach Loss Weight", FormatExactNumber(reach.lossWeight));
+		AddParameter(snapshot, "Training", "Reach Diagnostic Interval", reach.diagnosticInterval);
 
-	if (ppo.optimizer.adamEpsilon != GGL::ModelOptimizerSettings{}.adamEpsilon)
-		AddParameter(snapshot, "Training", "Adam Epsilon", ppo.optimizer.adamEpsilon);
+		// Uncoupled setups keep the identity they had before coupling existed.
+		if (reach.encoderCoupling) {
+			AddParameter(snapshot, "Training", "Reach Encoder Coupling", true);
+			AddParameter(snapshot, "Training", "Reach Detached Steps", reach.encoderCoupling->detachedTimesteps);
+			AddParameter(snapshot, "Training", "Reach Ramp Steps", reach.encoderCoupling->rampTimesteps);
+			AddParameter(snapshot, "Training", "Reach Grad Share", FormatExactNumber(reach.encoderCoupling->gradShare));
+		}
+	}
 
-	const GGL::MuonConfig& muon = ppo.optimizer.muon;
-	const GGL::MuonConfig defaultMuon = {};
+	// A bot's own add-ons, by their registered names.
+	// A stage without any adds no parameter, so its setup hash doesn't depend on this group.
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPO) {
+		for (const RocketForge::TrainingAddOnConfig& addOn : config.PPO().addOns)
+			AddParameter(snapshot, "Add-Ons", addOn.name, addOn.settings.dump());
+	}
+
+	if (config.UsesHlGauss()) {
+		const RocketForge::HlGaussConfig& hl = *config.critic.useHlGauss;
+		AddParameter(snapshot, "Training", "HL-Gauss", true);
+		AddParameter(snapshot, "Training", "HL-Gauss Bins", hl.bins);
+		AddParameter(snapshot, "Training", "HL-Gauss Support", FormatExactNumber(hl.support));
+		AddParameter(snapshot, "Training", "HL-Gauss Sigma Ratio", FormatExactNumber(hl.sigmaRatio));
+		AddParameter(snapshot, "Training", "HL-Gauss Warm Passes", hl.warmPasses);
+		AddParameter(snapshot, "Training", "HL-Gauss Tolerance", FormatExactNumber(hl.tolerance));
+		AddParameter(snapshot, "Training", "HL-Gauss LR", FormatExactNumber(hl.learningRate));
+		AddParameter(snapshot, "Training", "HL-Gauss Fresh Start", hl.freshStart);
+	}
+
+	const std::optional<float>& targetLambda = config.advantages.criticTargetLambda;
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPO && targetLambda && *targetLambda != config.advantages.lambda)
+		AddParameter(snapshot, "Training", "Critic Target Lambda", FormatExactNumber(*targetLambda));
+	if (const RocketForge::GoalCriticConfig* goal = RocketForge::FindGoalCritic(config)) {
+		AddParameter(snapshot, "Training", "Goal Critic", true);
+		AddParameter(snapshot, "Training", "Goal Critic Beta", FormatExactNumber(goal->beta));
+		AddParameter(snapshot, "Training", "Goal Critic LR", FormatExactNumber(goal->learningRate));
+		AddParameter(snapshot, "Training", "Goal Gamma At Eight Ticks", FormatExactNumber(goal->gammaAtEightTicks));
+	}
+
+	// Recorded only when it changes the critic's layout, so a stage with the goal critic keeps its setup hash either way.
+	if (RocketForge::UsesCriticTrunk(config) && !RocketForge::FindGoalCritic(config))
+		AddParameter(snapshot, "Training", "Critic Trunk", true);
+
+	if (const auto& goalReplay = config.rollout.useGoalReplay) {
+		AddParameter(snapshot, "Training", "Goal Replay", true);
+		AddParameter(snapshot, "Training", "Goal Replay Probability", FormatExactNumber(goalReplay->replayProbability));
+		AddParameter(snapshot, "Training", "Goal Replay First Lead Seconds", FormatExactNumber(goalReplay->firstLeadSeconds));
+		AddParameter(snapshot, "Training", "Goal Replay Bucket Seconds", FormatExactNumber(goalReplay->bucketSeconds));
+		AddParameter(snapshot, "Training", "Goal Replay Buckets", goalReplay->bucketCount);
+		AddParameter(snapshot, "Training", "Goal Replay States Per Bucket", goalReplay->statesPerBucket);
+		AddParameter(snapshot, "Training", "Goal Replay Max Uses", goalReplay->maxUses);
+		AddParameter(snapshot, "Training", "Goal Replay Max Age Timesteps", goalReplay->maxAgeTimesteps);
+	}
+
+	const int criticNetworks = RocketForge::ResolveCriticNetworkCount(config);
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPO && criticNetworks != 1)
+		AddParameter(snapshot, "Training", "Critic Networks", criticNetworks);
+	const std::optional<RocketForge::FisherPenaltyConfig>& fisher = config.policyUpdate.useFisherPenalty;
+
+	if (fisher && fisher->coefficient > 0) {
+		AddParameter(snapshot, "Training", "Fisher Coefficient", FormatExactNumber(fisher->coefficient));
+		AddParameter(snapshot, "Training", "Fisher Rows Per Batch", fisher->rowsPerBatch);
+		AddParameter(snapshot, "Training", "Fisher Rows Per Chunk", fisher->rowsPerChunk);
+		AddParameter(snapshot, "Training", "Fisher Gradient Probe", fisher->gradientProbe);
+		AddParameter(snapshot, "Training", "Fisher Estimator", std::string(RocketForge::FISHER_ESTIMATOR_NAMES.NameOf(fisher->estimator)));
+		AddParameter(snapshot, "Training", "Fisher Control", std::string(RocketForge::FISHER_CONTROL_MODE_NAMES.NameOf(fisher->control)));
+		if (fisher->Adaptive()) {
+			AddParameter(snapshot, "Training", "Fisher Target Channel KL", FormatExactNumber(fisher->targetChannelKL));
+			AddParameter(snapshot, "Training", "Fisher Max Grad Share", FormatExactNumber(fisher->maxGradShare));
+			AddParameter(snapshot, "Training", "Fisher Min Grad Share", FormatExactNumber(fisher->minGradShare));
+			AddParameter(snapshot, "Training", "Fisher Adapt Rate", FormatExactNumber(fisher->adaptRate));
+			AddParameter(snapshot, "Training", "Fisher Smoothing Updates", fisher->smoothingUpdates);
+			AddParameter(snapshot, "Training", "Fisher Minimum Coefficient", FormatExactNumber(fisher->minCoefficient));
+			AddParameter(snapshot, "Training", "Fisher Maximum Coefficient", FormatExactNumber(fisher->maxCoefficient));
+		}
+	}
+
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPO && config.PPO().useSelfImitation) {
+		const RocketForge::SelfImitationConfig& selfImitation = *config.PPO().useSelfImitation;
+		AddParameter(snapshot, "Training", "Self Imitation", true);
+		const auto activation = selfImitation.returnActivation.value_or(config.auxiliaryActivation);
+		AddParameter(snapshot, "Training", "Self Imitation Return Activation", RocketForge::MODEL_ACTIVATION_NAMES.NameOf(activation));
+		AddParameter(snapshot, "Training", "SIL Coefficient", selfImitation.coefficient);
+		AddParameter(snapshot, "Training", "SIL Return Warmup Updates", selfImitation.returnWarmupUpdates);
+		AddParameter(snapshot, "Training", "SIL Scoring Warmup Updates", selfImitation.scoringWarmupUpdates);
+		AddParameter(snapshot, "Training", "SIL Admission Quantile", selfImitation.admissionQuantile);
+		AddParameter(snapshot, "Training", "SIL Return Expectile", selfImitation.returnExpectile);
+		AddParameter(snapshot, "Training", "SIL Scoring Expectile", selfImitation.scoringExpectile);
+		AddParameter(snapshot, "Training", "SIL Return LR", selfImitation.returnLearningRate);
+		AddParameter(snapshot, "Training", "SIL Max Return Rows", selfImitation.maxReturnRows);
+		AddParameter(snapshot, "Training", "SIL Scoring Grad Clip Norm", selfImitation.scoringGradClipNorm);
+	}
+	AddParameter(snapshot, "Training", "Reward Clip Range", config.advantages.rewardClipRange);
+	AddParameter(snapshot, "Training", "Policy Temperature", config.networks.inference.temperature);
+	AddParameter(snapshot, "Training", "Min Action Probability", config.networks.inference.minActionProbability);
+	AddParameter(snapshot, "Training", "Mask Entropy", config.policyUpdate.maskEntropy);
+
+	// Recorded only when set, so stages that never use them keep their setup hash.
+	if (config.policyUpdate.entropyScale1v1)
+		AddParameter(snapshot, "Training", "1v1 Entropy Scale", *config.policyUpdate.entropyScale1v1);
+	if (config.policyUpdate.entropyScale2v2)
+		AddParameter(snapshot, "Training", "2v2 Entropy Scale", *config.policyUpdate.entropyScale2v2);
+	if (config.policyUpdate.entropyScale3v3)
+		AddParameter(snapshot, "Training", "3v3 Entropy Scale", *config.policyUpdate.entropyScale3v3);
+
+	AddParameter(snapshot, "Training", "Deterministic", config.networks.inference.deterministic);
+	AddScheduledFloatParameters(snapshot, "PPO/Entropy Scale", config.policyUpdate.entropyScale);
+	AddScheduledFloatParameters(snapshot, "PPO/Policy LR", config.training.policy.learningRate);
+	AddScheduledFloatParameters(snapshot, "PPO/Critic LR", config.training.critic.learningRate);
+
+	// Recorded only when non-default, which keeps snapshots short.
+	if (config.policyUpdate.normalizeAdvantages)
+	{
+		AddParameter(snapshot, "Training", "Normalize Advantages", config.policyUpdate.normalizeAdvantages);
+		AddParameter(snapshot, "Training", "Advantage Norm Epsilon", config.policyUpdate.advantageNormEpsilon);
+	}
+
+	if (config.compute.useTF32Matmul)
+		AddParameter(snapshot, "Training", "Use TF32 Matmul", config.compute.useTF32Matmul);
+
+	AddParameter(snapshot, "Training", "Training CUDA Graphs", config.compute.useTrainingGraphs);
+	AddParameter(snapshot, "Training", "Fit Micro Batch To Memory", config.compute.fitMicroBatchToMemory);
+	AddParameter(
+		snapshot,
+		"Training",
+		"Training Precision",
+		std::string(RocketForge::TRAINING_PRECISION_NAMES.NameOf(config.compute.trainingPrecision))
+	);
+
+	if (config.training.optimizer.adamEpsilon != RocketForge::ModelOptimizerSettings{}.adamEpsilon)
+		AddParameter(snapshot, "Training", "Adam Epsilon", config.training.optimizer.adamEpsilon);
+
+	const auto addOptimizer = [&](const std::string& group, RocketForge::TrainableGroup::Kind kind) {
+		if (const auto& custom = RocketForge::GroupConfig(config, kind).customOptimizer) {
+			AddParameter(snapshot, "Training", group + " Custom Optimizer", custom->name);
+			AddParameter(snapshot, "Training", group + " Custom Optimizer Settings", custom->settings.dump());
+			return;
+		}
+
+		AddParameter(
+			snapshot,
+			"Training",
+			group + " Optimizer",
+			std::string(RocketForge::MODEL_OPTIM_TYPE_NAMES.NameOf(RocketForge::ResolveGroupOptimizer(config, kind)))
+		);
+	};
+	addOptimizer("Policy", RocketForge::TrainableGroup::Kind::POLICY);
+	addOptimizer("Critic", RocketForge::TrainableGroup::Kind::CRITIC);
+	if (config.networks.sharedHead.IsValid())
+		addOptimizer("Shared Head", RocketForge::TrainableGroup::Kind::SHARED_HEAD);
+
+	const RocketForge::WienerConfig& wiener = config.training.optimizer.wiener;
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPO &&
+		RocketForge::UsesWienerAdam(config, RocketForge::TrainableGroup::Kind::POLICY)) {
+		AddParameter(snapshot, "Training", "Wiener Floor", FormatExactNumber(wiener.floor));
+		AddParameter(snapshot, "Training", "Wiener Horizon", FormatExactNumber(wiener.horizon));
+		AddParameter(snapshot, "Training", "Wiener Lag", wiener.lag);
+		AddParameter(snapshot, "Training", "Wiener Warmup", wiener.warmup);
+		AddParameter(snapshot, "Training", "Wiener Steps Per Measurement", wiener.EffectiveStepsPerMeasurement(config.PPO().epochs));
+	}
+
+	const RocketForge::MuonConfig& muon = config.training.optimizer.muon;
+	const RocketForge::MuonConfig defaultMuon = {};
 
 	if (muon.momentum != defaultMuon.momentum)
 		AddParameter(snapshot, "Training", "Muon Momentum", muon.momentum);
@@ -409,31 +755,40 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 	if (muon.weightDecay != defaultMuon.weightDecay)
 		AddParameter(snapshot, "Training", "Muon Weight Decay", muon.weightDecay);
 
-	if (ppo.policyGradClipNorm != GGL::PPOLearnerConfig{}.policyGradClipNorm)
-		AddParameter(snapshot, "Training", "Policy Grad Clip Norm", ppo.policyGradClipNorm);
+	const float defaultClipNorm = RocketForge::GroupTrainingConfig{}.gradClipNorm;
+	if (config.training.policy.gradClipNorm != defaultClipNorm)
+		AddParameter(snapshot, "Training", "Policy Grad Clip Norm", config.training.policy.gradClipNorm);
+	if (config.training.critic.gradClipNorm != defaultClipNorm)
+		AddParameter(snapshot, "Training", "Critic Grad Clip Norm", config.training.critic.gradClipNorm);
+	if (config.training.sharedHead.gradClipNorm != defaultClipNorm)
+		AddParameter(snapshot, "Training", "Shared Head Grad Clip Norm", config.training.sharedHead.gradClipNorm);
 
-	// Only recorded when the decomposed critic is on, so agents without it keep their setup hash.
-	if (ppo.decomposedCritic.enabled)
+	// Only recorded when the decomposed critic is on, which keeps snapshots short.
+	if (config.critic.decomposed.enabled)
 	{
-		AddParameter(snapshot, "Training", "Critic Head Loss Weighting",
-			std::string(GGL::CRITIC_HEAD_LOSS_WEIGHTING_NAMES.NameOf(ppo.decomposedCritic.lossWeighting)));
-		AddParameter(snapshot, "Training", "PopArt Beta", ppo.decomposedCritic.popArtBeta);
-		AddParameter(snapshot, "Training", "PopArt Sigma Floor", ppo.decomposedCritic.popArtSigmaFloor);
+		AddParameter(
+			snapshot,
+			"Training",
+			"Critic Head Loss Weighting",
+			std::string(RocketForge::CRITIC_HEAD_LOSS_WEIGHTING_NAMES.NameOf(config.critic.decomposed.lossWeighting))
+		);
+		AddParameter(snapshot, "Training", "PopArt Beta", config.critic.decomposed.popArtBeta);
+		AddParameter(snapshot, "Training", "PopArt Sigma Floor", config.critic.decomposed.popArtSigmaFloor);
 	}
 
-	if (config.algorithm == GGL::LearnerAlgorithm::PPG)
+	if (config.Algorithm() == RocketForge::LearnerAlgorithm::PPG)
 	{
-		AddParameter(snapshot, "PPG", "Policy Epochs", ppg.policyEpochs);
-		AddParameter(snapshot, "PPG", "Critic Epochs", ppg.criticEpochs);
-		AddParameter(snapshot, "PPG", "Aux Phase Interval", ppg.auxPhaseInterval);
-		AddParameter(snapshot, "PPG", "Aux Epochs", ppg.auxEpochs);
-		AddParameter(snapshot, "PPG", "Aux Batch Size", ppg.auxBatchSize == 0 ? ppo.batchSize : ppg.auxBatchSize);
-		AddParameter(snapshot, "PPG", "Aux Policy LR", ppg.auxPolicyLR);
-		AddParameter(snapshot, "PPG", "Aux Critic LR", ppg.auxCriticLR);
-		AddParameter(snapshot, "PPG", "Aux Value Loss Scale", ppg.auxValueLossScale);
-		AddParameter(snapshot, "PPG", "Aux Policy Clone Loss Scale", ppg.auxPolicyCloneLossScale);
-		AddParameter(snapshot, "PPG", "Aux True Critic Loss Scale", ppg.auxTrueCriticLossScale);
-		AddParameter(snapshot, "PPG", "Aux Grad Clip", ppg.auxGradClip);
+		AddParameter(snapshot, "PPG", "Policy Epochs", config.PPG().policyEpochs);
+		AddParameter(snapshot, "PPG", "Critic Epochs", config.PPG().criticEpochs);
+		AddParameter(snapshot, "PPG", "Aux Phase Interval", config.PPG().auxiliary.phaseInterval);
+		AddParameter(snapshot, "PPG", "Aux Epochs", config.PPG().auxiliary.epochs);
+		AddParameter(snapshot, "PPG", "Aux Batch Size", config.PPG().auxiliary.batchSize == 0 ? config.rollout.batchSize : config.PPG().auxiliary.batchSize);
+		AddParameter(snapshot, "PPG", "Aux Policy LR", config.PPG().auxiliary.policyLR);
+		AddParameter(snapshot, "PPG", "Aux Critic LR", config.PPG().auxiliary.criticLR);
+		AddParameter(snapshot, "PPG", "Aux Value Loss Scale", config.PPG().auxiliary.valueLossScale);
+		AddParameter(snapshot, "PPG", "Aux Policy Clone Loss Scale", config.PPG().auxiliary.policyCloneLossScale);
+		AddParameter(snapshot, "PPG", "Aux True Critic Loss Scale", config.PPG().auxiliary.trueCriticLossScale);
+		AddParameter(snapshot, "PPG", "Aux Grad Clip", config.PPG().auxiliary.gradClip);
 	}
 
 	AddParameter(snapshot, "Saving", "Timesteps / Save", config.tsPerSave);
@@ -441,25 +796,36 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 	AddParameter(snapshot, "Saving", "Checkpoints To Keep", config.checkpointsToKeep);
 	AddParameter(snapshot, "Saving", "Save Policy Versions", config.savePolicyVersions);
 	AddParameter(snapshot, "Saving", "Max Recent Versions", config.maxRecentVersions);
-	AddParameter(snapshot, "Saving", "Train Against Recent Versions", config.trainAgainstRecentVersions);
-	AddParameter(snapshot, "Saving", "Train Against Recent Percent", config.trainAgainstRecentPercent);
-	AddParameter(snapshot, "Saving", "Recent Opponent Cohort Size", config.recentOpponentCohortSize);
-	AddParameter(snapshot, "Saving", "Recent Opponent Rotation Timesteps", config.recentOpponentRotationTimesteps);
-	AddParameter(snapshot, "Saving", "Train Against Static Opponents", config.trainAgainstStaticOpponents);
-	AddParameter(snapshot, "Saving", "Train Against Static Percent", config.trainAgainstStaticPercent);
-	AddParameter(snapshot, "Saving", "Static Opponent Cohort Size", config.staticOpponentCohortSize);
-	AddParameter(snapshot, "Saving", "Static Opponent Rotation Timesteps", config.staticOpponentRotationTimesteps);
+	AddParameter(snapshot, "Saving", "Train Against Recent Versions", config.opponents.trainAgainstRecentVersions);
+	AddParameter(snapshot, "Saving", "Train Against Recent Percent", config.opponents.trainAgainstRecentPercent);
 
-	// Recorded only when non-default so agents on defaults keep their existing setup hash.
-	if (config.staticOpponentsUseOwnBallPrediction)
-		AddParameter(snapshot, "Saving", "Static Opponents Use Own Ball Prediction", config.staticOpponentsUseOwnBallPrediction);
+	if (config.opponents.trainAgainstRecentVersions && config.opponents.recentSampling != RocketForge::RecentOpponentSampling::Uniform) {
+		AddParameter(
+			snapshot,
+			"Saving",
+			"Recent Opponent Sampling",
+			RocketForge::RECENT_OPPONENT_SAMPLING_NAMES.NameOf(config.opponents.recentSampling)
+		);
+		AddParameter(snapshot, "Saving", "PFSP Kickoff Only", config.opponents.pfspKickoffOnly);
+	}
+
+	AddParameter(snapshot, "Saving", "Recent Opponent Cohort Size", config.opponents.recentOpponentCohortSize);
+	AddParameter(snapshot, "Saving", "Recent Opponent Rotation Timesteps", config.opponents.recentOpponentRotationTimesteps);
+	AddParameter(snapshot, "Saving", "Train Against Static Opponents", config.opponents.trainAgainstStaticOpponents);
+	AddParameter(snapshot, "Saving", "Train Against Static Percent", config.opponents.trainAgainstStaticPercent);
+	AddParameter(snapshot, "Saving", "Static Opponent Cohort Size", config.opponents.staticOpponentCohortSize);
+	AddParameter(snapshot, "Saving", "Static Opponent Rotation Timesteps", config.opponents.staticOpponentRotationTimesteps);
+
+	// Recorded only when non-default, which keeps snapshots short.
+	if (config.opponents.staticOpponentsUseOwnBallPrediction)
+		AddParameter(snapshot, "Saving", "Static Opponents Use Own Ball Prediction", config.opponents.staticOpponentsUseOwnBallPrediction);
 
 	AddParameter(snapshot, "Saving", "Reset Run ID On Load", config.runtime.resetRunIdOnLoad);
-	AddParameter(snapshot, "Saving", "Warm Start Policy", config.warmStartPolicy);
-	AddParameter(snapshot, "Saving", "Warm Start Iterations", config.warmStartIterations);
-	AddParameter(snapshot, "Saving", "Warm Start Policy LR Multiplier", config.warmStartPolicyLRMult);
+	AddParameter(snapshot, "Saving", "Warm Start Policy", config.training.warmStart.enabled);
+	AddParameter(snapshot, "Saving", "Warm Start Iterations", config.training.warmStart.iterations);
+	AddParameter(snapshot, "Saving", "Warm Start Policy LR Multiplier", config.training.warmStart.policyLRMultiplier);
 
-	const std::string staticBuildName = config.runtime.buildName.empty() ? GGL::DEFAULT_BUILD_NAME : config.runtime.buildName;
+	const std::string staticBuildName = config.runtime.buildName.empty() ? RocketForge::DEFAULT_BUILD_NAME : config.runtime.buildName;
 	const std::vector<RocketForgeTraining::StaticOpponentSelectionEntry> staticSelections =
 		RocketForgeTraining::LoadStaticOpponentSelection(snapshot.agentName, staticBuildName);
 	AddParameter(snapshot, "Saving", "Static Opponent Count", static_cast<int>(staticSelections.size()));
@@ -484,17 +850,60 @@ TrainingSetupSnapshot RocketForge::MakeTrainingSetupSnapshot(const TrainingStage
 	AddParameter(snapshot, "Skill Test", "Target Confidence", config.skillTracker.targetConfidence);
 	AddParameter(snapshot, "Skill Test", "Reference Games", config.skillTracker.referenceGamesPerOpponent);
 	AddParameter(snapshot, "Skill Test", "Reference Calibration Games", config.skillTracker.referenceCalibrationGames);
-	AddParameter(snapshot, "Skill Test", "Rating Drift Per 100M", config.skillTracker.ratingDriftSigmaPer100MTimesteps);
+
+	AddParameter(snapshot, "Skill Test", "MMR Drift Per 100M", config.skillTracker.ratingDriftSigmaPer100MTimesteps);
 	AddParameter(snapshot, "Skill Test", "Anchor Retire Win Prob", config.skillTracker.anchorRetireExpectedWinProb);
 
-	AddParameter(snapshot, "Normalization", "Standardize Obs", config.standardizeObs);
-	AddParameter(snapshot, "Normalization", "Standardize Returns", config.standardizeReturns);
-	AddParameter(snapshot, "Normalization", "Min Obs STD", config.minObsSTD);
-	AddParameter(snapshot, "Normalization", "Max Obs Mean Range", config.maxObsMeanRange);
-	AddParameter(snapshot, "Normalization", "Max Obs Samples", config.maxObsSamples);
-	AddParameter(snapshot, "Normalization", "Max Return Samples", config.maxReturnSamples);
+	AddParameter(snapshot, "Normalization", "Standardize Obs", config.obsStandardization.enabled);
+	AddParameter(snapshot, "Normalization", "Standardize Returns", config.advantages.standardizeReturns);
+	AddParameter(snapshot, "Normalization", "Min Obs STD", config.obsStandardization.minStd);
+	AddParameter(snapshot, "Normalization", "Max Obs Mean Range", config.obsStandardization.maxMeanRange);
+	AddParameter(snapshot, "Normalization", "Max Obs Samples", config.obsStandardization.maxSamples);
+	AddParameter(snapshot, "Normalization", "Max Return Samples", config.advantages.maxReturnSamples);
 
 	return snapshot;
+}
+
+std::vector<std::string> RocketForge::RestorePpoHeadDefaults(TrainingStage& stage, const TrainingSetupSnapshot& saved) {
+	if (stage.learnerConfig.Algorithm() != LearnerAlgorithm::PPO)
+		return {};
+
+	// A head the snapshot doesn't list as on was off, because older snapshots omit disabled heads.
+	const auto savedOn = [&](const char* name) {
+		return std::ranges::any_of(saved.hyperparameters, [&](const auto& setting) {
+			return setting.group == "Training" && setting.name == name && setting.value == "true";
+		});
+	};
+
+	CriticConfig& critic = stage.learnerConfig.critic;
+	auto& ppo = stage.learnerConfig.PPO();
+	std::vector<std::string> dropped;
+
+	const char* const hlGauss = "HL-Gauss";
+	const char* const reachability = "Reachability";
+	const char* const goalCritic = "Goal Critic";
+
+	const auto dropUnlessSaved = [&](const char* name, auto& head) {
+		if (savedOn(name) || !head)
+			return;
+
+		head.reset();
+		dropped.push_back(name);
+	};
+
+	dropUnlessSaved(hlGauss, critic.useHlGauss);
+	dropUnlessSaved(reachability, ppo.useReachability);
+	dropUnlessSaved(goalCritic, ppo.useGoalCritic);
+
+	stage.ApplyParameterOverrides();
+
+	// An override can turn a dropped head back on.
+	std::erase_if(dropped, [&](const std::string& name) {
+		return (name == hlGauss && critic.useHlGauss) || (name == reachability && ppo.useReachability) ||
+			(name == goalCritic && ppo.useGoalCritic);
+	});
+
+	return dropped;
 }
 
 std::optional<TrainingSetupSnapshot> RocketForge::LoadTrainingSetupSnapshot(const std::filesystem::path& path, std::string* error)
@@ -527,15 +936,15 @@ std::optional<TrainingSetupSnapshot> RocketForge::LoadTrainingSetupSnapshot(cons
 		}
 
 		TrainingSetupSnapshot snapshot = {};
-		const std::vector<std::string> loadErrors = GGL::JsonLoad(j, snapshot);
-		if (HasEngineFieldError(loadErrors))
+		const std::vector<RocketForge::JsonError> loadErrors = RocketForge::JsonLoad(j, snapshot);
+		if (HasEngineFieldError(loadErrors) || HasArchitectureFieldError(loadErrors))
 		{
 			if (error)
-			{
-				*error = "Invalid simulator field in " + path.string() + ":";
-				for (const std::string& loadError : loadErrors)
-					*error += "\n" + loadError;
-			}
+				*error = DescribeLoadErrors(
+					HasEngineFieldError(loadErrors) ? "Invalid simulator field in " : "Invalid architecture field in ",
+					path,
+					loadErrors
+				);
 			return std::nullopt;
 		}
 
@@ -545,6 +954,17 @@ std::optional<TrainingSetupSnapshot> RocketForge::LoadTrainingSetupSnapshot(cons
 			(snapshot.agentSetup->obsBuilderName.empty() || snapshot.agentSetup->actionParserName.empty()))
 		{
 			snapshot.agentSetup.reset();
+		}
+
+		const bool hasAgentSetupError = std::ranges::any_of(loadErrors, [](const RocketForge::JsonError& loadError) {
+			return loadError.path.starts_with("agent_setup");
+		});
+
+		// Its default would stand in for the unreadable value, and the model would train or play with a setup it never had.
+		if (snapshot.agentSetup && hasAgentSetupError) {
+			if (error)
+				*error = DescribeLoadErrors("Invalid agent setup field in ", path, loadErrors);
+			return std::nullopt;
 		}
 
 		return snapshot;
@@ -575,68 +995,26 @@ AgentSetupSnapshot RocketForge::ResolveSavedAgentSetup(const std::optional<Train
 	if (saved && saved->agentSetup)
 		return *saved->agentSetup;
 
+	// A model saved without an agent setup predates behaviour versions.
+	current.behaviorVersion = RocketForge::FIRST_BEHAVIOR_VERSION;
 	current.trainingEngineVersion = 0;
 	current.ballPredictionEngineVersion = 0;
 	ResolveAgentSimulation(current, saved ? saved->engineVersion : 0);
 	return current;
 }
 
+AgentSetupSnapshot RocketForge::ResolvePlayingAgentSetup(const std::optional<TrainingSetupSnapshot>& saved, AgentSetupSnapshot current) {
+	AgentSetupSnapshot setup = ResolveSavedAgentSetup(saved, std::move(current));
+
+	if (saved) {
+		for (const TrainingSetupParameter& parameter : saved->hyperparameters)
+			ApplyTrainedTiming(setup, parameter.group, parameter.name, parameter.value);
+	}
+
+	return setup;
+}
+
 TrainingSetupSnapshot RocketForgeTraining::CaptureTrainingSetupSnapshot(const TrainingStage* stage)
 {
 	return RocketForge::MakeTrainingSetupSnapshot(stage);
-}
-
-std::optional<TrainingSetupSnapshot> RocketForgeTraining::LoadTrainingSetupSnapshot(
-	const TrainingStage* stage,
-	const std::string& versionId)
-{
-	if (!stage || versionId.empty())
-		return std::nullopt;
-
-	const std::filesystem::path agentModelsFolder = ResolveAgentModelsFolder(stage->agent.get());
-	BuildStorage probe(agentModelsFolder, GGL::DEFAULT_BUILD_NAME);
-	std::vector<BuildSummary> builds = probe.ListBuilds();
-	if (builds.empty())
-		builds.push_back({ GGL::DEFAULT_BUILD_NAME, GGL::DEFAULT_BUILD_NAME, {}, {}, true });
-
-	for (const BuildSummary& build : builds) {
-		if (!stage->learnerConfig.runtime.buildName.empty() && build.buildName != stage->learnerConfig.runtime.buildName)
-			continue;
-
-		BuildStorage buildStorage(agentModelsFolder, build.buildName);
-		std::optional<TrainingSegmentMetadata> segment = buildStorage.LoadSegmentById(versionId);
-		if (!segment.has_value() || segment->stageName != stage->GetStageName())
-			continue;
-
-		return RocketForge::LoadTrainingSetupSnapshot(
-			buildStorage.SegmentRoot(segment->folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME);
-	}
-
-	return std::nullopt;
-}
-
-bool RocketForgeTraining::HasTrainingSetupSnapshot(const TrainingStage* stage, const std::string& versionId)
-{
-	if (!stage || versionId.empty())
-		return false;
-
-	const std::filesystem::path agentModelsFolder = ResolveAgentModelsFolder(stage->agent.get());
-	BuildStorage probe(agentModelsFolder, GGL::DEFAULT_BUILD_NAME);
-	std::vector<BuildSummary> builds = probe.ListBuilds();
-	if (builds.empty())
-		builds.push_back({ GGL::DEFAULT_BUILD_NAME, GGL::DEFAULT_BUILD_NAME, {}, {}, true });
-
-	for (const BuildSummary& build : builds) {
-		if (!stage->learnerConfig.runtime.buildName.empty() && build.buildName != stage->learnerConfig.runtime.buildName)
-			continue;
-
-		BuildStorage buildStorage(agentModelsFolder, build.buildName);
-		std::optional<TrainingSegmentMetadata> segment = buildStorage.LoadSegmentById(versionId);
-		if (!segment.has_value() || segment->stageName != stage->GetStageName())
-			continue;
-
-		return std::filesystem::exists(buildStorage.SegmentRoot(segment->folderName) / RocketForge::TrainingSetupSnapshot::FILE_NAME);
-	}
-
-	return false;
 }

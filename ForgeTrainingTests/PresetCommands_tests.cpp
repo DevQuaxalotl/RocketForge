@@ -7,12 +7,13 @@
 #include "Commands/Commands.h"
 #include "Settings/ForgeSettings.h"
 #include "Storage/BuildStorage.h"
+#include "Storage/SettingsFileLock.h"
 #include "Storage/TrainingBuildLock.h"
 #include "TestSupport.h"
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/AgentRegistry.h>
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <filesystem>
 #include <fstream>
@@ -42,7 +43,7 @@ namespace {
 			fs::create_directories(modelsRoot);
 
 			const fs::path models = modelsRoot;
-			AgentRegistry::Register(PRESET_AGENT, [models] {
+			AgentRegistry::RegisterOrReplace(PRESET_AGENT, [models] {
 				std::unique_ptr<Agent> agent = std::make_unique<Agent>();
 				agent->agentName = PRESET_AGENT;
 				agent->modelPath = models;
@@ -52,7 +53,7 @@ namespace {
 			BuildStorage(modelsRoot, PRESET_BUILD).EnsureBuildExists();
 		}
 
-		void Save(const ForgeSettings& settings) const { EXPECT_TRUE(GGL::JsonSaveToFile(settings, settingsPath)); }
+		void Save(const ForgeSettings& settings) const { EXPECT_TRUE(RocketForge::JsonSaveToFile(settings, settingsPath)); }
 
 		ForgeSettings Load() const
 		{
@@ -310,6 +311,16 @@ TEST(ResetProgress, RefusesWhileTheBuildIsLocked)
 	EXPECT_EQ(agent.Text(), before);
 }
 
+TEST(ResetProgress, RefusesWhileARunOfAnotherBuildUsesThePreset) {
+	const PresetAgent agent;
+	agent.Save(MakeQueue({"v1.00"}));
+	const std::string before = agent.Text();
+
+	const SettingsFileLock run(agent.settingsPath);
+	EXPECT_THROW(RunReset(agent.Arguments({"--yes"})), std::runtime_error);
+	EXPECT_EQ(agent.Text(), before);
+}
+
 TEST(ParamTestCommand, BenchmarkSetupOnAQueueIsAUsageError)
 {
 	const PresetAgent agent;
@@ -343,7 +354,7 @@ namespace {
 			segment.folderName = storage.MakeSegmentFolderName(segmentId, PRESET_STAGE);
 			storage.SaveSegment(segment);
 
-			fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
+			RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / std::to_string(timesteps));
 		}
 	}
 }
@@ -399,7 +410,7 @@ TEST(ParamTestCommand, StartSegmentAloneIsNotAFinishedArm)
 	segment.stageName = PRESET_STAGE;
 	segment.folderName = storage.MakeSegmentFolderName(segment.segmentId, PRESET_STAGE);
 	storage.SaveSegment(segment);
-	fs::create_directories(storage.SegmentCheckpointsRoot(segment.folderName) / "50");
+	RocketForgeTests::MakeCheckpointFolder(storage.SegmentCheckpointsRoot(segment.folderName) / "50");
 
 	const fs::path benchmarkPath = agent.root / "benchmark.json";
 

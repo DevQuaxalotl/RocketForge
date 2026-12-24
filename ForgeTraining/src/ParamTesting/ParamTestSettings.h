@@ -1,10 +1,11 @@
 #pragma once
 
 #include "TrainingSetup/TrainingParameterOverride.h"
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,21 +32,21 @@ namespace RocketForgeTraining {
 		std::string sourceSegmentId;
 
 		/** Serializes all fields to/from JSON via the shared JsonArchive. */
-		void Serialize(GGL::JsonArchive& ar);
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
 
 	/** One stage of the chain every arm trains through. */
 	struct ParamTestChainStage {
 		std::string stageName;
 		uint64_t    targetTotalTimesteps = 0;
-		bool        warmStartPolicy = true;
-		int         warmStartIterations = 20;
+		std::optional<bool> warmStartPolicy;
+		std::optional<int> warmStartIterations;
 		bool        staticOpponentsEnabled = false;
 		std::string notes;
 		std::vector<StageParameterOverride> parameterOverrides;
 
 		/** Loading records an error for each StageSettings key that the chain expansion sets itself. */
-		void Serialize(GGL::JsonArchive& ar);
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
 
 	/** One arm: the whole chain on its own branch with its own overrides. */
@@ -61,7 +62,7 @@ namespace RocketForgeTraining {
 		bool skipped = false;
 
 		/** Serializes all fields to/from JSON via the shared JsonArchive. */
-		void Serialize(GGL::JsonArchive& ar);
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
 
 	/** A shared stage chain trained once per arm. */
@@ -71,7 +72,7 @@ namespace RocketForgeTraining {
 		std::vector<ParamTestArm> arms;
 
 		/** Serializes all fields to/from JSON via the shared JsonArchive. */
-		void Serialize(GGL::JsonArchive& ar);
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
 
 	/** Where an expanded queue entry came from. */

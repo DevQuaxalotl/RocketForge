@@ -59,8 +59,9 @@ try {
         Write-Host "`n==> Configuring forge preset..." -ForegroundColor Cyan
         Invoke-VsCmd "cmake --preset forge"
 
-        Write-Host "`n==> Building ForgeGUI + ForgeConsoleTrainer..." -ForegroundColor Cyan
-        Invoke-VsCmd "cmake --build --preset build-gui"
+        $jobs = Get-BuildParallelism
+        Write-Host "`n==> Building ForgeGUI + ForgeConsoleTrainer with $jobs parallel jobs, sized to free memory..." -ForegroundColor Cyan
+        Invoke-VsCmd "cmake --build --preset build-gui --parallel $jobs"
     } finally {
         Pop-Location
     }

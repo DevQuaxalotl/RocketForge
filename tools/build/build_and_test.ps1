@@ -9,6 +9,8 @@
 #   powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -BuildGui                # also build ForgeGUI and its ForgeConsoleTrainer
 #   powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -BuildGui -SkipConfig    # build GUI + skip the configure
 #   powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -Filter GAE              # run only tests whose name contains "GAE"
+#   powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -Shards 1                 # run the tests in one process (default: 4 parallel shards, or one process with -Filter)
+#   powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -All                      # also run the slow suites, which a default run skips; do this before a commit
 #   powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -CTest                   # run through CTest (per-test process + timeout; slower, catches hangs)
 #   powershell -ExecutionPolicy Bypass -File .\tools\build\build_and_test.ps1 -CTest -Filter "^GAE\."  # with -CTest, -Filter is a CTest regex (-R)
 
@@ -16,7 +18,9 @@ param(
     [switch]$SkipConfig,
     [switch]$BuildGui,
     [string]$Filter = "",
-    [switch]$CTest
+    [switch]$CTest,
+    [int]$Shards = 0,
+    [switch]$All
 )
 
 Set-StrictMode -Version Latest
@@ -42,6 +46,85 @@ function Write-EnginesLine {
     if (Test-Path $enginesFile) { Write-Host (Get-Content $enginesFile -TotalCount 1) -ForegroundColor Cyan }
 }
 
+function Test-GTestFilter {
+    param([string]$Executable, [string]$Pattern)
+    $selected = & $Executable --gtest_list_tests "--gtest_filter=$Pattern" | Where-Object { $_ -match '^\s{2}\S' }
+    if ($LASTEXITCODE -ne 0) { throw "Listing tests in $Executable failed (exit $LASTEXITCODE)" }
+    return [bool]$selected
+}
+
+# Suites that take a large share of the run and only matter when the learner's numbers or the param-test code change.
+# A default run skips them; -All runs them.
+$slowSuites = @("GoldenUpdate", "ParamTestRun")
+
+# Splits the suites into contiguous blocks with about the same number of tests, and returns one gtest filter per block.
+# Contiguous blocks keep each shard in the single-process order, which some CUDA tests depend on:
+# gtest's own round-robin sharding put RecentPolicyEnsemble right before GroupStepGraph, and RecapturesReuseTheirMemory failed.
+function Get-ShardFilters {
+    param([string]$Executable, [int]$ShardCount)
+
+    $suites = @()
+    foreach ($line in (& $Executable --gtest_list_tests)) {
+        if ($line -match '^(\S+)\.(\s+#.*)?$') {
+            $suites += [pscustomobject]@{ Name = $Matches[1]; Tests = 0 }
+        } elseif ($line -match '^\s{2}\S') {
+            $suites[-1].Tests++
+        }
+    }
+
+    if (-not $All) { $suites = @($suites | Where-Object { $slowSuites -notcontains $_.Name }) }
+
+    $totalTests = ($suites | Measure-Object Tests -Sum).Sum
+    $names = @(1..$ShardCount | ForEach-Object { New-Object System.Collections.Generic.List[string] })
+    $shardIndex = 0
+    $testsBefore = 0
+    foreach ($suite in $suites) {
+        $shardEnd = $totalTests * ($shardIndex + 1) / $ShardCount
+        if ($testsBefore -ge $shardEnd -and $shardIndex -lt $ShardCount - 1) { $shardIndex++ }
+
+        $names[$shardIndex].Add("$($suite.Name).*")
+        $testsBefore += $suite.Tests
+    }
+
+    return $names | Where-Object { $_.Count -gt 0 } | ForEach-Object { $_ -join ":" }
+}
+
+# Runs the test exe as parallel shards, one log per shard, and returns the worst exit code.
+# A failing shard's log is printed so the failure and its context are visible.
+function Invoke-ShardedTests {
+    param([string]$Executable, [string[]]$Arguments, [int]$ShardCount)
+
+    $logDir = Join-Path $buildDir "test_shards"
+    New-Item -ItemType Directory -Force $logDir | Out-Null
+
+    $filters = @(Get-ShardFilters $Executable $ShardCount)
+    $shards = foreach ($index in 0..($filters.Count - 1)) {
+        $log = Join-Path $logDir "shard$index.log"
+        $shardArguments = ($Arguments + "--gtest_filter=$($filters[$index])") -join " "
+
+        $process = Start-Process $Executable -ArgumentList $shardArguments -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+        $null = $process.Handle
+        [pscustomobject]@{ Index = $index; Process = $process; Log = $log }
+    }
+
+    $worstExitCode = 0
+    foreach ($shard in $shards) {
+        $shard.Process.WaitForExit()
+        $exitCode = $shard.Process.ExitCode
+        $summary = Get-Content $shard.Log | Where-Object { $_ -match '^\[  (PASSED|SKIPPED|FAILED)\s+\]' }
+        Write-Host "Shard $($shard.Index + 1)/$($shards.Count): exit $exitCode"
+        $summary | ForEach-Object { Write-Host "  $_" }
+
+        if ($exitCode -ne 0) {
+            Write-Host "`n--- Shard $($shard.Index + 1) log ---" -ForegroundColor Yellow
+            Get-Content $shard.Log, "$($shard.Log).err" | Write-Host
+            $worstExitCode = $exitCode
+        }
+    }
+
+    return $worstExitCode
+}
+
 Push-Location $repoRoot
 try {
     if (-not $SkipConfig) {
@@ -53,8 +136,9 @@ try {
 
     # --- Tests build ---
 
-    Write-Host "`n==> Building ForgeTrainingTests..." -ForegroundColor Cyan
-    Invoke-VsCmd "cmake --build --preset build-tests --target ForgeTrainingTests"
+    $jobs = Get-BuildParallelism
+    Write-Host "`n==> Building ForgeTrainingTests with $jobs parallel jobs, sized to free memory..." -ForegroundColor Cyan
+    Invoke-VsCmd "cmake --build --preset build-tests --target ForgeTrainingTests --parallel $jobs"
     if ($LASTEXITCODE -ne 0) { Write-Error "Build (ForgeTrainingTests) failed (exit $LASTEXITCODE)"; exit $LASTEXITCODE }
 
     $testExe = Join-Path $buildDir "ForgeTrainingTests.exe"
@@ -74,18 +158,37 @@ try {
         # Plain text matches as a substring of Suite.Test; text with gtest pattern syntax (*, ?, :, or a leading -) passes through as a gtest filter.
         $gtestFilter = if (-not $Filter) { "" } elseif ($Filter -match '[\*\?:]|^-') { $Filter } else { "*$Filter*" }
 
+        $runMain = $true
+        $runBoundary = $true
         $gtestArgs = @("--gtest_brief=1")
         if ($gtestFilter) {
-            $selected = & $testExe --gtest_list_tests "--gtest_filter=$gtestFilter" | Where-Object { $_ -match '^\s{2}\S' }
-            if (-not $selected) {
+            $runMain = Test-GTestFilter $testExe $gtestFilter
+            $runBoundary = Test-GTestFilter (Join-Path $buildDir "ForgePythonBoundaryTests.exe") $gtestFilter
+            if (-not ($runMain -or $runBoundary)) {
                 Write-Error "Filter '$Filter' matched no tests."
                 exit 1
             }
-
             $gtestArgs += "--gtest_filter=$gtestFilter"
+        } elseif (-not $All) {
+            $gtestArgs += "--gtest_filter=-" + (($slowSuites | ForEach-Object { "$_.*" }) -join ":")
         }
 
-        & $testExe @gtestArgs
+        if ($runMain) {
+            # Four shards run the suite in about a third of the single-process time; a filtered run is short enough for one.
+            $shardCount = if ($gtestFilter) { 1 } elseif ($Shards -gt 0) { $Shards } else { [math]::Min(4, [Environment]::ProcessorCount) }
+            if ($shardCount -gt 1) {
+                Write-Host "Running $shardCount shards in parallel$(if (-not $All) { ', without the slow suites (-All runs them)' })..."
+                $shardExitCode = Invoke-ShardedTests $testExe @($gtestArgs | Where-Object { $_ -notlike "--gtest_filter=*" }) $shardCount
+                if ($shardExitCode -ne 0) { exit $shardExitCode }
+            } else {
+                & $testExe @gtestArgs
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+        }
+        if ($runBoundary) {
+            # CTest supplies the isolated SDK and viewer environment for the adapter process.
+            Invoke-VsCmd 'ctest --preset tests -R "^PythonBoundary$"'
+        }
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -109,10 +212,9 @@ try {
             }
         }
 
-        # ForgeConsoleTrainer shares the GigaLearn DLL rebuilt here,
-        # so a stale exe can pass old struct layouts across the DLL boundary and crash at runtime.
-        Write-Host "`n==> Building ForgeGUI + ForgeConsoleTrainer..." -ForegroundColor Cyan
-        Invoke-VsCmd "cmake --build --preset build-gui --target ForgeGUI ForgeConsoleTrainer"
+        $jobs = Get-BuildParallelism
+        Write-Host "`n==> Building ForgeGUI + ForgeConsoleTrainer with $jobs parallel jobs, sized to free memory..." -ForegroundColor Cyan
+        Invoke-VsCmd "cmake --build --preset build-gui --target ForgeGUI ForgeConsoleTrainer --parallel $jobs"
         if ($LASTEXITCODE -ne 0) { Write-Error "Build (ForgeGUI + ForgeConsoleTrainer) failed (exit $LASTEXITCODE)"; exit $LASTEXITCODE }
 
         Write-Host "`n==> ForgeGUI + ForgeConsoleTrainer build succeeded." -ForegroundColor Green

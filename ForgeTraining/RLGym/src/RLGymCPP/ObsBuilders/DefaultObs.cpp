@@ -1,6 +1,36 @@
 #include "DefaultObs.h"
 #include "../Gamestates/StateUtil.h"
 
+#include <iterator>
+
+namespace {
+	const char* GameModeName(RocketSim::GameMode mode) {
+		const size_t index = static_cast<size_t>(mode);
+		if (index < std::size(RocketSim::GAMEMODE_STRS))
+			return RocketSim::GAMEMODE_STRS[index];
+
+		return "unknown";
+	}
+}
+
+void RLGC::DefaultObs::AddBoostPads(FList& obs, const GameState& state, bool inv) {
+	const std::vector<bool>& pads = state.GetBoostPads(inv);
+
+	if (state.GetBoostLocationAmount() != CommonValues::BOOST_LOCATIONS_AMOUNT) {
+		RG_ERR_CLOSE(
+			"DefaultObs requires the " << CommonValues::BOOST_LOCATIONS_AMOUNT << " Soccar boost pads, which gamemode "
+									   << GameModeName(state.gameMode) << " does not have (" << state.GetBoostLocationAmount() << " pads)"
+		);
+	}
+
+	if (pads.size() != CommonValues::BOOST_LOCATIONS_AMOUNT) {
+		RG_ERR_CLOSE("DefaultObs expected " << CommonValues::BOOST_LOCATIONS_AMOUNT << " boost pads, got " << pads.size());
+	}
+
+	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
+		obs += static_cast<float>(pads[i]);
+}
+
 void RLGC::DefaultObs::AddPlayerToObs(FList& obs, const Player& player, bool inv) {
 	auto phys = InvertPhys(player, inv);
 
@@ -41,7 +71,6 @@ void RLGC::DefaultObs::FillObs(const Player& player, const GameState& state, FLi
 	bool inv = player.team == Team::ORANGE;
 
 	auto ball = InvertPhys(state.ball, inv);
-	auto& pads = state.GetBoostPads(inv);
 
 	result += ball.pos * posCoef;
 	result += ball.vel * velCoef;
@@ -50,8 +79,7 @@ void RLGC::DefaultObs::FillObs(const Player& player, const GameState& state, FLi
 	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
 		result += player.prevAction[i];
 
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
-		result += (float)pads[i];
+	AddBoostPads(result, state, inv);
 
 	AddPlayerToObs(result, player, inv);
 

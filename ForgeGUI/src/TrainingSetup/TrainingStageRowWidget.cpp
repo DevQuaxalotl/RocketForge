@@ -1,21 +1,28 @@
 #include "TrainingStageRowWidget.h"
 #include "TimestepSpinBox.h"
+#include "TrainOnGroup.h"
+#include "TransferTargetHint.h"
 #include "FormatUtils.h"
 #include "ThemeUtils.h"
 #include "WheelEventFilter.h"
+#include "Widgets/ElidedLabel.h"
 
 #include <StageRegistry.h>
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 #include <ForgeTraining.h>
 #include <TrainingStage.h>
 #include <TrainingSetup/VersionManagement.h>
 #include <StageQueue/StageQueueRunner.h>
-#include <GigaLearnCPP/SegmentVersioning.h>
+#include <TrainingSetup/SegmentVersioning.h>
 
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QColor>
+#include <QEvent>
+#include <QFontMetrics>
 #include <QComboBox>
+#include <AgentModelPaths.h>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -37,6 +44,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 
 using namespace RocketForgeTraining;
@@ -45,26 +53,35 @@ namespace
 {
 	constexpr int SegmentStageRole = Qt::UserRole + 1;
 	constexpr int SegmentBranchRole = Qt::UserRole + 2;
+
+	// True on the stage list's entry for a saved stage that isn't registered.
+	constexpr int UnknownStageRole = Qt::UserRole + 3;
+
 	constexpr const char* AllStagesLabel = "All Stages";
 	constexpr int RowActionButtonSize = 24;
 	constexpr int TargetStepButtonSize = 24;
 	constexpr int TargetStepButtonGap = 2;
 	constexpr int TargetSpinExtraWidth = 50;
 	constexpr int StageNameComboMinWidth = 190;
+	constexpr int CrowdedStageNameComboMinWidth = 110;
 	constexpr const char* CurrentTimestepsWidthProbe = "Cur: 999.9M";
 	constexpr const char* EtaWidthProbe = "ETA: ~99m 59s";
 	constexpr const char* VersionWidthProbe = "Will continue: v999.99";
-	constexpr int LiveProgressColumnPad = 22;
+	constexpr int LiveProgressColumnPad = 12;
 	constexpr int VersionColumnPad = 38;
+	constexpr int TeacherSummaryGap = 12;
 
-	QString SegmentDisplayLabel(const GGL::SegmentVersionSummary& segment)
-	{
+	QString SegmentDisplayLabel(const RocketForge::SegmentVersionSummary& segment) {
 		QString label = QString::fromStdString(segment.id);
 		if (segment.latestTimesteps > 0)
 			label += QString(" - %1").arg(ForgeGUI::FormatTimesteps(segment.latestTimesteps));
 		if (!segment.stageName.empty())
 			label += QString(" - %1").arg(QString::fromStdString(segment.stageName));
 		return label;
+	}
+
+	bool SegmentExists(const QString& agentName, const QString& buildName, const QString& segmentId) {
+		return InspectSegmentFromDisk(agentName.toStdString(), buildName.toStdString(), segmentId.toStdString()).segmentExists;
 	}
 
 	QString NormalizeBranchName(const QString& branchName)
@@ -114,11 +131,16 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 
 	// ── Header ──────────────────────────────
 	auto* headerWidget = new QWidget(this);
-	auto* headerLayout = new QHBoxLayout(headerWidget);
-	headerLayout->setContentsMargins(4, 4, 4, 4);
+	auto* headerColumn = new QVBoxLayout(headerWidget);
+	headerColumn->setContentsMargins(4, 4, 4, 4);
+	headerColumn->setSpacing(2);
+	auto* headerLayout = new QHBoxLayout();
+	headerLayout->setContentsMargins(0, 0, 0, 0);
 	headerLayout->setSpacing(6);
+	headerColumn->addLayout(headerLayout);
 
 	BuildHeader(headerLayout);
+	BuildTransferInfoRow(headerColumn);
 	rootLayout->addWidget(headerWidget);
 
 	// ── Body (collapsed by default) ─────────
@@ -128,10 +150,24 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 
 	// ── Connect all change signals ───────────
 	// Header widgets
+	// Connected before OnAnyChanged so listeners of `changed` already see what the stage sets.
+	connect(
+		m_stageNameCombo,
+		QOverload<int>::of(&QComboBox::currentIndexChanged),
+		this,
+		&TrainingStageRowWidget::ResolveStaticOpponentsCheck
+	);
+	connect(m_stageNameCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &TrainingStageRowWidget::ResolveWarmStart);
+	connect(m_stageNameCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+		m_trainOnGroup->SetStage(m_agentName, m_stageNameCombo->currentText());
+	});
 	connect(m_stageNameCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
 	        this, &TrainingStageRowWidget::OnAnyChanged);
+	connect(m_trainOnGroup, &TrainOnGroup::OverridesChanged, this, &TrainingStageRowWidget::UpdateOverridesTag);
+	connect(m_trainOnGroup, &TrainOnGroup::OverridesChanged, this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_targetSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
 	        this, &TrainingStageRowWidget::OnAnyChanged);
+	connect(m_targetSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { UpdateTransferHint(); });
 
 	// A target edited after a run is what the user now wants, so a progress reset keeps it.
 	connect(m_targetSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
@@ -143,6 +179,7 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 	connect(m_bootstrapNewRadio,      &QRadioButton::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_bootstrapLatestRadio,   &QRadioButton::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_bootstrapLoadRadio,     &QRadioButton::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
+	connect(m_bootstrapContinueRadio, &QRadioButton::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_sourceStageCombo,  QOverload<int>::of(&QComboBox::currentIndexChanged),
 	        this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_sourceVersionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -170,11 +207,25 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 	connect(m_versionNotesEdit, &QTextEdit::textChanged,
 	        this, [this]() { m_notesDebounceTimer->start(); });
 
-	// Misc
+	// Connected before OnAnyChanged so a listener of `changed` already sees the warm start as set by hand.
+	connect(m_warmStartCheck, &QCheckBox::toggled, this, [this] {
+		if (!m_showingWarmStart)
+			m_warmStartCheckSetByHand = true;
+	});
+	connect(m_warmStartIterSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this] {
+		if (!m_showingWarmStart)
+			m_warmStartIterationsSetByHand = true;
+	});
 	connect(m_warmStartCheck,      &QCheckBox::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_warmStartIterSpin, QOverload<int>::of(&QSpinBox::valueChanged),
 	        this, &TrainingStageRowWidget::OnAnyChanged);
 	connect(m_keepRunIdCheck,        &QCheckBox::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
+
+	// Connected before OnAnyChanged so a listener of `changed` already sees the box as set by hand.
+	connect(m_staticOpponentsCheck, &QCheckBox::toggled, this, [this](bool) {
+		if (!m_resolvingStaticOpponents)
+			m_staticOpponentsSetByHand = true;
+	});
 	connect(m_staticOpponentsCheck,  &QCheckBox::toggled, this, &TrainingStageRowWidget::OnAnyChanged);
 
 	connect(m_startsNewChainCheck, &QCheckBox::toggled, this, [this](bool checked) {
@@ -210,8 +261,21 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 		UpdateBranchControls();
 	};
 	connect(m_bootstrapNewRadio,      &QRadioButton::toggled, this, updateBootstrapSubWidgets);
+	connect(m_bootstrapContinueRadio, &QRadioButton::toggled, this, updateBootstrapSubWidgets);
 	connect(m_bootstrapLatestRadio,   &QRadioButton::toggled, this, updateBootstrapSubWidgets);
 	connect(m_bootstrapLoadRadio,     &QRadioButton::toggled, this, updateBootstrapSubWidgets);
+
+	// A revision increment on a continued transfer would branch a new segment and restart the teacher's fade.
+	auto matchTransferRevisionToStart = [this](bool checked) {
+		if (!checked || !m_isTransfer || m_emittingChange)
+			return;
+
+		QRadioButton* revision = m_bootstrapNewRadio->isChecked() ? m_versionMinorRadio : m_versionNoneRadio;
+		revision->setChecked(true);
+	};
+	connect(m_bootstrapNewRadio, &QRadioButton::toggled, this, matchTransferRevisionToStart);
+	connect(m_bootstrapLatestRadio, &QRadioButton::toggled, this, matchTransferRevisionToStart);
+	connect(m_bootstrapContinueRadio, &QRadioButton::toggled, this, matchTransferRevisionToStart);
 
 	// Segment combo refresh: source stage combo is only a filter for LoadFromExisting mode.
 	connect(m_sourceStageCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -255,6 +319,7 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 	// Version label: update whenever anything that affects the displayed version changes
 	auto refreshVersionLabel = [this]() { UpdateVersionLabel(); };
 	connect(m_bootstrapNewRadio,      &QRadioButton::toggled, this, refreshVersionLabel);
+	connect(m_bootstrapContinueRadio, &QRadioButton::toggled, this, refreshVersionLabel);
 	connect(m_bootstrapLatestRadio,   &QRadioButton::toggled, this, refreshVersionLabel);
 	connect(m_bootstrapLoadRadio,     &QRadioButton::toggled, this, refreshVersionLabel);
 	connect(m_sourceStageCombo,       QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -274,10 +339,13 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 
 	// Populate stage list
 	RefreshAvailableStages();
+	m_trainOnGroup->SetStage(m_agentName, m_stageNameCombo->currentText());
+	UpdateOverridesTag();
 
 	// Apply initial visibility for bootstrap sub-widgets
 	updateBootstrapSubWidgets();
 	UpdateBootstrapVisibility();
+	UpdateKindVisibility();
 
 	// Set initial version label text
 	UpdateVersionLabel();
@@ -308,22 +376,40 @@ TrainingStageRowWidget::TrainingStageRowWidget(QWidget* parent)
 
 void TrainingStageRowWidget::BuildHeader(QHBoxLayout* layout)
 {
+	m_transferBadge = new QLabel("TRANSFER", this);
+	m_transferBadge->setObjectName("transferBadge");
+	m_transferBadge->setToolTip("Distills a teacher into this agent, then hands control to the student");
+	layout->addWidget(m_transferBadge);
+
 	m_stagePrefixLabel = new QLabel("Segment 1:", this);
 	layout->addWidget(m_stagePrefixLabel);
 
 	m_stageNameCombo = new QComboBox(this);
 	m_stageNameCombo->setMinimumWidth(StageNameComboMinWidth);
-	m_stageNameCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+
+	// It asks only for its minimum and takes what's left over, so the labels beside it aren't shortened while it has room to spare.
+	m_stageNameCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+
+	// Its height follows the row's, so it lines up with the overrides tag and the target.
+	m_stageNameCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 	layout->addWidget(m_stageNameCombo);
+
+	m_overridesTag = new ElidedLabel(this);
+	m_overridesTag->setObjectName("overridesTag");
+	m_overridesTag->setAlignment(Qt::AlignCenter);
+	layout->addWidget(m_overridesTag);
 
 	layout->addWidget(new QLabel("→", this));
 
 	m_targetSpin = new TimestepSpinBox(this);
 	m_targetSpin->setObjectName("targetTimestepsSpin");
-	m_targetSpin->setRange(1.0, 1e7);        // 1M to 10 trillion timesteps (stored in millions)
-	m_targetSpin->setDecimals(2);
-	// Size for the widest expected text ("999.99M") + spin arrows + frame
-	m_targetSpin->setMinimumWidth(m_targetSpin->fontMetrics().horizontalAdvance("999.99M") + TargetStepButtonSize * 2 + TargetStepButtonGap + TargetSpinExtraWidth);
+	m_targetSpin->setRange(0.0, 1e7); // up to 10 trillion timesteps (stored in millions)
+	m_targetSpin->setDecimals(6);
+
+	// Size for the widest expected text ("999.99M", or "No limit" on a transfer row) + spin arrows + frame
+	const int targetTextWidth =
+		std::max(m_targetSpin->fontMetrics().horizontalAdvance("999.99M"), m_targetSpin->fontMetrics().horizontalAdvance("No limit"));
+	m_targetSpin->setMinimumWidth(targetTextWidth + TargetStepButtonSize * 2 + TargetStepButtonGap + TargetSpinExtraWidth);
 	m_targetSpin->setSingleStep(1.0);
 	m_targetSpin->setValue(1.0);
 	m_targetSpin->setToolTip("Target total timesteps (e.g. 500M, 1.5B)");
@@ -341,10 +427,15 @@ void TrainingStageRowWidget::BuildHeader(QHBoxLayout* layout)
 	m_etaLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
 	layout->addWidget(m_etaLabel);
 
-	m_versionLabel = new QLabel("", this);
-	m_versionLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-	m_versionLabel->setToolTip("Segment that will be created or used when this queue entry runs");
-	m_versionLabel->setFixedWidth(fontMetrics().horizontalAdvance(VersionWidthProbe) + VersionColumnPad);
+	auto* versionLabel = new ElidedLabel(this);
+	versionLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+	versionLabel->setToolTip("Segment that will be created or used when this queue entry runs");
+
+	// The segment's ID comes last.
+	versionLabel->SetElideMode(Qt::ElideMiddle);
+	versionLabel->SetPreferredWidth(fontMetrics().horizontalAdvance(VersionWidthProbe) + VersionColumnPad);
+	versionLabel->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+	m_versionLabel = versionLabel;
 	layout->addWidget(m_versionLabel);
 
 	m_expandButton = new QToolButton(this);
@@ -384,6 +475,28 @@ void TrainingStageRowWidget::BuildHeader(QHBoxLayout* layout)
 	layout->addWidget(m_deleteButton);
 }
 
+void TrainingStageRowWidget::BuildTransferInfoRow(QVBoxLayout* column) {
+	m_transferInfoRow = new QWidget(this);
+	auto* layout = new QHBoxLayout(m_transferInfoRow);
+	layout->setContentsMargins(0, 0, 0, 0);
+	layout->setSpacing(0);
+
+	m_teacherSummaryLabel = new QLabel(m_transferInfoRow);
+	m_teacherSummaryLabel->setObjectName("transferTeacherSummary");
+	m_teacherSummaryLabel->setProperty(ForgeGUI::TextRoleProperty, "muted");
+	layout->addWidget(m_teacherSummaryLabel);
+
+	m_transferHintLabel = new QLabel(m_transferInfoRow);
+	m_transferHintLabel->setObjectName("transferTargetHint");
+	m_transferHintLabel->setProperty(ForgeGUI::TextRoleProperty, "muted");
+	layout->addWidget(m_transferHintLabel);
+	layout->addStretch();
+
+	column->addWidget(m_transferInfoRow);
+	m_transferInfoRow->hide();
+	m_targetSpin->installEventFilter(this);
+}
+
 // ─────────────────────────────────────────────
 // BuildBody
 // ─────────────────────────────────────────────
@@ -393,6 +506,32 @@ void TrainingStageRowWidget::BuildBody()
 	m_bodyBox = new QGroupBox(this);
 	m_bodyBox->setObjectName("stageOptionsGroup");
 	auto* bodyLayout = new QVBoxLayout(m_bodyBox);
+
+	// ── Teacher group (transfer rows only; first in the body) ──
+	m_teacherGroup = new QGroupBox("Teacher", m_bodyBox);
+	m_teacherGroup->setObjectName("stageTeacherGroup");
+	auto* teacherGroupLayout = new QVBoxLayout(m_teacherGroup);
+	m_teacherForm = new QWidget(m_teacherGroup);
+	auto* teacherLayout = new QFormLayout(m_teacherForm);
+	teacherLayout->setContentsMargins(0, 0, 0, 0);
+	m_teacherAgent = new QComboBox(m_teacherForm);
+	for (const std::string& name : AgentRegistry::GetAvailableAgents())
+		m_teacherAgent->addItem(QString::fromStdString(name));
+	m_teacherBuild = new QComboBox(m_teacherForm);
+	m_teacherSegment = new QComboBox(m_teacherForm);
+	m_teacherBuild->setPlaceholderText(tr("No builds available"));
+	m_teacherSegment->setPlaceholderText(tr("No saved segments"));
+	teacherLayout->addRow("Teacher agent", m_teacherAgent);
+	teacherLayout->addRow("Teacher build", m_teacherBuild);
+	teacherLayout->addRow("Teacher segment", m_teacherSegment);
+	teacherGroupLayout->addWidget(m_teacherForm);
+	m_teacherForm->hide();
+	m_teacherGroup->hide();
+	bodyLayout->addWidget(m_teacherGroup);
+
+	// ── Team sizes, game mode and other overrides ──
+	m_trainOnGroup = new TrainOnGroup(m_bodyBox);
+	bodyLayout->addWidget(m_trainOnGroup);
 
 	m_startsNewChainCheck = new QCheckBox("Start fresh here", m_bodyBox);
 	m_startsNewChainCheck->setObjectName("startsNewChainCheck");
@@ -412,6 +551,7 @@ void TrainingStageRowWidget::BuildBody()
 	m_bootstrapNewRadio->setChecked(true);
 
 	bootstrapLayout->addWidget(m_bootstrapNewRadio);
+	bootstrapLayout->addWidget(m_bootstrapContinueRadio);
 	bootstrapLayout->addWidget(m_bootstrapLatestRadio);
 	m_latestSegmentLabel = new QLabel("Latest: none", m_bootstrapGroup);
 	m_latestSegmentLabel->setProperty(ForgeGUI::TextRoleProperty, "muted");
@@ -521,14 +661,14 @@ void TrainingStageRowWidget::BuildBody()
 	bodyLayout->addWidget(versionGroup);
 
 	// ── Warm start group ─────────────────────
-	auto* warmGroup = new QGroupBox("Warm Start", m_bodyBox);
-	warmGroup->setObjectName("stageWarmStartGroup");
-	auto* warmLayout = new QHBoxLayout(warmGroup);
+	m_warmStartGroup = new QGroupBox("Warm Start", m_bodyBox);
+	m_warmStartGroup->setObjectName("stageWarmStartGroup");
+	auto* warmLayout = new QHBoxLayout(m_warmStartGroup);
 
-	m_warmStartCheck = new QCheckBox("Enable warm start", warmGroup);
+	m_warmStartCheck = new QCheckBox("Enable warm start", m_warmStartGroup);
 	m_warmStartCheck->setChecked(true);
-	m_warmStartIterSpin = new QSpinBox(warmGroup);
-	m_warmStartIterSpin->setRange(1, 10000);
+	m_warmStartIterSpin = new QSpinBox(m_warmStartGroup);
+	m_warmStartIterSpin->setRange(0, 10000);
 	m_warmStartIterSpin->setValue(20);
 	m_warmStartIterSpin->setPrefix("Iterations: ");
 
@@ -536,18 +676,34 @@ void TrainingStageRowWidget::BuildBody()
 	warmLayout->addWidget(m_warmStartIterSpin);
 	warmLayout->addStretch();
 
-	bodyLayout->addWidget(warmGroup);
+	bodyLayout->addWidget(m_warmStartGroup);
 
 	// ── Misc options ─────────────────────────
-	auto* miscGroup = new QGroupBox("Run Options", m_bodyBox);
-	miscGroup->setObjectName("stageRunOptionsGroup");
-	auto* miscLayout = new QHBoxLayout(miscGroup);
-	m_keepRunIdCheck       = new QCheckBox("Keep Run ID", miscGroup);
-	m_staticOpponentsCheck = new QCheckBox("Static Opponents", miscGroup);
-	miscLayout->addWidget(m_keepRunIdCheck);
-	miscLayout->addWidget(m_staticOpponentsCheck);
-	miscLayout->addStretch();
-	bodyLayout->addWidget(miscGroup);
+	m_runOptionsGroup = new QGroupBox("Run Options", m_bodyBox);
+	m_runOptionsGroup->setObjectName("stageRunOptionsGroup");
+	auto* optionsRow = new QHBoxLayout(m_runOptionsGroup);
+	m_keepRunIdCheck = new QCheckBox("Keep Run ID", m_runOptionsGroup);
+	m_staticOpponentsCheck = new QCheckBox("Static Opponents", m_runOptionsGroup);
+
+	optionsRow->addWidget(m_keepRunIdCheck);
+	optionsRow->addWidget(m_staticOpponentsCheck);
+	optionsRow->addStretch();
+	bodyLayout->addWidget(m_runOptionsGroup);
+
+	connect(m_teacherAgent, &QComboBox::currentTextChanged, this, [this] {
+		RefreshTeacherBuilds();
+		UpdateTeacherSummary();
+		OnAnyChanged();
+	});
+	connect(m_teacherBuild, &QComboBox::currentIndexChanged, this, [this] {
+		RefreshTeacherSegments();
+		UpdateTeacherSummary();
+		OnAnyChanged();
+	});
+	connect(m_teacherSegment, &QComboBox::currentIndexChanged, this, [this] {
+		UpdateTeacherSummary();
+		OnAnyChanged();
+	});
 }
 
 // ─────────────────────────────────────────────
@@ -558,6 +714,14 @@ void TrainingStageRowWidget::OnExpandToggled()
 {
 	bool expanded = m_expandButton->isChecked();
 	m_bodyBox->setVisible(expanded);
+}
+
+void TrainingStageRowWidget::FlushPendingNotes() {
+	if (!m_notesDebounceTimer->isActive())
+		return;
+
+	m_notesDebounceTimer->stop();
+	OnAnyChanged();
 }
 
 void TrainingStageRowWidget::OnAnyChanged()
@@ -571,10 +735,82 @@ void TrainingStageRowWidget::OnAnyChanged()
 // Public setters
 // ─────────────────────────────────────────────
 
+void TrainingStageRowWidget::RefreshTeacherBuilds(const QString& savedCheckpoint)
+{
+	const QSignalBlocker blocker(m_teacherBuild);
+	m_teacherBuild->clear();
+	const auto agent = m_teacherAgent->currentText().toStdString();
+	const QFileInfo saved(savedCheckpoint);
+	const auto segmentRoot = std::filesystem::path(saved.absoluteFilePath().toStdString()).parent_path().parent_path();
+	int savedBuild = -1;
+	const auto registered = AgentRegistry::GetAvailableAgents();
+	if (std::find(registered.begin(), registered.end(), agent) != registered.end()) {
+		const auto modelsRoot = ResolveAgentModelsFolder(agent);
+		for (const auto& build : ListAgentBuilds(agent)) {
+			m_teacherBuild->addItem(QString::fromStdString(build.buildName));
+			if (!savedCheckpoint.isEmpty() && QFileInfo(QString::fromStdString(
+				BuildStorage(modelsRoot, build.buildName).SegmentsRoot().string())) ==
+				QFileInfo(QString::fromStdString(segmentRoot.parent_path().string())))
+				savedBuild = m_teacherBuild->count() - 1;
+		}
+	}
+	if (!savedCheckpoint.isEmpty() && savedBuild < 0) {
+		m_teacherBuild->addItem(tr("Saved source"), savedCheckpoint);
+		savedBuild = m_teacherBuild->count() - 1;
+	}
+	m_teacherBuild->setCurrentIndex(savedBuild >= 0 ? savedBuild : 0);
+	RefreshTeacherSegments();
+	if (savedCheckpoint.isEmpty())
+		return;
+
+	const QSignalBlocker segmentBlocker(m_teacherSegment);
+	for (int i = 0; i < m_teacherSegment->count(); ++i) {
+		if (QFileInfo(m_teacherSegment->itemData(i).toString()) == saved) {
+			m_teacherSegment->setItemData(i, savedCheckpoint);
+			m_teacherSegment->setCurrentIndex(i);
+			return;
+		}
+	}
+	// Keep older pinned weights and external teachers selectable when reopening a saved queue.
+	m_teacherSegment->addItem(tr("%1 — saved at %2").arg(QString::fromStdString(segmentRoot.filename().string()), saved.fileName()), savedCheckpoint);
+	m_teacherSegment->setCurrentIndex(m_teacherSegment->count() - 1);
+	m_teacherSegment->setItemData(m_teacherSegment->currentIndex(), savedCheckpoint, Qt::ToolTipRole);
+}
+
+void TrainingStageRowWidget::RefreshTeacherSegments()
+{
+	const QSignalBlocker blocker(m_teacherSegment);
+	m_teacherSegment->clear();
+	if (m_teacherBuild->currentIndex() < 0)
+		return;
+	if (m_teacherBuild->currentData().isValid()) {
+		const QString path = m_teacherBuild->currentData().toString();
+		m_teacherSegment->addItem(tr("Saved checkpoint — %1").arg(QFileInfo(path).fileName()), path);
+		m_teacherSegment->setItemData(0, path, Qt::ToolTipRole);
+		m_teacherSegment->setCurrentIndex(0);
+		return;
+	}
+	BuildStorage storage(ResolveAgentModelsFolder(m_teacherAgent->currentText().toStdString()),
+		m_teacherBuild->currentText().toStdString());
+	const auto segments = storage.ListSegments();
+	for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
+		if (it->checkpoints.empty())
+			continue;
+		const auto& checkpoint = it->checkpoints.back();
+		m_teacherSegment->addItem(QString("%1 — %2 — %3")
+			.arg(QString::fromStdString(it->segmentId), QString::fromStdString(it->stageName))
+			.arg(checkpoint.timesteps), QString::fromStdString(storage.ResolveBuildPath(checkpoint.path).string()));
+	}
+	m_teacherSegment->setCurrentIndex(0);
+}
+
 void TrainingStageRowWidget::SetAgentName(const QString& agentName)
 {
 	m_agentName = agentName;
 	RefreshAvailableStages();
+	m_trainOnGroup->SetStage(m_agentName, m_stageNameCombo->currentText());
+	ResolveStaticOpponentsCheck();
+	ResolveWarmStart();
 	RefreshLatestSegment();
 	// Refresh version combos now that we know which agent's registry to query.
 	if (IsChainStart()) {
@@ -670,19 +906,21 @@ void TrainingStageRowWidget::SetIsFirstStage(bool first)
 
 void TrainingStageRowWidget::SetStageNumberPrefixVisible(bool visible)
 {
-	m_stagePrefixLabel->setVisible(visible);
+	m_stagePrefixVisible = visible;
+	UpdateStagePrefix();
 }
 
 void TrainingStageRowWidget::SetStageNumber(int number)
 {
 	m_segmentNumber = std::max(1, number);
-	m_stagePrefixLabel->setText(QString("Segment %1:").arg(m_segmentNumber));
+	UpdateStagePrefix();
 }
 
 void TrainingStageRowWidget::SetReadOnly(bool readOnly)
 {
 	m_stageNameCombo->setEnabled(!readOnly);
 	m_targetSpin->setEnabled(!readOnly);
+	m_trainOnGroup->SetReadOnly(readOnly);
 
 	m_startsNewChainCheck->setEnabled(!readOnly);
 	m_bootstrapNewRadio->setEnabled(!readOnly);
@@ -709,6 +947,7 @@ void TrainingStageRowWidget::SetReadOnly(bool readOnly)
 
 	m_warmStartCheck->setEnabled(!readOnly);
 	m_warmStartIterSpin->setEnabled(!readOnly);
+	m_teacherForm->setEnabled(!readOnly);
 	m_keepRunIdCheck->setEnabled(!readOnly);
 	m_staticOpponentsCheck->setEnabled(!readOnly);
 
@@ -729,10 +968,24 @@ void TrainingStageRowWidget::SetActive(bool active)
 	RefreshColorMode();
 }
 
+void TrainingStageRowWidget::SetInvalid(bool invalid) {
+	if (m_invalid == invalid)
+		return;
+
+	m_invalid = invalid;
+	RefreshColorMode();
+}
+
 void TrainingStageRowWidget::RefreshColorMode()
 {
 	if (!m_active) {
-		setStyleSheet("");
+		// Qt draws a plain widget's border only with this attribute, which would also give valid rows the theme's box.
+		setAttribute(Qt::WA_StyledBackground, m_invalid);
+
+		// The selector names the row, so the outline doesn't repeat around every label inside it.
+		// It stays red with colors off, because it reports an error.
+		const char* invalidStyle = "TrainingStageRowWidget { background: transparent; border: 1px solid #ff7d7d; border-radius: 4px; }";
+		setStyleSheet(m_invalid ? invalidStyle : "");
 		return;
 	}
 
@@ -746,7 +999,15 @@ void TrainingStageRowWidget::ClearCreatedIds()
 	if (m_requestedSetup.has_value()) {
 		StageSettings settings = ToStageSettings();
 		RestoreRequestedSetup(settings);
+		settings.createdSegmentId.clear();
 		FromStageSettings(settings);
+	} else if (m_isTransfer) {
+		// The row offers its recorded segment only while it has one.
+		m_existingVersionCombo->clear();
+		if (m_bootstrapContinueRadio->isChecked())
+			m_bootstrapNewRadio->setChecked(true);
+
+		UpdateBootstrapVisibility();
 	}
 
 	m_createdSegmentId.clear();
@@ -754,14 +1015,23 @@ void TrainingStageRowWidget::ClearCreatedIds()
 	UpdateVersionLabel();
 }
 
+namespace {
+	// The width probes are measured before the theme's font applies, so the text can come out wider than the probe.
+	void KeepLabelFullyVisible(QLabel* label) {
+		label->setMinimumWidth(std::max(label->minimumWidth(), label->sizeHint().width()));
+	}
+}
+
 void TrainingStageRowWidget::UpdateLiveTotalTimesteps(quint64 currentTotal)
 {
 	m_currentTimestepsLabel->setText(QString("Cur: %1").arg(ForgeGUI::FormatTimesteps(currentTotal)));
+	KeepLabelFullyVisible(m_currentTimestepsLabel);
 }
 
 void TrainingStageRowWidget::UpdateEtaText(const QString& etaText)
 {
 	m_etaLabel->setText(etaText);
+	KeepLabelFullyVisible(m_etaLabel);
 }
 
 void TrainingStageRowWidget::MarkCompleted(const QString& versionId)
@@ -785,7 +1055,9 @@ StageSettings TrainingStageRowWidget::ToStageSettings() const
 	StageSettings s;
 
 	s.stageName             = m_stageNameCombo->currentText().toStdString();
-	s.targetTotalTimesteps  = static_cast<uint64_t>(m_targetSpin->value() * 1'000'000.0);
+	s.targetTotalTimesteps  = std::llround(m_targetSpin->value() * 1'000'000.0);
+
+	s.parameterOverrides = m_trainOnGroup->Overrides();
 
 	// Bootstrap
 	BootstrapConfig bc;
@@ -825,7 +1097,7 @@ StageSettings TrainingStageRowWidget::ToStageSettings() const
 
 	// Version override
 	if (m_overrideVersionCheck->isChecked()) {
-		GGL::SegmentVersionNumber vn;
+		RocketForge::SegmentVersionNumber vn;
 		vn.major = m_overrideMajorSpin->value();
 		vn.minor = m_overrideMinorSpin->value();
 		s.versionOverride = vn;
@@ -833,12 +1105,20 @@ StageSettings TrainingStageRowWidget::ToStageSettings() const
 
 	s.versionNotes = m_versionNotesEdit->toPlainText().toStdString();
 
-	// Warm start
-	s.warmStartPolicy     = m_warmStartCheck->isChecked();
-	s.warmStartIterations = m_warmStartIterSpin->value();
+	if (m_warmStartCheckSetByHand)
+		s.warmStartPolicy = m_warmStartCheck->isChecked();
+	if (m_warmStartIterationsSetByHand)
+		s.warmStartIterations = m_warmStartIterSpin->value();
+
+	if (m_isTransfer) {
+		s.transfer = m_transferSettings.value_or(TransferSettings{});
+		s.transfer->teacherAgent = m_teacherAgent->currentText().toStdString();
+		s.transfer->teacherCheckpoint = m_teacherSegment->currentData().toString().toStdString();
+	}
 
 	s.keepRunId              = m_keepRunIdCheck->isChecked();
-	s.staticOpponentsEnabled = m_staticOpponentsCheck->isChecked();
+	if (m_staticOpponentsSetByHand)
+		s.staticOpponentsEnabled = m_staticOpponentsCheck->isChecked();
 
 	s.createdSegmentId = m_createdSegmentId.toStdString();
 	s.requestedSetup   = m_requestedSetup;
@@ -853,35 +1133,45 @@ void TrainingStageRowWidget::FromStageSettings(const StageSettings& s)
 
 	// Stage name
 	{
-		int idx = m_stageNameCombo->findText(QString::fromStdString(s.stageName));
+		const QString stageName = QString::fromStdString(s.stageName);
+		int idx = m_stageNameCombo->findText(stageName);
+
+		if (idx < 0 && !stageName.isEmpty()) {
+			idx = m_stageNameCombo->count();
+			m_stageNameCombo->addItem(stageName);
+			m_stageNameCombo->setItemData(idx, true, UnknownStageRole);
+		}
+
 		if (idx >= 0)
 			m_stageNameCombo->setCurrentIndex(idx);
-		else if (!s.stageName.empty())
-			m_stageNameCombo->setCurrentText(QString::fromStdString(s.stageName));
 	}
 
-	// Target timesteps (convert from raw count to millions)
-	m_targetSpin->setValue(static_cast<double>(s.targetTotalTimesteps) / 1'000'000.0);
+	m_trainOnGroup->SetOverrides(s.parameterOverrides);
+	UpdateOverridesTag();
 
 	// Bootstrap
+	RefreshContinuableSegment(s);
 	switch (s.bootstrap.mode) {
 	case BootstrapConfig::Mode::ContinueLatest:
 		m_bootstrapLatestRadio->setChecked(true);
 		RefreshLatestSegment();
 		break;
 	case BootstrapConfig::Mode::ContinueExisting:
-		{
+		if (s.transfer) {
+			const bool hasSegment = m_existingVersionCombo->count() > 0;
+			(hasSegment ? m_bootstrapContinueRadio : m_bootstrapNewRadio)->setChecked(true);
+		} else {
 			m_bootstrapLoadRadio->setChecked(true);
 			const int allStagesIndex = m_sourceStageCombo->findText(AllStagesLabel);
 			if (allStagesIndex >= 0)
 				m_sourceStageCombo->setCurrentIndex(allStagesIndex);
 			RefreshVersionsForStage(m_sourceVersionCombo, m_sourceStageCombo->currentText());
-			QString vid = QString::fromStdString(s.bootstrap.selectedExistingVersionId);
-			int idx = m_sourceVersionCombo->findData(vid);
-			if (idx >= 0)
-				m_sourceVersionCombo->setCurrentIndex(idx);
-			else
-				m_sourceVersionCombo->setCurrentText(vid);
+			SelectSavedSegment(
+				m_sourceVersionCombo,
+				QString::fromStdString(s.bootstrap.selectedExistingVersionId),
+				QString::fromStdString(s.stageName),
+				QString::fromStdString(s.branchName)
+			);
 		}
 		break;
 	case BootstrapConfig::Mode::LoadFromOtherStage:
@@ -900,12 +1190,12 @@ void TrainingStageRowWidget::FromStageSettings(const StageSettings& s)
 			}
 
 			RefreshVersionsForStage(m_sourceVersionCombo, m_sourceStageCombo->currentText());
-			QString vid = QString::fromStdString(s.bootstrap.sourceVersionId);
-			idx = m_sourceVersionCombo->findData(vid);
-			if (idx >= 0)
-				m_sourceVersionCombo->setCurrentIndex(idx);
-			else
-				m_sourceVersionCombo->setCurrentText(vid);
+			SelectSavedSegment(
+				m_sourceVersionCombo,
+				QString::fromStdString(s.bootstrap.sourceVersionId),
+				QString::fromStdString(s.bootstrap.sourceStage),
+				QString::fromStdString(s.branchName)
+			);
 		}
 		break;
 	case BootstrapConfig::Mode::New:
@@ -934,8 +1224,8 @@ void TrainingStageRowWidget::FromStageSettings(const StageSettings& s)
 	}
 	UpdateBranchControls();
 
-	// Segment revision increment. A new/uncreated segment allocates the next minor revision
-	// even when older settings JSON has the previous "none" default.
+	// Segment revision increment. "none", the default, means continuing a segment;
+	// a stage with no segment to continue creates one, so it shows the next minor revision.
 	VersionIncrement displayedIncrement = s.versionIncrement;
 	const bool hasCreatedSegment = !s.createdSegmentId.empty();
 	const bool continuesExisting =
@@ -974,18 +1264,51 @@ void TrainingStageRowWidget::FromStageSettings(const StageSettings& s)
 	}
 
 	m_versionNotesEdit->setPlainText(QString::fromStdString(s.versionNotes));
+	m_notesDebounceTimer->stop(); // loading isn't an edit
 
-	// Warm start
-	m_warmStartCheck->setChecked(s.warmStartPolicy);
-	m_warmStartIterSpin->setValue(s.warmStartIterations);
-	m_warmStartIterSpin->setVisible(s.warmStartPolicy);
+	m_warmStartCheckSetByHand = s.warmStartPolicy.has_value();
+	m_warmStartIterationsSetByHand = s.warmStartIterations.has_value();
+	ShowWarmStart(s.warmStartPolicy, s.warmStartIterations);
 
+	m_transferSettings = s.transfer;
+	m_isTransfer = s.transfer.has_value();
+	UpdateKindVisibility();
+	m_targetSpin->setValue(s.transfer && s.EffectiveTarget() == UINT64_MAX
+		? 0.0 : static_cast<double>(s.targetTotalTimesteps) / 1'000'000.0);
+
+	// Without this the field stays scrolled from the previous text, which clips the first letter of "No limit".
+	m_targetSpin->findChild<QLineEdit*>()->setCursorPosition(0);
+	{
+		const QSignalBlocker blocker(m_teacherAgent);
+		const QString teacher = s.transfer ? QString::fromStdString(s.transfer->teacherAgent) : m_agentName;
+		if (s.transfer && m_teacherAgent->findText(teacher) < 0)
+			m_teacherAgent->addItem(teacher);
+		m_teacherAgent->setCurrentText(teacher);
+	}
+	if (s.transfer)
+		RefreshTeacherBuilds(QString::fromStdString(s.transfer->teacherCheckpoint));
+	else {
+		const QSignalBlocker blocker(m_teacherBuild);
+		m_teacherBuild->clear();
+		m_teacherSegment->clear();
+	}
 	m_keepRunIdCheck->setChecked(s.keepRunId);
-	m_staticOpponentsCheck->setChecked(s.staticOpponentsEnabled);
+
+	m_staticOpponentsSetByHand = s.staticOpponentsEnabled.has_value();
+
+	if (m_staticOpponentsSetByHand) {
+		m_resolvingStaticOpponents = true;
+		m_staticOpponentsCheck->setChecked(*s.staticOpponentsEnabled);
+		m_resolvingStaticOpponents = false;
+	} else {
+		ResolveStaticOpponentsCheck();
+	}
 
 	m_createdSegmentId = QString::fromStdString(s.createdSegmentId);
 	m_requestedSetup   = s.requestedSetup;
 	m_startsNewChainCheck->setChecked(s.startsNewChain);
+	UpdateTeacherSummary();
+	UpdateTransferHint();
 
 	m_emittingChange = false;
 
@@ -1021,6 +1344,37 @@ void TrainingStageRowWidget::UpdateVersionGroupVisibility()
 
 	if (m_versionGroup)   m_versionGroup->setVisible(!willContinue);
 	if (m_keepRunIdCheck) m_keepRunIdCheck->setVisible(!willContinue);
+}
+
+void TrainingStageRowWidget::ResolveStaticOpponentsCheck() {
+	if (m_staticOpponentsSetByHand)
+		return;
+
+	m_resolvingStaticOpponents = true;
+	m_staticOpponentsCheck->setChecked(RocketForgeTraining::StageTrainsAgainstStaticOpponents(
+		m_agentName.toStdString(),
+		m_stageNameCombo->currentText().toStdString(),
+		std::nullopt
+	));
+	m_resolvingStaticOpponents = false;
+}
+
+void TrainingStageRowWidget::ResolveWarmStart() {
+	ShowWarmStart(
+		m_warmStartCheckSetByHand ? std::optional(m_warmStartCheck->isChecked()) : std::nullopt,
+		m_warmStartIterationsSetByHand ? std::optional(m_warmStartIterSpin->value()) : std::nullopt
+	);
+}
+
+void TrainingStageRowWidget::ShowWarmStart(const std::optional<bool>& enabled, const std::optional<int>& iterations) {
+	const RocketForge::WarmStartConfig stage =
+		RocketForgeTraining::StageWarmStart(m_agentName.toStdString(), m_stageNameCombo->currentText().toStdString());
+
+	m_showingWarmStart = true;
+	m_warmStartCheck->setChecked(enabled.value_or(stage.enabled));
+	m_warmStartIterSpin->setValue(iterations.value_or(stage.iterations));
+	m_warmStartIterSpin->setVisible(m_warmStartCheck->isChecked());
+	m_showingWarmStart = false;
 }
 
 void TrainingStageRowWidget::RefreshAvailableStages()
@@ -1084,7 +1438,7 @@ void TrainingStageRowWidget::RefreshLatestSegment()
 		return;
 	}
 
-	std::optional<GGL::SegmentVersionSummary> latest =
+	std::optional<RocketForge::SegmentVersionSummary> latest =
 		RocketForgeTraining::LatestBuildVersion(m_agentName.toStdString(), m_buildName.toStdString());
 	if (!latest.has_value()) {
 		if (m_bootstrapLatestRadio)
@@ -1105,9 +1459,34 @@ void TrainingStageRowWidget::RefreshLatestSegment()
 	UpdateBranchControls();
 }
 
+void TrainingStageRowWidget::RefreshContinuableSegment(const StageSettings& settings) {
+	m_existingVersionCombo->clear();
+
+	const std::string& selectedId = settings.bootstrap.selectedExistingVersionId;
+	const bool continuesSelected = settings.bootstrap.mode == BootstrapConfig::Mode::ContinueExisting && !selectedId.empty();
+	const std::string& segmentId = continuesSelected ? selectedId : settings.createdSegmentId;
+
+	if (!settings.transfer || segmentId.empty())
+		return;
+
+	const QString id = QString::fromStdString(segmentId);
+	RefreshVersionsForStage(m_existingVersionCombo, AllStagesLabel);
+
+	SelectSavedSegment(m_existingVersionCombo, id, QString::fromStdString(settings.stageName), QString::fromStdString(settings.branchName));
+	m_bootstrapContinueRadio->setText(tr("Continue This Segment (%1)").arg(id));
+}
+
+bool TrainingStageRowWidget::IsTransfer() const {
+	return m_isTransfer;
+}
+
+bool TrainingStageRowWidget::HasKnownStage() const {
+	return !m_stageNameCombo->currentData(UnknownStageRole).toBool();
+}
+
 bool TrainingStageRowWidget::IsChainStart() const
 {
-	return m_isFirstStage || (m_startsNewChainCheck && m_startsNewChainCheck->isChecked());
+	return m_isFirstStage || m_isTransfer || (m_startsNewChainCheck && m_startsNewChainCheck->isChecked());
 }
 
 void TrainingStageRowWidget::UpdateBootstrapVisibility()
@@ -1116,7 +1495,9 @@ void TrainingStageRowWidget::UpdateBootstrapVisibility()
 		return;
 
 	const bool chainStart = IsChainStart();
-	m_startsNewChainCheck->setVisible(!m_isFirstStage);
+
+	// A transfer row is always the chain start, so it has no start-fresh choice.
+	m_startsNewChainCheck->setVisible(!m_isFirstStage && !m_isTransfer);
 	m_bootstrapGroup->setVisible(chainStart);
 	m_subsequentInfoLabel->setVisible(!chainStart);
 
@@ -1124,6 +1505,103 @@ void TrainingStageRowWidget::UpdateBootstrapVisibility()
 	m_bootstrapLatestRadio->setVisible(m_isFirstStage);
 	if (chainStart && !m_isFirstStage && m_bootstrapLatestRadio->isChecked())
 		m_bootstrapNewRadio->setChecked(true);
+
+	// A transfer row starts New, continues its own segment, or continues the latest; loading another segment is not offered.
+	m_bootstrapContinueRadio->setVisible(m_isTransfer && m_existingVersionCombo->count() > 0);
+	m_bootstrapLoadRadio->setVisible(!m_isTransfer);
+	if (m_isTransfer && m_bootstrapLoadRadio->isChecked())
+		m_bootstrapNewRadio->setChecked(true);
+}
+
+void TrainingStageRowWidget::UpdateKindVisibility() {
+	UpdateStageComboMinimum();
+	m_transferBadge->setVisible(m_isTransfer);
+	m_transferInfoRow->setVisible(m_isTransfer);
+	m_teacherGroup->setVisible(m_isTransfer);
+	m_teacherForm->setVisible(m_isTransfer);
+	m_warmStartGroup->setVisible(!m_isTransfer);
+	m_runOptionsGroup->setVisible(!m_isTransfer);
+	m_upButton->setVisible(!m_isTransfer);
+	m_downButton->setVisible(!m_isTransfer);
+
+	// A transfer target of 0 runs until stopped, which the spin box shows as "No limit".
+	m_targetSpin->setSpecialValueText(m_isTransfer ? tr("No limit") : QString());
+	m_targetSpin->setToolTip(
+		m_isTransfer ? tr("Total timesteps at which the queue advances. Enter 0 to run until stopped.")
+					 : tr("Target total timesteps (e.g. 500M, 1.5B)")
+	);
+
+	if (m_isTransfer && !m_emittingChange && m_teacherBuild->count() == 0)
+		RefreshTeacherBuilds();
+
+	UpdateBootstrapVisibility();
+	UpdateStagePrefix();
+	UpdateTeacherSummary();
+	UpdateTransferHint();
+}
+
+void TrainingStageRowWidget::UpdateStageComboMinimum() {
+	// The transfer badge, the "Student plays in:" prefix and the overrides tag take room
+	// the live progress labels need at the minimum window width.
+	// The combo elides its text, so it can give that room up.
+	const bool crowded = m_isTransfer || !m_overridesTag->text().isEmpty();
+	m_stageNameCombo->setMinimumWidth(crowded ? CrowdedStageNameComboMinWidth : StageNameComboMinWidth);
+}
+
+void TrainingStageRowWidget::UpdateTransferHint() {
+	const QString hint =
+		m_isTransfer ? ForgeGUI::TransferTargetHint(static_cast<quint64>(std::llround(m_targetSpin->value() * 1'000'000.0))) : QString();
+	m_transferHintLabel->setText(hint);
+	m_transferHintLabel->setVisible(!hint.isEmpty());
+}
+
+void TrainingStageRowWidget::UpdateTeacherSummary() {
+	QStringList parts;
+
+	for (const QString& part : {m_teacherAgent->currentText(), m_teacherBuild->currentText(), m_teacherSegment->currentText()}) {
+		if (!part.isEmpty())
+			parts << part;
+	}
+
+	const QString summary = tr("teacher: %1").arg(parts.join(" / "));
+	m_teacherSummaryText = summary;
+	m_teacherSummaryLabel->setToolTip(summary);
+	m_teacherSummaryLabel->setVisible(m_isTransfer);
+	UpdateTransferInfoLayout();
+}
+
+bool TrainingStageRowWidget::eventFilter(QObject* watched, QEvent* event) {
+	if (watched == m_targetSpin && (event->type() == QEvent::Move || event->type() == QEvent::Resize))
+		UpdateTransferInfoLayout();
+
+	return QWidget::eventFilter(watched, event);
+}
+
+void TrainingStageRowWidget::UpdateTransferInfoLayout() {
+	if (!m_transferInfoRow || !m_teacherSummaryLabel)
+		return;
+
+	// The hint starts at the target's left edge, so the teacher summary gets the room to its left, elided when it does not fit.
+	const QPoint targetInHeader = m_targetSpin->mapTo(m_transferInfoRow->parentWidget(), QPoint(0, 0));
+	const int summaryWidth = std::max(0, targetInHeader.x() - m_transferInfoRow->x());
+	m_teacherSummaryLabel->setFixedWidth(summaryWidth);
+	m_teacherSummaryLabel->setText(
+		m_teacherSummaryLabel->fontMetrics().elidedText(m_teacherSummaryText, Qt::ElideRight, std::max(0, summaryWidth - TeacherSummaryGap))
+	);
+}
+
+void TrainingStageRowWidget::UpdateStagePrefix() {
+	// The stage of a transfer row is the one the student plays in while the teacher guides it.
+	m_stagePrefixLabel->setText(m_isTransfer ? tr("Student plays in:") : QString("Segment %1:").arg(m_segmentNumber));
+	m_stagePrefixLabel->setVisible(m_stagePrefixVisible || m_isTransfer);
+}
+
+void TrainingStageRowWidget::UpdateOverridesTag() {
+	const QString summary = m_trainOnGroup->Summary();
+	m_overridesTag->setText(summary);
+	m_overridesTag->setToolTip(tr("Overrides this segment's training stage: %1").arg(summary));
+	m_overridesTag->setVisible(!summary.isEmpty());
+	UpdateStageComboMinimum();
 }
 
 void TrainingStageRowWidget::UpdateBranchControls()
@@ -1142,7 +1620,9 @@ void TrainingStageRowWidget::UpdateBranchControls()
 void TrainingStageRowWidget::RefreshVersionsForStage(QComboBox* targetCombo, const QString& stageName)
 {
 	QSignalBlocker blocker(targetCombo);
-	QString prevSelection = CurrentComboId(targetCombo);
+	const QString prevSelection = CurrentComboId(targetCombo);
+	const QString prevStage = CurrentComboStage(targetCombo);
+	const QString prevBranch = CurrentComboBranch(targetCombo);
 	targetCombo->clear();
 	if (m_agentName.isEmpty() || m_buildName.isEmpty())
 		return;
@@ -1155,25 +1635,54 @@ void TrainingStageRowWidget::RefreshVersionsForStage(QComboBox* targetCombo, con
 		m_buildName.toStdString(),
 		stageFilter,
 		false);
-	std::sort(versions.begin(), versions.end(), [](const GGL::SegmentVersionSummary& a, const GGL::SegmentVersionSummary& b) {
-		if (a.major != b.major)
-			return a.major > b.major;
-		if (a.minor != b.minor)
-			return a.minor > b.minor;
-		return a.id > b.id;
-	});
+	std::sort(
+		versions.begin(),
+		versions.end(),
+		[](const RocketForge::SegmentVersionSummary& a, const RocketForge::SegmentVersionSummary& b) {
+			if (a.major != b.major)
+				return a.major > b.major;
+			if (a.minor != b.minor)
+				return a.minor > b.minor;
+			return a.id > b.id;
+		}
+
+	);
 	for (const auto& v : versions) {
 		targetCombo->addItem(SegmentDisplayLabel(v), QString::fromStdString(v.id));
 		targetCombo->setItemData(targetCombo->count() - 1, QString::fromStdString(v.stageName), SegmentStageRole);
 		targetCombo->setItemData(targetCombo->count() - 1, QString::fromStdString(v.branchName.empty() ? std::string("main") : v.branchName), SegmentBranchRole);
 	}
 	if (!prevSelection.isEmpty()) {
-		int idx = targetCombo->findData(prevSelection);
-		if (idx >= 0)
-			targetCombo->setCurrentIndex(idx);
+		const bool filteredOut = !stageFilter.empty() && prevStage != stageName;
+
+		if (!filteredOut)
+			SelectSavedSegment(targetCombo, prevSelection, prevStage, prevBranch);
 	}
 
 	UpdateBranchControls();
+}
+
+void TrainingStageRowWidget::SelectSavedSegment(
+	QComboBox* combo,
+	const QString& segmentId,
+	const QString& stageName,
+	const QString& branchName
+) {
+	if (segmentId.isEmpty())
+		return;
+
+	int index = combo->findData(segmentId);
+
+	if (index < 0) {
+		// Without a build there is nothing to be missing from yet.
+		const bool missing = !m_buildName.isEmpty() && !SegmentExists(m_agentName, m_buildName, segmentId);
+		index = combo->count();
+		combo->addItem(missing ? segmentId + " (missing)" : segmentId, segmentId);
+		combo->setItemData(index, stageName, SegmentStageRole);
+		combo->setItemData(index, branchName, SegmentBranchRole);
+	}
+
+	combo->setCurrentIndex(index);
 }
 
 QString TrainingStageRowWidget::CurrentComboId(const QComboBox* combo) const
@@ -1244,8 +1753,24 @@ void TrainingStageRowWidget::UpdateVersionLabel()
 		return;
 	}
 
+	if (!HasKnownStage()) {
+		SetVersionPreviewText("Unknown training stage");
+		return;
+	}
+
 	if (!m_plannedAction.has_value()) {
 		SetVersionPreviewText(QString());
+		return;
+	}
+
+	if (!m_plannedAction->missingSegmentId.empty()) {
+		SetVersionPreviewText(QString("Missing segment: %1").arg(QString::fromStdString(m_plannedAction->missingSegmentId)));
+		return;
+	}
+
+	if (!m_plannedAction->missingCheckpointsSegmentId.empty()) {
+		const QString missingId = QString::fromStdString(m_plannedAction->missingCheckpointsSegmentId);
+		SetVersionPreviewText(QString("Not on this PC: %1").arg(missingId));
 		return;
 	}
 

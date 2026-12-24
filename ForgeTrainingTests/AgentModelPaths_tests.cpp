@@ -4,7 +4,7 @@
 
 #include "AgentModelPaths.h"
 
-#include <GigaLearnInfer/AgentRegistry.h>
+#include <RocketForgeInference/Agents/AgentRegistry.h>
 
 #include <filesystem>
 #include <memory>
@@ -36,7 +36,7 @@ TEST(ResolveAgentModelsRelativePath, example_agent)
 // Directory-name matching cannot find it; only the registered agent's real modelPath does.
 TEST(ResolveAgentModelsRelativePath, SharedFolderResolvesThroughModelPath)
 {
-	AgentRegistry::Register(SHARED_FOLDER_AGENT_NAME, MakeSharedFolderAgent);
+	AgentRegistry::RegisterOrReplace(SHARED_FOLDER_AGENT_NAME, MakeSharedFolderAgent);
 
 	const std::string relativePath = RocketForgeTraining::ResolveAgentModelsRelativePath(SHARED_FOLDER_AGENT_NAME);
 	ASSERT_EQ(relativePath, std::string("Bots/ExampleBot/ExampleAgent/Models"));

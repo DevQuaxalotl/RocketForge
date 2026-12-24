@@ -2,7 +2,8 @@
 
 #include <RLGymCPP/ThreadPool.h>
 
-#include <cstdlib>
+#include <chrono>
+#include <future>
 #include <thread>
 
 // The collection thread pool sizes itself from the cgroup CPU quota and NUMA layout, not just hardware_concurrency():
@@ -65,31 +66,31 @@ TEST(ThreadPool, ParseCgroupV1QuotaCores) {
 }
 
 // ── ResolveThreadCount ──────────────────────────────────────────────────────
-// Picks the worker count. Explicit override (>0) always wins; otherwise start at
+// Picks the worker count. An explicit count (>0) always wins; otherwise start at
 // hardware concurrency and cap to the cgroup quota when one exists. Never < 1.
 
 TEST(ThreadPool, ResolveThreadCount) {
 	struct Case {
 		const char* label;
 		unsigned int hardwareConcurrency;
-		int envOverride;
+		int threads;
 		int cgroupQuotaCores;
 		unsigned int expected;
 	};
 
 	const Case cases[] = {
-		{ "quota caps visible cores", 256u, 0, 27, 27u },
-		{ "override below quota", 256u, 8, 27, 8u },
-		{ "override wins even above the quota", 256u, 64, 27, 64u },
-		{ "negative override ignored", 256u, -1, 27, 27u },
-		{ "no quota uses hardware", 24u, 0, 0, 24u },
-		{ "quota above hardware", 8u, 0, 27, 8u },
-		{ "undetected hardware (0) still gets a thread", 0u, 0, 0, 1u },
+		{"quota caps visible cores", 256u, 0, 27, 27u},
+		{"explicit count below quota", 256u, 8, 27, 8u},
+		{"explicit count wins even above the quota", 256u, 64, 27, 64u},
+		{"negative count ignored", 256u, -1, 27, 27u},
+		{"no quota uses hardware", 24u, 0, 0, 24u},
+		{"quota above hardware", 8u, 0, 27, 8u},
+		{"undetected hardware (0) still gets a thread", 0u, 0, 0, 1u},
 	};
 
 	for (const Case& testCase : cases) {
 		SCOPED_TRACE(testCase.label);
-		ASSERT_EQ(ResolveThreadCount(testCase.hardwareConcurrency, testCase.envOverride, testCase.cgroupQuotaCores), testCase.expected);
+		ASSERT_EQ(ResolveThreadCount(testCase.hardwareConcurrency, testCase.threads, testCase.cgroupQuotaCores), testCase.expected);
 	}
 }
 
@@ -148,32 +149,32 @@ TEST(ThreadPool, SelectBestNodeCpus) {
 
 // ── ResolvePinnedThreadCount ────────────────────────────────────────────────
 // Like ResolveThreadCount, then capped to a single node's CPU count (unless an
-// explicit override is given, which always wins).
+// explicit count is given, which always wins).
 
 TEST(ThreadPool, ResolvePinnedThreadCount) {
 	struct Case {
 		const char* label;
 		unsigned int hardwareConcurrency;
-		int envOverride;
+		int threads;
 		int cgroupQuotaCores;
 		size_t nodeCpuCount;
 		unsigned int expected;
 	};
 
 	const Case cases[] = {
-		{ "node smaller than quota", 256u, 0, 27, 16, 16u },
-		{ "quota smaller than node", 256u, 0, 27, 128, 27u },
-		{ "no quota uses the node", 256u, 0, 0, 128, 128u },
-		{ "override below both", 256u, 8, 27, 128, 8u },
-		{ "override wins even above the node", 256u, 64, 27, 16, 64u },
-		{ "unknown node size ignored", 256u, 0, 27, 0, 27u },
-		{ "nothing detected still gets a thread", 0u, 0, 0, 0, 1u },
+		{"node smaller than quota", 256u, 0, 27, 16, 16u},
+		{"quota smaller than node", 256u, 0, 27, 128, 27u},
+		{"no quota uses the node", 256u, 0, 0, 128, 128u},
+		{"explicit count below both", 256u, 8, 27, 128, 8u},
+		{"explicit count wins even above the node", 256u, 64, 27, 16, 64u},
+		{"unknown node size ignored", 256u, 0, 27, 0, 27u},
+		{"nothing detected still gets a thread", 0u, 0, 0, 0, 1u},
 	};
 
 	for (const Case& testCase : cases) {
 		SCOPED_TRACE(testCase.label);
-		const unsigned int threadCount = ResolvePinnedThreadCount(
-			testCase.hardwareConcurrency, testCase.envOverride, testCase.cgroupQuotaCores, testCase.nodeCpuCount);
+		const unsigned int threadCount =
+			ResolvePinnedThreadCount(testCase.hardwareConcurrency, testCase.threads, testCase.cgroupQuotaCores, testCase.nodeCpuCount);
 		ASSERT_EQ(threadCount, testCase.expected);
 	}
 }
@@ -215,51 +216,53 @@ TEST(BatchedJobs, ZeroIndices_ReturnsWithoutRunning) {
 	ASSERT_EQ(calls.load(), 0);
 }
 
-// ── ResolveIdleSpinMicros ───────────────────────────────────────────────────
-// Idle workers poll for work before futex-sleeping; a non-negative RLGC_SPIN_US
-// override wins (0 disables spinning), otherwise the default budget applies.
-
-TEST(ThreadPool, ResolveIdleSpinMicros) {
-	struct Case {
-		const char* label;
-		int envOverride;
-		int expected;
-	};
-
-	const Case cases[] = {
-		{ "unset uses the default", -1, DEFAULT_IDLE_SPIN_MICROS },
-		{ "zero disables spinning", 0, 0 },
-		{ "explicit budget", 1500, 1500 },
-	};
-
-	for (const Case& testCase : cases) {
-		SCOPED_TRACE(testCase.label);
-		ASSERT_EQ(ResolveIdleSpinMicros(testCase.envOverride), testCase.expected);
-	}
-}
-
 TEST(SpinningPool, RunsJobsAndShutsDownCleanly) {
 	// Idle workers are mid-spin when the destructor requests stop; this hangs
 	// (or leaks a spinning thread) if the spin loop misses the stop request.
-#ifdef _WIN32
-	_putenv_s("RLGC_SPIN_US", "500");
-#else
-	setenv("RLGC_SPIN_US", "500", 1);
-#endif
-
 	std::atomic<int> calls = 0;
 	{
-		ThreadPool pool;
+		ThreadPool pool({.idleSpinMicros = 500});
 		pool.StartBatchedJobs([&](int) { calls++; }, 100, false);
 	}
 
-#ifdef _WIN32
-	_putenv_s("RLGC_SPIN_US", "");
-#else
-	unsetenv("RLGC_SPIN_US");
-#endif
-
 	ASSERT_EQ(calls.load(), 100);
+}
+
+TEST(ThreadPool, EveryWaiterWakesWhenTheJobsEnd) {
+	const int threads = 1;
+	const int jobArgument = 0;
+	const std::chrono::milliseconds timeToStartWaiting(50);
+	const std::chrono::seconds wakeLimit(5);
+
+	ThreadPool pool({.threads = threads});
+	std::promise<void> release;
+	std::future<void> released = release.get_future();
+	pool.StartJobAsync([&](int) { released.wait(); }, jobArgument);
+
+	std::vector<std::future<void>> waiters;
+	for (int index = 0; index < 2; index++)
+		waiters.push_back(std::async(std::launch::async, [&] { pool.WaitUntilDone(); }));
+
+	std::this_thread::sleep_for(timeToStartWaiting);
+	release.set_value();
+
+	for (std::future<void>& waiter : waiters)
+		EXPECT_EQ(waiter.wait_for(wakeLimit), std::future_status::ready);
+
+	// The end of another job wakes a waiter that was missed, so a failure above doesn't hang the test.
+	pool.StartJobAsync([](int) {}, jobArgument);
+}
+
+TEST(ThreadPool, ConfigureAppliesOnlyBeforeThePoolStarts) {
+	ThreadPool pool;
+	EXPECT_TRUE(pool.Configure({.threads = 3}));
+	EXPECT_EQ(pool.ResolvedThreadCount(), 3u);
+	EXPECT_FALSE(pool.IsStarted());
+	EXPECT_EQ(pool.GetNumThreads(), 3);
+
+	EXPECT_TRUE(pool.Configure({.threads = 3}));
+	EXPECT_FALSE(pool.Configure({.threads = 2}));
+	EXPECT_EQ(pool.ResolvedThreadCount(), 3u);
 }
 
 TEST(BatchedJobs, Async_CompletesAfterWait) {
@@ -304,4 +307,31 @@ TEST(SelectPerformanceCoreCpus, PicksHighestEfficiencyClass) {
 		SCOPED_TRACE(testCase.label);
 		ASSERT_EQ(SelectPerformanceCoreCpus(testCase.cores), testCase.expected);
 	}
+}
+
+TEST(ThreadPool, CountCpusSplitsAHybridCpu) {
+	// Two performance cores with two threads each (class 1), four efficiency cores with one (class 0).
+	const std::vector<ProcessorCoreInfo> hybrid = {{{0, 1}, 1}, {{2, 3}, 1}, {{4}, 0}, {{5}, 0}, {{6}, 0}, {{7}, 0}};
+	const MachineCpuCounts counts = CountCpus(hybrid, 8);
+	EXPECT_TRUE(counts.hybrid);
+	EXPECT_EQ(counts.allCores.automaticThreads, 8);
+	EXPECT_EQ(counts.allCores.physicalCores, 6);
+	EXPECT_EQ(counts.performanceCores.automaticThreads, 4);
+	EXPECT_EQ(counts.performanceCores.physicalCores, 2);
+
+	// A CPU limit below the core count caps both numbers.
+	const std::vector<ProcessorCoreInfo> uniform = {{{0, 1}, 0}, {{2, 3}, 0}};
+	EXPECT_EQ(CountCpus(uniform, 1).allCores.physicalCores, 1);
+	EXPECT_FALSE(CountCpus(uniform, 4).hybrid);
+
+	// Without core information, every allowed CPU counts as a core.
+	EXPECT_EQ(CountCpus({}, 6).allCores.physicalCores, 6);
+}
+
+TEST(ThreadPool, ReadsThisMachinesCpuCounts) {
+	const MachineCpuCounts counts = ReadMachineCpuCounts();
+	EXPECT_EQ(counts.allCores.automaticThreads, (int)ThreadPool().ResolvedThreadCount());
+	EXPECT_GE(counts.allCores.physicalCores, 1);
+	EXPECT_LE(counts.allCores.physicalCores, counts.allCores.automaticThreads);
+	EXPECT_LE(counts.performanceCores.automaticThreads, counts.allCores.automaticThreads);
 }

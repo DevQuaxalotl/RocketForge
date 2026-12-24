@@ -2,7 +2,7 @@
 
 #include "StaticOpponentSelection.h"
 
-#include <GigaLearnInfer/JsonArchive.h>
+#include <RocketForgeInference/Core/JsonArchive.h>
 
 #include <map>
 #include <optional>
@@ -18,7 +18,7 @@ namespace RocketForgeTraining
 		std::map<std::string, float> skillRatings;
 
 		/** Writes the selection's fields flat in the entry object, beside a "skill_ratings" mode-to-MMR object. */
-		void Serialize(GGL::JsonArchive& ar);
+		void Serialize(RocketForge::JsonArchive& ar);
 	};
 
 	/** A checked picker row: the source plus the MMR cells the user touched; an untouched mode is absent from the map. */

@@ -291,7 +291,11 @@ namespace RocketForgeTraining {
 			if (!source.segmentExists) {
 				errors.push_back(startLabel + " is not in build " + BuildNameOrDefault(settings) + ".");
 			} else if (!source.hasCheckpoints) {
-				errors.push_back(startLabel + " has no checkpoint to start from.");
+				errors.push_back(
+					startLabel +
+					(source.trained ? " was trained, but its checkpoints aren't on this computer. Pull them, or choose another start."
+									: " has no checkpoint to start from.")
+				);
 			} else {
 				if (!source.stageName.empty() && source.stageName != start.sourceStage)
 					errors.push_back(startLabel + " was trained as " + source.stageName + ", not " + start.sourceStage + ".");
@@ -339,8 +343,8 @@ namespace RocketForgeTraining {
 						+ ", but the chain starts with " + stageName + resetHint);
 				}
 
-				if (recorded.parentSegmentId != expectedStartParent) {
-					const string recordedStart = recorded.parentSegmentId.empty() ? string("a new model") : recorded.parentSegmentId;
+				if (recorded.RowParent() != expectedStartParent) {
+					const string recordedStart = recorded.RowParent().empty() ? string("a new model") : recorded.RowParent();
 					errors.push_back("arm '" + arm.name + "' starts from segment " + segmentId + ", which branched from " + recordedStart
 						+ ", but the test starts from " + testStart + resetHint);
 				}

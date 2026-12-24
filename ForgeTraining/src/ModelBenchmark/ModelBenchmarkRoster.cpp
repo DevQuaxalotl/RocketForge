@@ -3,13 +3,17 @@
 #include "AgentModelPaths.h"
 #include "CheckpointFingerprint.h"
 #include "ModelBenchmarkExport.h"
+#include "ModelBenchmarkInternal.h"
 #include "Storage/BuildStorage.h"
 #include "Storage/ImportedModelStorage.h"
+#include "TrainingSetup/SegmentVersioning.h"
 #include "TrainingSetup/TrainingSetupSnapshot.h"
 #include "TrainingSetup/VersionManagement.h"
 
-#include <GigaLearnCPP/SegmentVersioning.h>
-#include <GigaLearnCPP/TrainingStorage.h>
+#include <RocketForgeInference/Agents/RLBotModelRouting.h>
+
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
 
 #include <algorithm>
 #include <cctype>
@@ -54,9 +58,7 @@ namespace {
 		if (setupPath.empty() || !fs::exists(setupPath, existsError))
 			return false;
 
-		const optional<RocketForge::TrainingSetupSnapshot> snapshot = RocketForge::LoadTrainingSetupSnapshot(setupPath);
-
-		return snapshot.has_value() && snapshot->agentSetup.has_value();
+		return RocketForge::LoadModelAgentSetup(setupPath).has_value();
 	}
 
 	/** Mirrors the GUI's choice: a model without a loadable saved setup runs on the current agent. */
@@ -106,7 +108,7 @@ namespace {
 
 		if (IsImported(entry)) {
 			const fs::path importedRoot = ResolveImportedModelRoot(entry.agentName, entry.versionId);
-			const fs::path modelFolder = GGL::TrainingStorage::ResolveModelFolder(importedRoot);
+			const fs::path modelFolder = RocketForge::CheckpointFolders::ResolveModelFolder(importedRoot);
 			if (modelFolder.empty()) {
 				const string listCommand = "`ForgeConsoleTrainer list imported-models --agent " + entry.agentName + "`";
 				return "imported model '" + entry.versionId + "' not found. Run " + listCommand;
@@ -118,9 +120,9 @@ namespace {
 			return {};
 		}
 
-		const string buildName = entry.buildName.empty() ? string(GGL::DEFAULT_BUILD_NAME) : entry.buildName;
+		const string buildName = entry.buildName.empty() ? string(RocketForge::DEFAULT_BUILD_NAME) : entry.buildName;
 		const bool includeInactive = true;
-		const vector<GGL::SegmentVersionSummary> segments = ListBuildVersions(entry.agentName, buildName, {}, includeInactive);
+		const vector<RocketForge::SegmentVersionSummary> segments = ListBuildVersions(entry.agentName, buildName, {}, includeInactive);
 		const auto found = find_if(segments.begin(), segments.end(), [&](const auto& segment) { return segment.id == entry.versionId; });
 
 		const string listCommand = "`ForgeConsoleTrainer list segments --agent " + entry.agentName + " --build " + buildName + "`";
@@ -155,13 +157,11 @@ namespace {
 
 		const pair<const char*, bool> ignoredOptions[] = {
 			{ "fillMissingGames", settings.fillMissingGames != defaults.fillMissingGames },
-			{ "matchSavedConditions", settings.matchSavedConditions != defaults.matchSavedConditions },
 			// The GUI always saves its default library path, so only a different one means the user chose it.
 			{ "libraryPath", !settings.libraryPath.empty() && NormalizedLowercase(settings.libraryPath) != NormalizedLowercase(DefaultModelBenchmarkLibraryPath()) },
 			{ "reuseSelectedEngine", settings.reuseSelectedEngine != defaults.reuseSelectedEngine },
 			{ "reuseEngineVersions", settings.reuseEngineVersions != defaults.reuseEngineVersions },
 			{ "reuseEnvironmentKeys", settings.reuseEnvironmentKeys != defaults.reuseEnvironmentKeys },
-			{ "ratingTargetsOnly", settings.ratingTargetsOnly != defaults.ratingTargetsOnly },
 		};
 
 		for (const auto& [field, isSet] : ignoredOptions) {
@@ -174,6 +174,7 @@ namespace {
 	{
 		ModelBenchmarkConfig config;
 		config.engine = RocketSim::EngineFromVersion(settings.engineVersion);
+		config.gameMode = settings.gameMode;
 		config.numArenas = settings.numArenas;
 		config.maxGamesPerMode = settings.maxGamesPerMode;
 		config.seed = settings.seed;
@@ -184,8 +185,8 @@ namespace {
 		config.kickoffTemperature = settings.kickoffTemperature;
 		config.betterConfidence = settings.betterConfidence;
 		config.stopWhenRankingKnown = settings.stopWhenRankingKnown;
-		config.eloRangeConfidence = settings.eloRangeConfidence;
-		config.maxEloUncertaintyRange = settings.maxEloUncertaintyRange;
+		config.mmrRangeConfidence = settings.mmrRangeConfidence;
+		config.maxMmrUncertaintyRange = settings.maxMmrUncertaintyRange;
 		config.runUntilMaxGames = settings.runUntilMaxGames;
 		config.collectOptionalStats = settings.collectOptionalStats;
 
@@ -230,12 +231,25 @@ ModelBenchmarkRoster RocketForgeTraining::ResolveModelBenchmarkRoster(const Mode
 			}
 		}
 
+		if (resolved.trainingSetupPath.empty())
+			resolved.trainingSetupPath = RocketForge::FindModelSetupFile(resolved.checkpointPath);
+
 		const bool primary = allPrimary ? true : entry.primary;
 		resolved.exportModel.primary = primary;
 
-		const bool useSavedFingerprint = resolved.usedOwnPath && !entry.fingerprint.empty();
-		resolved.exportModel.fingerprint =
-			useSavedFingerprint ? entry.fingerprint : FingerprintCheckpoint(resolved.checkpointPath, resolved.trainingSetupPath);
+		// A saved fingerprint names the weights that were selected, so files replaced since then get their own identity.
+		// It stands only when the folder can't be fingerprinted now.
+		const string fingerprint = FingerprintCheckpoint(resolved.checkpointPath, resolved.trainingSetupPath);
+		const bool keepSavedFingerprint = resolved.usedOwnPath && !entry.fingerprint.empty() && fingerprint.empty();
+		resolved.exportModel.fingerprint = keepSavedFingerprint ? entry.fingerprint : fingerprint;
+
+		if (resolved.usedOwnPath && !entry.fingerprint.empty() && !fingerprint.empty() &&
+			fingerprint != CheckpointOfModelFingerprint(entry.fingerprint)) {
+			roster.warnings.push_back(
+				DescribeEntry(i, entry) + ": the checkpoint at " + resolved.checkpointPath.string() +
+				" changed since it was selected, so its results are recorded as a different model"
+			);
+		}
 
 		// Matches the GUI's "agent / build / version" so a workbook imports under the same names.
 		const string idText = entry.versionId.empty() ? resolved.checkpointPath.filename().string() : entry.versionId;
@@ -252,10 +266,49 @@ ModelBenchmarkRoster RocketForgeTraining::ResolveModelBenchmarkRoster(const Mode
 		model.versionId = entry.versionId;
 		model.checkpointPath = resolved.checkpointPath;
 		model.trainingSetupPath = resolved.trainingSetupPath;
-		model.agentSetupSource = ChooseAgentSetupSource(entry, resolved);
+		try {
+			model.agentSetupSource = ChooseAgentSetupSource(entry, resolved);
+		} catch (const std::exception& error) {
+			roster.errors.push_back(DescribeEntry(i, entry) + ": " + error.what());
+			continue;
+		}
 		model.primary = primary;
 		if (resolved.usedOwnPath)
 			model.agentSetupJson = entry.agentSetupJson;
+
+		try {
+			const unique_ptr<Agent> agent = ModelBenchmarkInternal::CreateBenchmarkAgent(model);
+			const RocketSim::GameMode gameMode = agent->gameMode;
+
+			if (gameMode != settings.gameMode) {
+				roster.errors.push_back(
+					DescribeEntry(i, entry) + ": is set up for " + RocketForge::FormatGameModeName(gameMode) + ", so it can't play a " +
+					RocketForge::FormatGameModeName(settings.gameMode) + " benchmark"
+				);
+				continue;
+			}
+
+			if (model.agentSetupSource == ModelBenchmarkAgentSetupSource::CurrentAgent && !keepSavedFingerprint) {
+				const string playedSetup = RocketForge::AgentSetupSnapshotToJson(RocketForge::CaptureAgentSetupSnapshot(*agent)).dump();
+				resolved.exportModel.fingerprint = FingerprintModelSetup(fingerprint, model.trainingSetupPath, playedSetup);
+
+				if (resolved.exportModel.fingerprint != fingerprint)
+					model.displayName += " (Current setup)";
+
+				const bool sameCheckpoint = CheckpointOfModelFingerprint(entry.fingerprint) == fingerprint;
+				const bool savedAnotherSetup = entry.fingerprint != fingerprint;
+
+				if (sameCheckpoint && savedAnotherSetup && resolved.exportModel.fingerprint != entry.fingerprint) {
+					roster.warnings.push_back(
+						DescribeEntry(i, entry) +
+						": the agent's setup changed since the model was selected, so its results are recorded as a different model"
+					);
+				}
+			}
+		} catch (const std::exception& error) {
+			roster.errors.push_back(DescribeEntry(i, entry) + ": " + error.what());
+			continue;
+		}
 
 		roster.config.models.push_back(std::move(model));
 		roster.exportModels.push_back(std::move(resolved.exportModel));

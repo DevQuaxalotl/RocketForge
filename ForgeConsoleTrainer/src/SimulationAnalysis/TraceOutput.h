@@ -11,17 +11,17 @@
 
 namespace RocketForge::SimulationAnalysis
 {
-	/** Writes the stable action-trace CSV header. **/
+	/** Writes the stable action-trace CSV header. */
 	void WriteCsvHeader(std::ostream& out);
-	/** Writes one action-trace CSV row. **/
+	/** Writes one action-trace CSV row. */
 	void WriteCsvRow(std::ostream& out, const TraceSample& sample);
-	/** Finds the lookup-table action id matching a control vector, or -1 when none matches. **/
+	/** Finds the lookup-table action id matching a control vector, or -1 when none matches. */
 	int FindActionIdForControls(const std::vector<RLGC::Action>& actions, const RLGC::Action& action);
-	/** Formats a macro plan as base-action/tick segments for CSV output. **/
+	/** Formats a macro plan as base-action/tick segments for CSV output. */
 	std::string BuildMacroPlanString(
 		const std::vector<RLGC::ActionMacro>& macros,
 		const std::vector<RLGC::Action>& actionLookup);
-	/** Converts one physics tick of RocketSim state into the stable CSV sample shape. **/
+	/** Converts one physics tick of RocketSim state into the stable CSV sample shape. */
 	TraceSample MakeTraceSample(
 		int episode,
 		uint32_t carId,

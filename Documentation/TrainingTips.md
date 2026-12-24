@@ -11,7 +11,7 @@ but its advice on rewards, training, and what to expect still holds.
 
 ## The defaults are a starting point
 
-RocketForge's default settings, and the ExampleBot's stages, are meant to train something that works, not something optimal.
+RocketForge's default settings, and the ExampleBot's stage, are meant to train something that works, not something optimal.
 That's deliberate, and it's a tradition inherited from earlier Rocket League frameworks:
 much of the fun, and most of what you learn, comes from testing ideas against each other yourself.
 Expect to tune rewards, state setters, and learner settings for your own bot.
@@ -22,7 +22,8 @@ Keep your first bot 1v1 until you're happy with how it plays.
 Team modes are much harder to get right:
 rewards have to account for teammates, the bot has to learn positioning and rotation,
 and every problem takes longer to show up and to fix.
-The ExampleBot is 1v1; [Team sizes](AddingABot.md#team-sizes) covers what to change when you're ready for more.
+The ExampleBot trains 1v1, 2v2 and 3v3 with rewards already set up for teams.
+To keep your own bot to 1v1 at first, set its stage's `weightedTeamSizes` to `{ { 1, 1.f } }`; [Team sizes](AddingABot.md#team-sizes) covers the related settings.
 
 ## Start with a small network
 
@@ -32,18 +33,16 @@ Networks with millions of parameters tend to pay off only once you're ready to t
 Until then, a small network trains the basics just as well and lets you try ideas faster.
 
 The network's layer sizes are set in your agent's constructor, in `<Name>Agent/src/<Name>Agent.cpp`.
-The ExampleBot starts small:
-
-```cpp
-sharedHead.layerSizes = { 256, 256 };
-policy.layerSizes = { 256, 256, 256 };
-critic.layerSizes = { 256, 256, 256 };
-```
+ExampleBot's policy reads the field with three cross-attention blocks, then one dense SwiGLU layer of 256 features, about 1.92M parameters.
+Its critic has its own encoder that reads the field with two blocks of the same kind, followed by two dense SwiGLU layers of 256 features each.
+The main critic and goal critic share the encoder and first dense layer.
+Edit `policy.layerSizes` and `critic.layerSizes` independently to change the hidden layers.
+To change the attention layers or replace them with pooling, edit the encoder plan in [Choose the network](AddingABot.md#choose-the-network).
 
 Another setup that learns the basics well while staying fast, used for comparing training settings against each other:
 
 ```cpp
-sharedHead.layerSizes = {};
+ConfigureDenseNetwork();
 policy.layerSizes = { 512, 512, 512 };
 critic.layerSizes = { 512, 512, 512 };
 ```
@@ -82,7 +81,7 @@ A good rhythm is to let the bot train overnight, and spend the day on what that 
 At 150,000 steps per second, eight hours is over four billion steps.
 
 To compare several settings fairly, train them side by side with a param test;
-see [Param testing](Features/TrainingStages.md#param-testing).
+see [Param testing](Features/ParamTesting.md).
 
 ## Check your rewards before a long run
 
@@ -105,6 +104,8 @@ RocketForge runs all of its games in one process, on a thread pool sized to your
 so there are no environment processes to configure.
 The setting to try is `learnerConfig.numGames`, the number of games run in parallel (256 by default).
 More games can keep more cores busy, at the cost of more memory.
+Its override, `Environment/Games`, is an [execution setting](Concepts/ModelVersioning.md#execution-settings):
+set it per machine in [`forge_machine_settings.json`](CLI/SettingsFiles.md#forge_machine_settingsjson), and segments continue across machines with different values.
 
 To measure speed properly, see [Performance testing](PerformanceTesting.md).
 To read the speed numbers while training, see [Training dashboard](Features/TrainingDashboard.md#speed).

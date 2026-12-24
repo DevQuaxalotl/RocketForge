@@ -10,8 +10,13 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QHeaderView>
 #include <QScrollBar>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -95,7 +100,7 @@ public:
     {
         QTableWidget table;
         ModelBenchmarkResult result;
-        result.overallEloAvailable = true;
+        result.overallMmrAvailable = true;
         ModelBenchmarkRankingRow row;
         row.modelIndex = 0;
         row.modelName = "First bot";
@@ -141,7 +146,7 @@ public:
         ModelBenchmarkLibraryAggregate aggregate;
         aggregate.liveGames = 1;
         ModelBenchmarkResult& result = aggregate.result;
-        result.overallEloAvailable = true;
+        result.overallMmrAvailable = true;
         for (int model = 0; model < 12; ++model)
             result.modelNames.push_back("Bot / v" + std::to_string(model));
 
@@ -161,13 +166,13 @@ public:
                 ranking.modelIndex = model;
                 ranking.modelName = result.modelNames[model];
                 ranking.rank = rank + 1;
-                ranking.relativeElo = 1000 - rank * 13 + update;
-                ranking.rangeLow = ranking.relativeElo - 3;
-                ranking.rangeHigh = ranking.relativeElo + 4;
-                ranking.elo1v1 = signature + 1;
-                ranking.elo2v2 = signature + 2;
-                ranking.elo3v3 = signature + 3;
-                ranking.elo1v1Available = ranking.elo2v2Available = ranking.elo3v3Available = true;
+                ranking.relativeMmr = 1000 - rank * 13 + update;
+                ranking.rangeLow = ranking.relativeMmr - 3;
+                ranking.rangeHigh = ranking.relativeMmr + 4;
+                ranking.mmr1v1 = signature + 1;
+                ranking.mmr2v2 = signature + 2;
+                ranking.mmr3v3 = signature + 3;
+                ranking.mmr1v1Available = ranking.mmr2v2Available = ranking.mmr3v3Available = true;
                 ranking.totalRecord = { signature + 4, signature + 5, 0 };
                 ranking.betterThanSummary = result.modelNames[(model + 1) % 12] + " (75.0%)";
                 result.rankings.push_back(ranking);
@@ -175,7 +180,7 @@ public:
                 ModelBenchmarkBreakdownRow breakdown;
                 breakdown.modelIndex = model;
                 breakdown.modelName = ranking.modelName;
-                breakdown.combinedElo = ranking.relativeElo;
+                breakdown.combinedMmr = ranking.relativeMmr;
                 breakdown.kickoffGames = signature + 6;
                 breakdown.postKickoffGames = signature + 7;
                 result.breakdown.insert(result.breakdown.begin(), breakdown);
@@ -247,7 +252,7 @@ public:
             }
         }
 
-        std::cout << "Names, Elo, records, opponents, and statistics stay together across 60 live rank permutations\n";
+        std::cout << "Names, MMR, records, opponents, and statistics stay together across 60 live rank permutations\n";
     }
 
     static void LiveTabRefresh()
@@ -262,7 +267,7 @@ public:
         ModelBenchmarkLibraryAggregate aggregate;
         aggregate.liveGames = 1;
         ModelBenchmarkResult& result = aggregate.result;
-        result.overallEloAvailable = true;
+        result.overallMmrAvailable = true;
         for (int i = 0; i < 12; ++i) {
             const std::string name = "Model " + std::to_string(i);
             result.modelNames.push_back(name);
@@ -292,7 +297,7 @@ public:
         const QMetaObject::Connection connection = QObject::connect(widget.m_rankingTable->model(),
             &QAbstractItemModel::dataChanged, &widget, [&]() { ++hiddenChanges; });
         for (int update = 1; update <= 40; ++update) {
-            result.rankings[0].relativeElo = update;
+            result.rankings[0].relativeMmr = update;
             result.rankings[0].betterThanSummary.assign(update * 5, 'x');
             result.breakdown[0].kickoffGames = update;
             widget.PopulateResults(aggregate);
@@ -336,6 +341,77 @@ public:
         }
 
         std::cout << "Live tabs coalesce hidden updates, show the latest snapshot, and settle at scrollbar boundaries\n";
+    }
+
+    /** A run stored before simulator versions were recorded holds one engineVersion, -1 for both; opening the library converts it once. */
+    static void ScalarEngineVersionsConvertOnOpen() {
+        QTemporaryDir directory;
+        const std::filesystem::path path = directory.filePath("scalar.sqlite").toStdString();
+        const QString connection = "scalar-engine-fixture";
+
+        ModelBenchmarkResult run;
+        run.modelNames = {"A", "B"};
+        run.rocketSimVersions = {2};
+
+        ModelBenchmarkGameMetadata game;
+        game.gameId = game.snapshotId = 1;
+        game.modelA = game.blueModel = game.winner = 0;
+        game.modelB = game.orangeModel = 1;
+        game.goalScored = game.includedInRating = game.mirrorCompleted = true;
+        run.games = {game};
+
+        std::vector<ModelBenchmarkLibraryModel> models(2);
+        for (int i = 0; i < 2; ++i) {
+            models[i].displayName = QString::fromStdString(run.modelNames[i]);
+            models[i].logicalKey = models[i].fingerprint = models[i].displayName;
+        }
+
+        {
+            ModelBenchmarkLibrary library;
+            ASSERT_TRUE(library.Open(path));
+            ASSERT_TRUE(library.SaveRun("scalar", run, models, {}));
+        }
+
+        const auto storedResult = [&]() {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connection);
+            db.setDatabaseName(QString::fromStdString(path.string()));
+            QJsonObject object;
+            QSqlQuery query(db);
+
+            if (db.open() && query.exec("SELECT result_json FROM runs") && query.next())
+                object = QJsonDocument::fromJson(query.value(0).toByteArray()).object();
+            return object;
+        };
+
+        QJsonObject old = storedResult();
+        old.remove("rocketSimVersions");
+        old["engineVersion"] = -1;
+
+        {
+            QSqlDatabase db = QSqlDatabase::database(connection);
+            QSqlQuery update(db);
+            update.prepare("UPDATE runs SET result_json=?");
+            update.addBindValue(QJsonDocument(old).toJson(QJsonDocument::Compact));
+            ASSERT_TRUE(update.exec());
+            ASSERT_TRUE(update.exec("UPDATE library_meta SET schema_version=6"));
+            db.close();
+        }
+
+        QSqlDatabase::removeDatabase(connection);
+
+        {
+            ModelBenchmarkLibrary library;
+            ASSERT_TRUE(library.Open(path));
+            const auto environments = library.ListEnvironments(RocketSim::GameMode::SOCCAR);
+            ASSERT_EQ(environments.size(), size_t(1));
+            ASSERT_TRUE(environments.begin()->second.provenance.rocketSimVersions == (std::set<int>{2, 3}));
+        }
+
+        const QJsonObject converted = storedResult();
+        ASSERT_TRUE(!converted.contains("engineVersion"));
+        ASSERT_EQ(converted.value("rocketSimVersions").toArray().size(), qsizetype(2));
+        QSqlDatabase::database(connection).close();
+        QSqlDatabase::removeDatabase(connection);
     }
 
     static void MixedEnvironments(const QString& renderDirectory)
@@ -391,7 +467,7 @@ public:
 
         applySetup();
         ASSERT_TRUE(widget.m_hasDisplayedResult);
-        ASSERT_EQ(widget.m_displayedResult.eloRangeConfidence, 0.95f);
+        ASSERT_EQ(widget.m_displayedResult.mmrRangeConfidence, 0.95f);
         ASSERT_EQ(widget.m_displayedResult.scoredGames, 2);
         ASSERT_EQ(widget.m_environmentCoverageTable->item(0, 1)->text(), QString("2"));
         ASSERT_EQ(widget.m_displayedEnvironments.size(), size_t(2));
@@ -589,6 +665,96 @@ public:
         ASSERT_FALSE(widget.m_liveComparison);
         ASSERT_FALSE(widget.m_hasDisplayedResult);
         std::cout << "Live combined results, cumulative updates, saving, and library isolation passed\n";
+    }
+
+    /** Renders the ranking and pairwise views filled from a real summary of stored games. */
+    static void FilledResultTables(const QString& renderDirectory) {
+        if (renderDirectory.isEmpty())
+            return;
+
+        ModelBenchmarkConfig config;
+        const std::vector<std::string> names = {
+            "example-agent / PreReleaseTesting / v1.07",
+            "example-agent / PreReleaseTesting / v1.05",
+            "example-agent / LongBuildNameForClippingChecks / v12.143",
+            "Nexto",
+        };
+
+        for (const std::string& name : names) {
+            ModelBenchmarkModel model;
+            model.displayName = name;
+            model.primary = true;
+            config.models.push_back(model);
+        }
+
+        // Every pair plays all three modes, with a spread of records from even to one-sided.
+        std::vector<ModelBenchmarkGameMetadata> games;
+        const int winsOutOfTwenty[4][4] = {{0, 13, 17, 19}, {7, 0, 12, 20}, {3, 8, 0, 15}, {1, 0, 5, 0}};
+
+        for (int a = 0; a < 4; ++a) {
+            for (int b = a + 1; b < 4; ++b) {
+                for (int mode = 1; mode <= 3; ++mode) {
+                    for (int match = 0; match < 20; ++match) {
+                        ModelBenchmarkGameMetadata game;
+                        game.gameId = games.size() + 1;
+                        game.snapshotId = game.gameId;
+                        game.modelA = game.blueModel = a;
+                        game.modelB = game.orangeModel = b;
+                        game.winner = match < winsOutOfTwenty[a][b] ? a : b;
+                        game.mode = mode;
+
+                        game.goalTimeSeconds = 20.0;
+                        game.goalTiming = match % 4 == 0 ? ModelBenchmarkGoalTiming::Kickoff : ModelBenchmarkGoalTiming::PostKickoff;
+                        game.goalScored = game.includedInRating = game.mirrorCompleted = true;
+                        games.push_back(game);
+                    }
+                }
+            }
+        }
+
+        ModelBenchmarkLibraryAggregate aggregate;
+        aggregate.contributingRuns = 1;
+        aggregate.result = SummarizeModelBenchmarkData(config, games);
+        ASSERT_TRUE(aggregate.result.overallMmrAvailable);
+
+        ModelBenchmarkSavedResultsWidget widget;
+        widget.SetWorkspaceMode();
+        widget.show();
+        widget.PopulateResults(aggregate);
+
+        ASSERT_TRUE(QDir().mkpath(renderDirectory));
+        ASSERT_EQ(widget.m_environmentSummaryLabel->text(), QString("Exact build and settings unrecorded."));
+
+        // The ranking's last column keeps its text width when the window narrows, so the table scrolls instead of clipping it.
+        const int betterThanColumn = 8;
+        QTableWidget* ranking = widget.m_rankingTable;
+        const int contentWidth = ranking->property("forgeBetterThanContentWidth").toInt();
+        widget.m_resultTabs->setCurrentWidget(ranking);
+        widget.resize(QSize(1800, 1000));
+        QApplication::processEvents();
+        ASSERT_TRUE(contentWidth > 0);
+        ASSERT_TRUE(ranking->columnWidth(betterThanColumn) >= contentWidth);
+
+        widget.resize(QSize(1000, 700));
+        QApplication::processEvents();
+        ASSERT_EQ(ranking->columnWidth(betterThanColumn), contentWidth);
+        ASSERT_TRUE(ranking->horizontalScrollBar()->maximum() > 0);
+
+        for (QTableWidget* table : {widget.m_rankingTable, widget.m_pairwiseTable}) {
+            widget.m_resultTabs->setCurrentWidget(table);
+
+            for (const QSize size : {QSize(1800, 1000), QSize(1280, 800)}) {
+                widget.resize(size);
+                QApplication::processEvents();
+                ASSERT_TRUE(table->rowCount() > 0);
+
+                const QString view = table == widget.m_rankingTable ? "ranking" : "pairwise";
+                const QString fileName = QString("filled-%1-%2x%3.png").arg(view).arg(size.width()).arg(size.height());
+                const QString output = QDir(renderDirectory).filePath(fileName);
+                ASSERT_TRUE(widget.grab().save(output));
+                std::cout << "Rendered " << output.toStdString() << '\n';
+            }
+        }
     }
 
     static void Run(const QString& renderDirectory)
@@ -789,7 +955,7 @@ public:
         ASSERT_FALSE(widget.m_primaryNoneButton->isEnabled());
         ASSERT_EQ(widget.CurrentComparison().confidencePercent, 95.0);
 
-        // Old comparison sets cannot restore a different Elo confidence.
+        // Old comparison sets cannot restore a different MMR confidence.
         ModelBenchmarkComparisonSet legacyComparison = updated;
         legacyComparison.confidencePercent = 90.0;
         ASSERT_TRUE(widget.Library().SaveComparisonSet(legacyComparison));
@@ -830,7 +996,7 @@ public:
         QTableWidgetItem* firstRankingItem = widget.m_rankingTable->item(0, 0);
         ASSERT_TRUE(firstRankingItem);
         ModelBenchmarkResult updatedResult = widget.m_displayedResult;
-        updatedResult.rankings[0].relativeElo += 1.0;
+        updatedResult.rankings[0].relativeMmr += 1.0;
         const bool refreshLayout = false;
         ForgeGUI::ModelBenchmarkTables::PopulateRankingTable(widget.m_rankingTable, updatedResult, refreshLayout);
         ASSERT_TRUE(widget.m_rankingTable->item(0, 0) == firstRankingItem);
@@ -838,7 +1004,8 @@ public:
         if (!renderDirectory.isEmpty()) {
             ASSERT_TRUE(QDir().mkpath(renderDirectory));
             widget.m_poolTable->clearSelection();
-            for (const QSize size : { QSize(1440, 900), QSize(1280, 800) }) {
+
+            for (const QSize size : {QSize(1800, 1000), QSize(1280, 800)}) {
                 widget.resize(size);
                 QApplication::processEvents();
                 ASSERT_EQ(widget.size(), size);
@@ -895,9 +1062,11 @@ int main(int argc, char** argv)
             return 0;
 
         ModelBenchmarkSavedResultsTests::LiveTabRefresh();
+        ModelBenchmarkSavedResultsTests::ScalarEngineVersionsConvertOnOpen();
         ModelBenchmarkSavedResultsTests::MixedEnvironments(renderDirectory);
         ModelBenchmarkSavedResultsTests::LiveCombined();
         ModelBenchmarkSavedResultsTests::Run(renderDirectory);
+        ModelBenchmarkSavedResultsTests::FilledResultTables(renderDirectory);
         return 0;
     } catch (const RocketForgeTests::AssertionFailure& error) {
         std::cerr << error.message << '\n';

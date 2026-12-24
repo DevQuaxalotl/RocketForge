@@ -1,5 +1,7 @@
 #include "BotScaffold.h"
 
+#include "Storage/StagedPath.h"
+
 #include <fstream>
 #include <iterator>
 #include <system_error>
@@ -404,7 +406,7 @@ RocketForge::CreateBotResult RocketForge::CreateBotFromExample(
 		result.error = WriteStagedBot(forms, exampleBotRoot, stagingFolder);
 
 		if (result.error.empty()) {
-			fs::rename(stagingFolder, finalFolder, ec);
+			ec = RocketForgeTraining::RenameWithRetry(stagingFolder, finalFolder);
 			if (ec)
 				result.error =
 					"cannot rename " + stagingFolder.generic_string() + " to " + finalFolder.generic_string() + ": " + ec.message();
@@ -413,7 +415,7 @@ RocketForge::CreateBotResult RocketForge::CreateBotFromExample(
 		}
 
 		if (result.error.empty()) {
-			fs::rename(finalFolder / (TOP_CMAKE_FILE + STAGING_SUFFIX), finalFolder / TOP_CMAKE_FILE, ec);
+			ec = RocketForgeTraining::RenameWithRetry(finalFolder / (TOP_CMAKE_FILE + STAGING_SUFFIX), finalFolder / TOP_CMAKE_FILE);
 			if (ec)
 				result.error = "cannot finish " + finalFolder.generic_string() + ": " + ec.message();
 		}

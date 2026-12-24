@@ -1,9 +1,23 @@
 #include "AdvancedObs.h"
 #include <RLGymCPP/Gamestates/StateUtil.h>
 
-void RLGC::AdvancedObs::AddPlayerToObs(FList& obs, const Player& player, bool inv, const PhysState& ball) {
-	auto phys = InvertPhys(player, inv);
+#include <iterator>
 
+namespace {
+	const char* GameModeName(RocketSim::GameMode mode) {
+		const size_t index = static_cast<size_t>(mode);
+		if (index < std::size(RocketSim::GAMEMODE_STRS))
+			return RocketSim::GAMEMODE_STRS[index];
+
+		return "unknown";
+	}
+}
+
+void RLGC::AdvancedObs::AddPlayerToObs(FList& obs, const Player& player, bool inv, const PhysState& ball) {
+	AppendPlayerFeatures(obs, player, InvertPhys(player, inv), ball);
+}
+
+void RLGC::AdvancedObs::AppendPlayerFeatures(FList& obs, const Player& player, const PhysState& phys, const PhysState& ball) {
 	obs += phys.pos * POS_COEF;
 	obs += phys.rotMat.forward;
 	obs += phys.rotMat.up;
@@ -42,12 +56,29 @@ void RLGC::AdvancedObs::BuildObsInto(const Player& player, const GameState& stat
 }
 
 void RLGC::AdvancedObs::AddSharedObs(FList& obs, const Player& player, const GameState& state, bool inv, const PhysState& ball) {
-	auto& pads = state.GetBoostPads(inv);
-	auto& padTimers = state.GetBoostPadTimers(inv);
-
 	obs += ball.pos * POS_COEF;
 	obs += ball.vel * VEL_COEF;
 	obs += ball.angVel * ANG_VEL_COEF;
+	AddActionAndPads(obs, player, state, inv);
+}
+
+void RLGC::AdvancedObs::AddActionAndPads(FList& obs, const Player& player, const GameState& state, bool inv) {
+	const std::vector<bool>& pads = state.GetBoostPads(inv);
+	const std::vector<float>& padTimers = state.GetBoostPadTimers(inv);
+
+	if (state.GetBoostLocationAmount() != CommonValues::BOOST_LOCATIONS_AMOUNT) {
+		RG_ERR_CLOSE(
+			"AdvancedObs requires the " << CommonValues::BOOST_LOCATIONS_AMOUNT << " Soccar boost pads, which gamemode "
+										<< GameModeName(state.gameMode) << " does not have (" << state.GetBoostLocationAmount() << " pads)"
+		);
+	}
+
+	if (pads.size() != CommonValues::BOOST_LOCATIONS_AMOUNT || padTimers.size() != CommonValues::BOOST_LOCATIONS_AMOUNT) {
+		RG_ERR_CLOSE(
+			"AdvancedObs expected " << CommonValues::BOOST_LOCATIONS_AMOUNT << " boost pads and timers, got " << pads.size() << " pads and "
+									<< padTimers.size() << " timers"
+		);
+	}
 
 	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
 		obs += player.prevAction[i];

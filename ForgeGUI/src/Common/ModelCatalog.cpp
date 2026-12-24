@@ -2,8 +2,10 @@
 #include <Utils/FileRevision.h>
 #include <AgentModelPaths.h>
 #include <TrainingSetup/TrainingSetupSnapshot.h>
-#include <GigaLearnCPP/SkillTrackerConfig.h>
-#include <GigaLearnCPP/TrainingStorage.h>
+#include <RocketForgeInference/Networks/ModelNames.h>
+#include <RocketForgeLearner/Ratings/StoredSkillRatings.h>
+#include <RocketForgeLearner/Checkpoints/CheckpointFolders.h>
+#include <RocketForgeLearner/Opponents/StaticSelectionKey.h>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -24,11 +26,34 @@ using nlohmann::json;
 namespace fs = std::filesystem;
 using namespace RocketForgeTraining;
 
-namespace GGL {
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SegmentVersionSummary, id, type, major, minor, notes,
-    createdAt, updatedAt, lastTrainedAt, runName, rootPath, buildName, sourceVersionId, branchName,
-    stageName, available, pinned, eligibleBenchmark, eligibleRLBot, latestTimesteps, latestIsAutosave, modelCount,
-    totalTrainingSeconds, skillRating, hasSkillRating)
+namespace RocketForge {
+    NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+        SegmentVersionSummary,
+        id,
+        type,
+        major,
+        minor,
+        notes,
+        createdAt,
+        updatedAt,
+        lastTrainedAt,
+        runName,
+        rootPath,
+        buildName,
+        sourceVersionId,
+        branchName,
+        stageName,
+        available,
+        pinned,
+        eligibleBenchmark,
+        eligibleRLBot,
+        latestTimesteps,
+        latestIsAutosave,
+        modelCount,
+        totalTrainingSeconds,
+        skillRating,
+        hasSkillRating
+    )
 }
 namespace RocketForgeTraining {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SegmentCheckpoint, timesteps, path)
@@ -40,13 +65,23 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TrainingSegmentMetadata, schemaV
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BuildSummary, buildName, folderName, createdAt, updatedAt, active)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(AgentVersionCatalog, agentName, builds, segmentsByBuild, summariesByBuild)
 }
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(CatalogModel, version, sourceLabel, displayName, checkpointPath, setupPath, agentSetup)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ModelCatalogSnapshot, storage, activeSegments, models, root)
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+    CatalogModel,
+    version,
+    sourceLabel,
+    displayName,
+    checkpointPath,
+    setupPath,
+    agentSetup,
+    setupUnreadable
+)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ModelCatalogSnapshot, storage, activeSegments, models, root, problems)
 
 Q_LOGGING_CATEGORY(catalogLog, "rocketforge.catalog", QtWarningMsg)
 
 namespace {
-    constexpr int CACHE_VERSION = 3;
+    constexpr int CACHE_VERSION = 6;
 
     json Read(const fs::path& path)
     {
@@ -78,6 +113,9 @@ namespace {
         std::map<std::string, std::string> observed;
         std::set<std::string> touched;
         QStringList directories;
+
+        /** What this scan couldn't use, sorted so an unchanged folder gives an unchanged snapshot. */
+        std::set<std::string> problems;
         bool changed = false;
         int jsonReads = 0, directoryReads = 0;
 
@@ -96,6 +134,7 @@ namespace {
             observed.clear();
             touched.clear();
             directories.clear();
+            problems.clear();
             changed = false;
             jsonReads = directoryReads = 0;
         }
@@ -108,6 +147,17 @@ namespace {
             return observed.emplace(key, RocketForge::FileRevision(path)).first->second;
         }
 
+        void AddProblem(const fs::path& path, const std::string& reason) {
+            problems.insert(path.lexically_relative(root).generic_string() + ": " + reason);
+        }
+
+        /** Whether Get found the file damaged. */
+        bool IsDamaged(const fs::path& file) const {
+            const auto entry = entries.find("json:" + file.lexically_normal().string());
+            return entry != entries.end() && entry->contains("problem");
+        }
+
+        /** A folder's subfolder names, or a file's JSON object; empty when it is missing or, with a problem recorded, damaged. */
         json Get(const fs::path& path, bool directory = false) {
             const std::string key = (directory ? "dir:" : "json:") + path.lexically_normal().string();
             touched.insert(key);
@@ -115,9 +165,14 @@ namespace {
             if (!revision.empty()) directories << QString::fromStdWString((directory ? path : path.parent_path()).wstring());
 
             auto old = entries.find(key);
-            if (old != entries.end() && old->value("revision", std::string()) == revision && old->contains("value"))
-                return old->at("value");
 
+            if (old != entries.end() && old->value("revision", std::string()) == revision && old->contains("value")) {
+                if (old->contains("problem"))
+                    AddProblem(path, old->at("problem").get<std::string>());
+                return old->at("value");
+            }
+
+            std::string problem;
             json value = directory ? json::array() : json::object();
             if (!revision.empty()) {
                 if (directory) {
@@ -127,7 +182,17 @@ namespace {
                     std::sort(value.begin(), value.end());
                 } else {
                     ++jsonReads;
-                    value = Read(path);
+
+                    try {
+                        value = Read(path);
+                    } catch (const json::exception&) {
+                        problem = "not valid JSON";
+                    }
+
+                    if (!value.is_object()) {
+                        problem = "not a JSON object";
+                        value = json::object();
+                    }
                 }
 
                 if (RocketForge::FileRevision(path) != revision)
@@ -136,6 +201,11 @@ namespace {
 
             entries[key] = {{"revision", revision}, {"value", value}};
             changed = true;
+
+            if (!problem.empty()) {
+                entries[key]["problem"] = problem;
+                AddProblem(path, problem);
+            }
 
             return value;
         }
@@ -159,7 +229,8 @@ namespace {
             std::map<uint64_t, fs::path> result;
             for (const fs::path& dir : Dirs(path)) {
                 const std::string name = dir.filename().string();
-                if (!GGL::TrainingStorage::IsAllDigits(name)) continue;
+                if (!RocketForge::CheckpointFolders::IsAllDigits(name) || !RocketForge::CheckpointFolders::HoldsCheckpoint(dir))
+                    continue;
                 try { result.emplace(std::stoull(name), dir); } catch (...) {}
             }
 
@@ -187,37 +258,47 @@ namespace {
         }
     };
 
-    std::optional<double> SkillRating(const json& stats)
+    void ReadModelSetup(ReadIndex& index, CatalogModel& model, const fs::path& setup)
     {
-        if (!stats.contains("skill_ratings") || !stats["skill_ratings"].is_object()) return {};
+        if (setup.empty() || index.Stamp(setup).empty()) return;
+        model.setupPath = setup.string();
+        const json saved = index.Get(setup);
 
-        GGL::SkillTrackerConfig defaults;
-        double total = 0;
-        int count = 0;
-        for (const json& rating : stats["skill_ratings"]) {
-            if (rating.is_object()) {
-                const double mu = rating.value("mu", (double)defaults.initialMu);
-                const double sigma = rating.value("sigma", (double)defaults.initialSigma);
-                if (std::abs(mu - defaults.initialMu) < 0.001 && std::abs(sigma - defaults.initialSigma) < 0.001) continue;
-                total += mu;
-                ++count;
-            } else if (rating.is_number()) {
-                total += rating.get<double>();
-                ++count;
-            }
+        if (index.IsDamaged(setup)) {
+            model.setupUnreadable = true;
+            return;
         }
 
-        return count ? std::optional<double>(total / count) : std::nullopt;
+        try {
+            if (saved.contains("agent_setup")) {
+                RocketForge::TrainingSetupSnapshot snapshot;
+                const std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(saved, snapshot);
+                if (!errors.empty())
+                    throw std::runtime_error(errors.front().ToString());
+
+                if (snapshot.agentSetup)
+                    model.agentSetup = RocketForge::AgentSetupSnapshotToJson(*snapshot.agentSetup);
+            } else if (setup.filename() == "agent_setup.json") {
+                if (!RocketForge::AgentSetupSnapshotFromJson(saved))
+                    throw std::runtime_error("not a valid agent setup");
+
+                model.agentSetup = saved;
+            }
+        } catch (const std::exception& error) {
+            index.AddProblem(setup, error.what());
+            model.setupUnreadable = true;
+        }
     }
 
     CatalogModel Summarize(ReadIndex& index, const fs::path& segmentRoot, const fs::path& buildRoot, TrainingSegmentMetadata& segment)
     {
         CatalogModel model;
-        GGL::SegmentVersionSummary& value = model.version;
+        RocketForge::SegmentVersionSummary& value = model.version;
         value.id = segment.segmentId;
         value.type = segment.status;
-        GGL::SegmentVersionNumber parsed;
-        if (GGL::TryParseSegmentVersionId(value.id, parsed)) {
+        RocketForge::SegmentVersionNumber parsed;
+
+        if (RocketForge::TryParseSegmentVersionId(value.id, parsed)) {
             value.major = parsed.major;
             value.minor = parsed.minor;
         }
@@ -245,7 +326,8 @@ namespace {
         segment.checkpoints.clear();
         for (const auto& [time, checkpoint] : checkpoints) {
             segment.checkpoints.push_back({time, checkpoint.lexically_relative(buildRoot).generic_string()});
-            const std::optional<double> rating = SkillRating(index.Get(checkpoint / "RUNNING_STATS.json"));
+            const fs::path statsPath = checkpoint / RocketForge::RUNNING_STATS_FILE_NAME;
+            const std::optional<double> rating = RocketForge::AverageCheckpointSkillRating(index.Get(statsPath), statsPath.string());
             if (rating && (!value.hasSkillRating || *rating > value.skillRating)) {
                 value.hasSkillRating = true;
                 value.skillRating = *rating;
@@ -264,15 +346,7 @@ namespace {
             model.checkpointPath = autosaves.rbegin()->second.string();
         }
 
-        const fs::path setup = root / "training_setup.json";
-        const json saved = index.Get(setup);
-        if (!index.Stamp(setup).empty()) model.setupPath = setup.string();
-        if (saved.contains("agent_setup")) {
-            RocketForge::TrainingSetupSnapshot snapshot;
-            const std::vector<std::string> errors = GGL::JsonLoad(saved, snapshot);
-            if (!errors.empty()) throw std::runtime_error(errors.front());
-            if (snapshot.agentSetup) model.agentSetup = RocketForge::AgentSetupSnapshotToJson(*snapshot.agentSetup);
-        }
+        ReadModelSetup(index, model, root / "training_setup.json");
 
         return model;
     }
@@ -284,10 +358,21 @@ namespace {
         result->root = index.root.string();
         result->storage.agentName = agent.toStdString();
 
-        const json registry = index.Get(index.root / "builds.json");
+        // Files with a field of the wrong type parse, and reading that field throws.
+        const auto tryRead = [&index](const fs::path& path, const auto& read) {
+            try {
+                read();
+            } catch (const json::exception& error) {
+                index.AddProblem(path, error.what());
+            }
+        };
+
         std::map<std::string, bool> active;
-        for (const json& build : registry.value("builds", json::array()))
-            active[Text(build, "folder_name", Text(build, "build_name"))] = build.value("active", false);
+        const fs::path registryPath = index.root / "builds.json";
+        tryRead(registryPath, [&] {
+            for (const json& build : index.Get(registryPath).value("builds", json::array()))
+                active[Text(build, "folder_name", Text(build, "build_name"))] = build.value("active", false);
+        });
 
         for (const fs::path& root : index.Dirs(index.root)) {
             const std::string folder = root.filename().string();
@@ -297,21 +382,27 @@ namespace {
             const std::vector<fs::path> segmentDirs = index.Dirs(root / "segments");
             if (metadata.empty() && segmentDirs.empty()) continue;
 
-            const std::string name = Text(metadata, "build_name", folder);
+            // A folder copied by hand still names the original build, so like BuildStorage, the copy goes by its folder's name.
+            const std::string savedName = Text(metadata, "build_name", folder);
+            const bool isCopy = BuildStorage(index.root, savedName).BuildRoot().filename() != root.filename();
+            const std::string name = isCopy ? folder : savedName;
 
             // Storage paths are derived from the physical folder. Metadata names are display identity.
             result->storage.builds.push_back({name, folder, Text(metadata, "created_at"), Text(metadata, "updated_at"), active[folder]});
             result->activeSegments[name] = Text(metadata, "active_segment_id");
 
             std::vector<TrainingSegmentMetadata>& segments = result->storage.segmentsByBuild[name];
-            std::vector<GGL::SegmentVersionSummary>& summaries = result->storage.summariesByBuild[name];
+            std::vector<RocketForge::SegmentVersionSummary>& summaries = result->storage.summariesByBuild[name];
             for (const fs::path& dir : segmentDirs) {
-                const json saved = index.Get(dir / "segment.json");
+                const fs::path segmentPath = dir / "segment.json";
+                const json saved = index.Get(segmentPath);
                 if (saved.empty()) continue;
 
+                // Like BuildStorage, this keeps a segment whose other fields load.
                 TrainingSegmentMetadata segment;
-                const std::vector<std::string> errors = GGL::JsonLoad(saved, segment);
-                if (!errors.empty()) throw std::runtime_error(errors.front());
+                const std::vector<RocketForge::JsonError> errors = RocketForge::JsonLoad(saved, segment);
+                if (!errors.empty())
+                    index.AddProblem(segmentPath, errors.front().ToString());
 
                 segment.folderName = dir.filename().string();
                 segment.buildName = name;
@@ -337,9 +428,11 @@ namespace {
             const std::string folder = root.filename().string();
             if (folder.empty() || folder.find("__") != std::string::npos) continue;
 
-            const json metadata = index.Get(root / "imported_model.json");
+            const fs::path manifestPath = root / "imported_model.json";
+            const json metadata = index.Get(manifestPath);
             fs::path checkpoint;
-            for (const char* file : {"POLICY.lt", "SHARED_HEAD.lt", "CRITIC.lt", "INFERENCE_POLICY.json"}) {
+
+            for (const char* file : {RocketForge::POLICY_FILE_NAME, "SHARED_HEAD.lt", "CRITIC.lt", "INFERENCE_POLICY.json"}) {
                 if (!index.Stamp(root / file).empty()) {
                     checkpoint = root;
                     break;
@@ -355,8 +448,9 @@ namespace {
             model.sourceLabel = "Imported Model";
             model.displayName = Text(metadata, "display_name", folder);
             model.checkpointPath = checkpoint.string();
+            ReadModelSetup(index, model, RocketForge::FindModelSetupFile(checkpoint));
 
-            GGL::SegmentVersionSummary& value = model.version;
+            RocketForge::SegmentVersionSummary& value = model.version;
             value.id = folder;
             value.type = "imported_model";
             value.rootPath = root.string();
@@ -368,27 +462,44 @@ namespace {
             value.createdAt = value.updatedAt = value.lastTrainedAt = Text(metadata, "imported_at");
             value.available = !checkpoint.empty();
             value.modelCount = value.available ? 1 : 0;
-            value.latestTimesteps = metadata.value("latest_timesteps", uint64_t{0});
-            if (!value.latestTimesteps && !checkpoint.empty())
-                value.latestTimesteps = index.Get(checkpoint / "RUNNING_STATS.json").value("total_timesteps", uint64_t{0});
+            tryRead(manifestPath, [&] { value.latestTimesteps = metadata.value("latest_timesteps", uint64_t{0}); });
+
+            if (!value.latestTimesteps && !checkpoint.empty()) {
+                const fs::path statsPath = checkpoint / RocketForge::RUNNING_STATS_FILE_NAME;
+                tryRead(statsPath, [&] { value.latestTimesteps = index.Get(statsPath).value("total_timesteps", uint64_t{0}); });
+            }
 
             result->models.push_back(std::move(model));
         }
 
         index.Commit();
+        result->problems.assign(index.problems.begin(), index.problems.end());
 
         return result;
     }
 }
 
-std::vector<GGL::SegmentVersionSummary> ModelCatalogSnapshot::Versions(
-    const std::string& build, const std::string& stage, bool includeInactive) const
-{
-    std::vector<GGL::SegmentVersionSummary> versions;
+QString ModelCatalogSnapshot::ProblemText() const {
+    if (problems.empty())
+        return {};
+
+    QStringList lines{"These files couldn't be read, so their models may be missing or incomplete:"};
+    for (const std::string& problem : problems)
+        lines << QString::fromStdString(problem);
+    lines << "Saves from an older RocketForge need converting, and saves from a newer one need that version.";
+    return lines.join('\n');
+}
+
+std::vector<RocketForge::SegmentVersionSummary> ModelCatalogSnapshot::Versions(
+    const std::string& build,
+    const std::string& stage,
+    bool includeInactive
+) const {
+    std::vector<RocketForge::SegmentVersionSummary> versions;
     for (const auto& [name, summaries] : storage.summariesByBuild) {
         if (!build.empty() && name != build) continue;
 
-        for (const GGL::SegmentVersionSummary& version : summaries) {
+        for (const RocketForge::SegmentVersionSummary& version : summaries) {
             if (!includeInactive && version.type == "inactive") continue;
             if (!stage.empty() && version.stageName != stage) continue;
             versions.push_back(version);
@@ -401,7 +512,7 @@ std::vector<GGL::SegmentVersionSummary> ModelCatalogSnapshot::Versions(
 std::vector<std::string> ModelCatalogSnapshot::TrainingStages(const std::string& build) const
 {
     std::set<std::string> stages;
-    for (const GGL::SegmentVersionSummary& version : Versions(build))
+    for (const RocketForge::SegmentVersionSummary& version : Versions(build))
         if (!version.stageName.empty()) stages.insert(version.stageName);
 
     return { stages.begin(), stages.end() };
@@ -434,7 +545,31 @@ struct ModelCatalog::Impl {
     QTimer* poll = nullptr;
     QTimer* debounce = nullptr;
     QFileSystemWatcher* watcher = nullptr;
+
+    /** Pauses held; no scan starts and no folder is watched while there is one. */
+    int pauses = 0;
 };
+
+ModelCatalog::Pause::Pause(ModelCatalog& catalog) : m_catalog(catalog) {
+    Impl& impl = *m_catalog.m_impl;
+    ++impl.pauses;
+
+    if (impl.work.valid())
+        impl.work.wait();
+
+    const QStringList watched = impl.watcher->directories();
+    if (!watched.isEmpty())
+        impl.watcher->removePaths(watched);
+}
+
+ModelCatalog::Pause::~Pause() {
+    Impl& impl = *m_catalog.m_impl;
+    if (--impl.pauses > 0)
+        return;
+
+    for (const auto& [agent, entry] : impl.entries)
+        m_catalog.Refresh(agent);
+}
 
 ModelCatalog& ModelCatalog::Instance()
 {
@@ -516,7 +651,8 @@ bool ModelCatalog::IsRefreshing(const QString& agent) const
 
 void ModelCatalog::StartNext()
 {
-    if (m_impl->work.valid() || m_impl->queued.empty()) return;
+    if (m_impl->pauses > 0 || m_impl->work.valid() || m_impl->queued.empty())
+        return;
 
     const QString agent = *m_impl->queued.begin();
     m_impl->queued.erase(agent);
@@ -539,7 +675,7 @@ void ModelCatalog::StartNext()
         try {
             if (!existingIndex) *index = ReadIndex(root);
             if (repair) {
-                BuildStorage storage(root, GGL::DEFAULT_BUILD_NAME);
+                BuildStorage storage(root, RocketForge::DEFAULT_BUILD_NAME);
                 storage.ListBuilds();
                 index->entries = json::object();
             }
@@ -571,7 +707,9 @@ void ModelCatalog::StartNext()
 
 void ModelCatalog::Finish()
 {
-    if (!m_impl->work.valid() || m_impl->work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    // A paused catalog announces nothing, since listeners read the folder that's being rewritten; the poll timer comes back to the result.
+    if (m_impl->pauses > 0 || !m_impl->work.valid() || m_impl->work.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return;
 
     Impl::Result result = m_impl->work.get();
     m_impl->poll->stop();

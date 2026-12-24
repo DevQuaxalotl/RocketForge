@@ -1,9 +1,11 @@
 #include "RewardAnalysis.h"
 #include "RewardAnalysisJson.h"
 
+#include "ForgeTraining.h"
 #include "Storage/BuildStorage.h"
+#include "TrainingSetup/TrainingSetupSnapshot.h"
 #include "TrainingStage.h"
-#include <GigaLearnInfer/InferUnit.h>
+#include <RocketForgeInference/Inference/InferUnit.h>
 #include <Inference/InferenceModelSource.h>
 #include <Inference/PersistedAdaptiveWeights.h>
 #include <RLGymCPP/Gamestates/GameState.h>
@@ -19,6 +21,7 @@
 #include <fstream>
 #include <limits>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -33,14 +36,13 @@ using namespace RocketForge;
 
 namespace
 {
-    const GGL::EnumNames<RewardCategory> REWARD_ANALYSIS_CATEGORY_NAMES = { {
-        { RewardCategory::EVENT,      "EVENT" },
-        { RewardCategory::CONTINUOUS, "CONTINUOUS" },
-    } };
+    const RocketForge::EnumNames<RewardCategory> REWARD_ANALYSIS_CATEGORY_NAMES = {{
+        {RewardCategory::EVENT, "EVENT"},
+        {RewardCategory::CONTINUOUS, "CONTINUOUS"},
+    }};
 }
 
-void RocketForge::RewardImpactEntry::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForge::RewardImpactEntry::Serialize(RocketForge::JsonArchive& ar) {
     ar.Field("name", name);
     ar.EnumField("category", category, REWARD_ANALYSIS_CATEGORY_NAMES);
     ar.Field("weight", weight);
@@ -58,8 +60,7 @@ void RocketForge::RewardImpactEntry::Serialize(GGL::JsonArchive& ar)
     ar.Field("normal_gameplay_sample_count", normalGameplaySampleCount);
 }
 
-void RocketForge::TeamSizeImpactResult::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForge::TeamSizeImpactResult::Serialize(RocketForge::JsonArchive& ar) {
     ar.Field("label", label);
     ar.Field("team_size_a", teamSizeA);
     ar.Field("team_size_b", teamSizeB);
@@ -71,8 +72,7 @@ void RocketForge::TeamSizeImpactResult::Serialize(GGL::JsonArchive& ar)
     ar.Field("rewards", rewards);
 }
 
-void RocketForge::RewardAnalysisResult::Serialize(GGL::JsonArchive& ar)
-{
+void RocketForge::RewardAnalysisResult::Serialize(RocketForge::JsonArchive& ar) {
     if (ar.IsSaving())
         (*ar.Raw())["schema_version"] = REWARD_ANALYSIS_SCHEMA_VERSION;
     else
@@ -89,32 +89,32 @@ void RocketForge::RewardAnalysisResult::Serialize(GGL::JsonArchive& ar)
 
 void RocketForge::to_json(nlohmann::json& j, const RewardImpactEntry& entry)
 {
-    GGL::JsonSave(entry, j);
+    RocketForge::JsonSave(entry, j);
 }
 
 void RocketForge::from_json(const nlohmann::json& j, RewardImpactEntry& entry)
 {
-    GGL::JsonLoad(j, entry);
+    RocketForge::JsonLoad(j, entry);
 }
 
 void RocketForge::to_json(nlohmann::json& j, const TeamSizeImpactResult& result)
 {
-    GGL::JsonSave(result, j);
+    RocketForge::JsonSave(result, j);
 }
 
 void RocketForge::from_json(const nlohmann::json& j, TeamSizeImpactResult& result)
 {
-    GGL::JsonLoad(j, result);
+    RocketForge::JsonLoad(j, result);
 }
 
 void RocketForge::to_json(nlohmann::json& j, const RewardAnalysisResult& result)
 {
-    GGL::JsonSave(result, j);
+    RocketForge::JsonSave(result, j);
 }
 
 void RocketForge::from_json(const nlohmann::json& j, RewardAnalysisResult& result)
 {
-    GGL::JsonLoad(j, result);
+    RocketForge::JsonLoad(j, result);
 }
 
 // ============================================================================
@@ -124,7 +124,6 @@ void RocketForge::from_json(const nlohmann::json& j, RewardAnalysisResult& resul
 namespace
 {
 
-constexpr float PHYSICS_TICK_RATE_HZ      = 120.f;
 constexpr int   DEFAULT_MAX_EPISODE_STEPS = 2700;   // ~225s at tickSkip=8
 constexpr float ZERO_GUARD                = 1e-6f;
 constexpr int   ARENAS_PER_THREAD         = 4;
@@ -137,23 +136,23 @@ string MakeLabel(int teamSizeA, int teamSizeB)
 /**
  * One arena's in-progress episode, reduced forward in time so no per-step trajectory is stored.
  * G0 = Σ γ^t · r_t from the episode start; discount holds γ^t for the step being added.
- **/
+ */
 struct EpisodeAccumulator
 {
     double discount = 1.0;
 
-    /** G0 of the player-mean weighted reward, sized [numRewards]. **/
+    /** G0 of the player-mean weighted reward, sized [numRewards]. */
     vector<double> g0;
 
-    /** Per-player G0, flattened as [rewardIndex * numPlayers + playerIndex]. **/
+    /** Per-player G0, flattened as [rewardIndex * numPlayers + playerIndex]. */
     vector<double> g0PerPlayer;
 
     double totalG0 = 0.0;
 
-    /** Undiscounted sum of the player-mean weighted reward, sized [numRewards]. **/
+    /** Undiscounted sum of the player-mean weighted reward, sized [numRewards]. */
     vector<double> rawSum;
 
-    /** EVENT rewards only: steps that fired, and the summed mean per-player |weighted| on those steps. **/
+    /** EVENT rewards only: steps that fired, and the summed mean per-player |weighted| on those steps. */
     vector<int>    fires;
     vector<double> firedWeighted;
 
@@ -179,7 +178,7 @@ struct EpisodeAccumulator
 };
 
 /** Per-arena owning containers for components EnvSet does NOT take ownership of.
-    Wrapping in unique_ptr makes cleanup exception-safe. **/
+    Wrapping in unique_ptr makes cleanup exception-safe. */
 struct ArenaResources
 {
     vector<unique_ptr<ObsBuilder>>                                 obsBuilders;
@@ -187,17 +186,17 @@ struct ArenaResources
     vector<unique_ptr<StateSetter>>                                stateSetters;
     vector<vector<unique_ptr<TerminalCondition>>>             terminalConditions;
     vector<vector<unique_ptr<Reward>>>                        rewardOwners;
-    /** Non-owning view of rewardOwners with the runtime weights, used for fast iteration. **/
+    /** Non-owning view of rewardOwners with the runtime weights, used for fast iteration. */
     vector<vector<WeightedReward>>                                 arenaRewards;
 };
 
 /** Cross-episode accumulators. doubles to avoid catastrophic cancellation in the
-    two-pass variance computation `var = E[X^2] - E[X]^2`. **/
+    two-pass variance computation `var = E[X^2] - E[X]^2`. */
 struct AccumulatorState
 {
     vector<double> sumG0;
     vector<double> sumG0sq;
-    /** mean(|G0_per_player|) per episode — non-zero for ZeroSum rewards. **/
+    /** mean(|G0_per_player|) per episode — non-zero for ZeroSum rewards. */
     vector<double> sumAbsG0;
     vector<double> sumAbsG0sq;
     vector<double> sumRawPerStep;
@@ -217,7 +216,7 @@ struct AccumulatorState
 
     double sumTotalG0       = 0.0;
     double sumTotalG0sq     = 0.0;
-    /** Player-steps; matches the learner's timestep definition. **/
+    /** Player-steps; matches the learner's timestep definition. */
     int    totalStepsCollected = 0;
     int    totalGameSteps      = 0;
     int    episodesRun         = 0;
@@ -249,7 +248,7 @@ struct AccumulatorState
 };
 
 /** Builds the EnvSet factory function, populating an ArenaResources record under a mutex
-    (the factory is invoked concurrently, once per arena, by the EnvSet constructor). **/
+    (the factory is invoked concurrently, once per arena, by the EnvSet constructor). */
 EnvSetConfig BuildEnvSetConfig(
     TrainingStage* stage,
     int numArenas,
@@ -285,7 +284,7 @@ EnvSetConfig BuildEnvSetConfig(
         envCreateResult.actionParser       = stage->agent->MakeActionParser();
         envCreateResult.userInfo           = nullptr;
 
-        auto ownedStateSetter   = stage->GetStateSetter();
+        auto ownedStateSetter = stage->GetStateSetter(teamSizeA, teamSizeB);
         auto ownedTerminalConds = stage->GetTerminalConditions();
         envCreateResult.stateSetter = ownedStateSetter.get();
         envCreateResult.terminalConditions.reserve(ownedTerminalConds.size());
@@ -313,7 +312,7 @@ EnvSetConfig BuildEnvSetConfig(
     return envCfg;
 }
 
-/** Folds one completed episode into the cross-episode accumulators. **/
+/** Folds one completed episode into the cross-episode accumulators. */
 void FoldEpisodeStats(const EpisodeAccumulator& episode, int numPlayers, size_t numRewards, AccumulatorState& accumulator)
 {
     for (size_t rewardIndex = 0; rewardIndex < numRewards; rewardIndex++) {
@@ -344,7 +343,7 @@ void FoldEpisodeStats(const EpisodeAccumulator& episode, int numPlayers, size_t 
 }
 
 /** Builds the final TeamSizeImpactResult from accumulated stats. Returns a result with
-    episodesRun == 0 and zeroed fields when no episode completed (no division performed). **/
+    episodesRun == 0 and zeroed fields when no episode completed (no division performed). */
 TeamSizeImpactResult BuildTeamSizeResult(
     const AccumulatorState& accumulator,
     const vector<WeightedReward>& referenceRewards,
@@ -423,81 +422,9 @@ TeamSizeImpactResult BuildTeamSizeResult(
     return result;
 }
 
-/** Weighted average across team sizes using each team size's training weight.
-    Standard deviations are intentionally omitted (left at zero) — combining stds
-    requires the law of total variance, which needs per-group means re-derived from
-    accumulators not carried here. The per-team-size rows show variability instead. **/
-TeamSizeImpactResult ComputeAverage(
-    const vector<TeamSizeImpactResult>& results)
-{
-    if (results.empty()) return {};
-
-    float totalWeight = 0.f;
-    for (const TeamSizeImpactResult& teamResult : results)
-        totalWeight += teamResult.weight;
-    if (totalWeight < ZERO_GUARD)
-        totalWeight = static_cast<float>(results.size());
-
-    TeamSizeImpactResult average;
-    average.label     = "average";
-    average.teamSizeA = 0;
-    average.teamSizeB = 0;
-
-    // Track exact float for episodesRun then round once at the end.
-    float episodesRunFloat = 0.f;
-
-    for (const TeamSizeImpactResult& teamResult : results) {
-        const float normalizedWeight = teamResult.weight / totalWeight;
-        episodesRunFloat                  += static_cast<float>(teamResult.episodesRun) * normalizedWeight;
-        average.meanEpisodeLength         += teamResult.meanEpisodeLength             * normalizedWeight;
-        average.meanTotalDiscountedReturn += teamResult.meanTotalDiscountedReturn     * normalizedWeight;
-    }
-    average.episodesRun = static_cast<int>(std::round(episodesRunFloat));
-
-    const size_t numRewards = results[0].rewards.size();
-    average.rewards.resize(numRewards);
-    for (size_t rewardIndex = 0; rewardIndex < numRewards; rewardIndex++) {
-        average.rewards[rewardIndex].name     = results[0].rewards[rewardIndex].name;
-        average.rewards[rewardIndex].category = results[0].rewards[rewardIndex].category;
-        average.rewards[rewardIndex].weight   = results[0].rewards[rewardIndex].weight;
-
-        // Adaptive-rate scratch: weighted sums over ONLY collecting (fair) team sizes,
-        // renormalized by FinalizeAdaptiveRate so uneven matchups don't dilute the average.
-        float adaptiveAvgWeightedSum  = 0.f;
-        float adaptiveMaxWeightedSum  = 0.f;
-        float adaptiveCollectedWeight = 0.f;
-
-        for (const TeamSizeImpactResult& teamResult : results) {
-            RG_ASSERT(teamResult.rewards.size() == numRewards);
-            const float normalizedWeight = teamResult.weight / totalWeight;
-            const RewardImpactEntry& src = teamResult.rewards[rewardIndex];
-            RewardImpactEntry&       dst = average.rewards[rewardIndex];
-            dst.meanDiscountedReturn    += src.meanDiscountedReturn    * normalizedWeight;
-            dst.meanAbsDiscountedReturn += src.meanAbsDiscountedReturn * normalizedWeight;
-            dst.impactFraction          += src.impactFraction          * normalizedWeight;
-            dst.meanWeightedPerStep     += src.meanWeightedPerStep     * normalizedWeight;
-            dst.meanFiresPerEpisode     += src.meanFiresPerEpisode     * normalizedWeight;
-            dst.meanWeightedPerFire     += src.meanWeightedPerFire     * normalizedWeight;
-            dst.totalFires              += src.totalFires;
-
-            FoldAdaptiveRate(
-                src.normalGameplayAvgPerStep, src.normalGameplayMaxPerStep,
-                src.normalGameplaySampleCount, teamResult.weight,
-                adaptiveAvgWeightedSum, adaptiveMaxWeightedSum,
-                adaptiveCollectedWeight, average.rewards[rewardIndex].normalGameplaySampleCount);
-        }
-
-        FinalizeAdaptiveRate(
-            adaptiveAvgWeightedSum, adaptiveMaxWeightedSum, adaptiveCollectedWeight,
-            average.rewards[rewardIndex].normalGameplayAvgPerStep,
-            average.rewards[rewardIndex].normalGameplayMaxPerStep);
-    }
-    return average;
-}
-
 // Collects at least numTimesteps player-steps of complete episodes for one team-size config.
 // Each step: inference is batched across all arenas from the EnvSet's per-arena obs rows,
-// then every arena's second half (physics, state update, per-reward collection, next obs) runs in parallel on the thread pool.
+// then every arena's second half (physics, state update, next obs) runs in parallel on the thread pool, and its rewards after it.
 // Rewards are passed empty to EnvSet so they are never called internally — we call them
 // manually after each step to get a per-reward breakdown for analysis.
 //
@@ -505,15 +432,15 @@ TeamSizeImpactResult ComputeAverage(
 // Discarding them instead would keep only the episodes that happened to finish early, biasing the stats toward short episodes.
 TeamSizeImpactResult RunTeamSizeAnalysis(
     TrainingStage* stage,
-    GGL::InferUnit& inferUnit,
+    RocketForge::InferUnit& inferUnit,
     int teamSizeA,
     int teamSizeB,
     int numTimesteps,
     float gaeGamma,
     const function<void(int, int, bool)>& progressCallback,
     const function<bool()>& isCancelled,
-    const vector<AdaptivePersistEntry>& adaptiveWeights)
-{
+    const vector<AdaptivePersistEntry>& adaptiveWeights
+) {
     const int numPlayers  = teamSizeA + teamSizeB;
     const int tickSkip    = stage->agent->tickSkip;
     const int actionDelay = stage->agent->actionDelay;
@@ -577,18 +504,15 @@ TeamSizeImpactResult RunTeamSizeAnalysis(
                 static_cast<long long>(std::ceil(halfLife)));
     }
 
-    // Match the learner's truncation threshold: maxEpisodeDuration seconds * steps/second.
-    int maxEpisodeSteps = static_cast<int>(
-        stage->learnerConfig.ppo.maxEpisodeDuration * (PHYSICS_TICK_RATE_HZ / static_cast<float>(tickSkip)));
-    if (maxEpisodeSteps <= 0)
-        maxEpisodeSteps = DEFAULT_MAX_EPISODE_STEPS;
+    // Training has no episode cap to match, but an analysed episode with no terminal condition must still end.
+    const int maxEpisodeSteps = DEFAULT_MAX_EPISODE_STEPS;
 
-    const bool  deterministic     = stage->learnerConfig.ppo.deterministic;
-    const float policyTemperature = stage->learnerConfig.ppo.policyTemperature;
+    const bool  deterministic     = stage->learnerConfig.networks.inference.deterministic;
+    const float policyTemperature = stage->learnerConfig.networks.inference.temperature;
 
-    // EnvSet destructor only deletes arenas/eventTrackers/eventCallbackInfos. The factory
-    // is invoked concurrently (one call per arena), so the cleanup vectors are protected
-    // by a mutex — see BuildEnvSetConfig.
+    // The EnvSet destructor only deletes arenas and event trackers.
+    // The factory runs concurrently, one call per arena,
+    // so a mutex guards the cleanup vectors; see BuildEnvSetConfig.
     mutex factoryMutex;
     EnvSetConfig envCfg = BuildEnvSetConfig(
         stage, numArenas, teamSizeA, teamSizeB, tickSkip, actionDelay,
@@ -639,130 +563,42 @@ TeamSizeImpactResult RunTeamSizeAnalysis(
             : std::numeric_limits<int>::max();
         int stepsSinceFlush = 0;
 
-        // Second half of one step for one arena: apply controls, step, update state, collect rewards, and either
-        // build the next obs or end the episode. Touches only this arena's slots, so it runs on the thread pool.
-        auto stepArena = [&](int arenaIndex, const vector<int>& actionIndices, bool recordReturnStats, bool startNewEpisodes) {
-            const int playerOffset = arenaIndex * numPlayers;
-            GameState& gameState = envSet.state.gameStates[arenaIndex];
+        // One parser per player, which EnvSet needs to apply the parsers' runtime action overrides.
+        vector<ActionParser*> playerParsers;
+        playerParsers.reserve(envSet.state.numPlayers);
+        for (ActionParser* parser : envSet.actionParsers)
+            playerParsers.insert(playerParsers.end(), numPlayers, parser);
 
-            // Mirror EnvSet::StepSecondHalf's zero-delay path. StepFirstHalf is a no-op
-            // when actionDelay is 0, so per-step event flags must be cleared here.
-            if (actionDelay == 0) {
-                envSet.state.prevGameStates[arenaIndex] = gameState;
-                gameState.ResetBeforeStep();
-                for (RocketSim::Car* car : envSet.arenas[arenaIndex]->_cars)
-                    car->ResetStepContactState();
-            }
-
-            ActionParser* actionParser = envSet.actionParsers[arenaIndex];
-            const int actionTicks = tickSkip - actionDelay;
-            vector<Action> arenaActions(numPlayers);
-            vector<vector<ActionMacro>> actionMacros(numPlayers);
-            bool hasMacroAction = false;
-
-            for (int playerIndex = 0; playerIndex < numPlayers; playerIndex++) {
-                const int actionIndex = actionIndices[playerOffset + playerIndex];
-                const Player& player = gameState.players[playerIndex];
-                vector<ActionMacro>& macros = actionMacros[playerIndex];
-                if (actionDelay != 0 && actionParser->IsMacroAction(actionIndex, player, gameState)) {
-                    RG_ERR_CLOSE(
-                        "RunTeamSizeAnalysis: action macros require actionDelay == 0 "
-                        << "(tickSkip=" << tickSkip << ", actionDelay=" << actionDelay << ")"
-                    );
-                }
-                actionParser->ParseActionMacros(actionIndex, player, gameState, actionTicks, macros);
-
-                if (macros.empty())
-                    macros.push_back({ actionParser->ParseAction(actionIndex, player, gameState), actionTicks });
-
-                int macroTicks = 0;
-                for (const ActionMacro& macro : macros) {
-                    RG_ASSERT(macro.ticks >= 0);
-                    macroTicks += macro.ticks;
-                }
-                RG_ASSERT(macroTicks == actionTicks);
-
-                arenaActions[playerIndex] = macros.back().action;
-                if (macros.size() != 1 || macros.front().ticks != actionTicks)
-                    hasMacroAction = true;
-            }
-
-            // Step remaining ticks, including parser-provided action macros.
-            if (!hasMacroAction) {
-                for (int playerIndex = 0; playerIndex < numPlayers; playerIndex++) {
-                    RocketSim::Car* car = envSet.arenas[arenaIndex]->GetCar(gameState.players[playerIndex].carId);
-                    if (car)
-                        car->controls = static_cast<RocketSim::CarControls>(arenaActions[playerIndex]);
-                }
-                envSet.arenas[arenaIndex]->Step(actionTicks);
-            } else {
-                vector<int> macroIndices(numPlayers, 0);
-                vector<int> macroTicksLeft(numPlayers, 0);
-                for (int playerIndex = 0; playerIndex < numPlayers; playerIndex++)
-                    macroTicksLeft[playerIndex] = actionMacros[playerIndex].front().ticks;
-
-                for (int tick = 0; tick < actionTicks; tick++) {
-                    for (int playerIndex = 0; playerIndex < numPlayers; playerIndex++) {
-                        vector<ActionMacro>& macros = actionMacros[playerIndex];
-                        while (macroTicksLeft[playerIndex] <= 0 &&
-                               macroIndices[playerIndex] + 1 < static_cast<int>(macros.size())) {
-                            macroIndices[playerIndex]++;
-                            macroTicksLeft[playerIndex] = macros[macroIndices[playerIndex]].ticks;
-                        }
-
-                        RocketSim::Car* car = envSet.arenas[arenaIndex]->GetCar(gameState.players[playerIndex].carId);
-                        if (car) {
-                            car->controls = static_cast<RocketSim::CarControls>(
-                                macros[macroIndices[playerIndex]].action);
-                        }
-                    }
-
-                    envSet.arenas[arenaIndex]->Step(1);
-
-                    for (int playerIndex = 0; playerIndex < numPlayers; playerIndex++)
-                        if (macroTicksLeft[playerIndex] > 0)
-                            macroTicksLeft[playerIndex]--;
-                }
-            }
-
-            // Update event tracker (populates player.eventState: shot/save/goal/bump/demo).
-            if (envSet.eventTrackers[arenaIndex])
-                envSet.eventTrackers[arenaIndex]->Update(envSet.arenas[arenaIndex]);
-
-            // Advance game state from the stepped arena (mirrors StepSecondHalf's UpdateFromArena).
-            // prevGameStates[arenaIndex] was set by StepFirstHalf or the zero-delay branch
-            // above; IsEmpty() matches the same guard used in StepSecondHalf.
-            GameState* prevGameStatePtr = envSet.state.prevGameStates[arenaIndex].IsEmpty()
-                ? nullptr : &envSet.state.prevGameStates[arenaIndex];
-            gameState.UpdateFromArena(envSet.arenas[arenaIndex], arenaActions, prevGameStatePtr);
-
-            // Check terminal conditions.
+        // Safe to run on the thread pool: it touches only this arena's slots.
+        auto startEpisode = [&](int arenaIndex) {
+            envSet.ResetArena(arenaIndex);
+            arenaEpisodeIsNormalGameplay[arenaIndex] = IsNormalGameplayEpisode(envSet.stateSetters[arenaIndex]->setterType);
             envSet.state.terminals[arenaIndex] = TerminalType::NOT_TERMINAL;
-            for (auto& condition : arenaResources.terminalConditions[arenaIndex]) {
-                if (condition->IsTerminal(gameState)) {
-                    envSet.state.terminals[arenaIndex] = condition->IsTruncation()
-                        ? TerminalType::TRUNCATED
-                        : TerminalType::NORMAL;
-                    break;
-                }
-            }
+            for (WeightedReward& weightedReward : arenaResources.arenaRewards[arenaIndex])
+                weightedReward.reward->Reset(envSet.state.gameStates[arenaIndex]);
+        };
 
-            if (envSet.state.terminals[arenaIndex] == TerminalType::NOT_TERMINAL
-                && envSet.stateSetters[arenaIndex]->EpisodeCapElapsed(gameState))
-                envSet.state.terminals[arenaIndex] = TerminalType::TRUNCATED;
-
+        // Collects the rewards of one arena's finished step, and ends its episode when the step was the last.
+        // Touches only this arena's slots, so it runs on the thread pool.
+        auto collectArena = [&](int arenaIndex, bool recordReturnStats, bool startNewEpisodes) {
+            GameState& gameState = envSet.state.gameStates[arenaIndex];
             const bool isFinal = (envSet.state.terminals[arenaIndex] != TerminalType::NOT_TERMINAL);
 
-            // Collect per-reward data for this step.
             vector<WeightedReward>& arenaRewards = arenaResources.arenaRewards[arenaIndex];
-            for (size_t rewardIndex = 0; rewardIndex < numRewards; rewardIndex++)
+            EpisodeAccumulator& episode = arenaEpisodes[arenaIndex];
+
+            // Training evaluates no rewards on a broken physics state, and one would turn every average here into NaN.
+            const bool isFinite = EnvSet::IsFiniteState(gameState);
+            const size_t collectedRewards = isFinite ? numRewards : 0;
+
+            // Collect per-reward data for this step.
+            for (size_t rewardIndex = 0; rewardIndex < collectedRewards; rewardIndex++)
                 arenaRewards[rewardIndex].reward->PreStep(gameState);
 
-            EpisodeAccumulator& episode = arenaEpisodes[arenaIndex];
             const bool sampleAdaptiveRate = fairMatchup && arenaEpisodeIsNormalGameplay[arenaIndex];
             double totalStep = 0.0;
 
-            for (size_t rewardIndex = 0; rewardIndex < numRewards; rewardIndex++) {
+            for (size_t rewardIndex = 0; rewardIndex < collectedRewards; rewardIndex++) {
                 WeightedReward& weightedReward = arenaRewards[rewardIndex];
                 vector<float>& stepRewards = arenaRewardScratch[arenaIndex];
                 weightedReward.reward->GetAllRewardsInto(gameState, isFinal, stepRewards);
@@ -784,7 +620,8 @@ TeamSizeImpactResult RunTeamSizeAnalysis(
 
                 if (weightedReward.reward->GetCategory() == RewardCategory::EVENT) {
                     float rawSum = 0.f;
-                    for (float rewardValue : stepRewards) rawSum += std::abs(rewardValue);
+                    for (float rewardValue : stepRewards)
+                        rawSum += std::abs(rewardValue);
 
                     // Per-player absolute values so ZeroSum rewards show gross magnitude.
                     if (rawSum > 0.f) {
@@ -809,14 +646,12 @@ TeamSizeImpactResult RunTeamSizeAnalysis(
             episode.discount *= gaeGamma;
             episode.length++;
 
-            // Timeout guard — mirrors the learner's maxEpisodeLength cap.
+            // Timeout guard for episodes that no terminal condition ends.
             // Rewards on this step were collected with isFinal=false (TC didn't fire),
             // matching learner behaviour (timeout is not signalled to rewards).
             const bool episodeDone = isFinal || episode.length >= maxEpisodeSteps;
-            if (!episodeDone) {
-                envSet.BuildArenaObs(arenaIndex);
+            if (!episodeDone)
                 return;
-            }
 
             // Top-up episodes exist purely to gather adaptive samples; keep them out of the return/impact stats.
             // A completed episode stays in arenaEpisodes until the serial fold reads and clears it.
@@ -825,31 +660,33 @@ TeamSizeImpactResult RunTeamSizeAnalysis(
             else
                 episode.Clear();
 
-            if (!startNewEpisodes) {
+            if (!startNewEpisodes)
                 arenaActive[arenaIndex] = 0;
-                return;
-            }
 
-            envSet.ResetArena(arenaIndex);
-            arenaEpisodeIsNormalGameplay[arenaIndex] = IsNormalGameplayEpisode(envSet.stateSetters[arenaIndex]->setterType);
-            envSet.state.terminals[arenaIndex] = TerminalType::NOT_TERMINAL;
-            for (WeightedReward& weightedReward : arenaRewards)
-                weightedReward.reward->Reset(gameState);
+            startEpisode(arenaIndex);
         };
 
         // One collection step across all active arenas, then the serial fold of any finished episodes and the window flush.
-        // Inactive (drained) arenas still occupy their inference rows; their actions are simply ignored.
+        // EnvSet steps every arena, so inactive (drained) ones play on uncollected.
+        // They restart when an episode ends, because no arena may step past a goal or from a broken physics state.
         auto collectOneStep = [&](bool recordReturnStats, bool startNewEpisodes) {
-            envSet.StepFirstHalf(true);
-            envSet.Sync();
+            const bool async = false;
+            envSet.StepFirstHalf(async, playerParsers);
 
             const vector<int> actionIndices = inferUnit.BatchInferActionIndicesFromObs(
                 envSet.state.obs.data, envSet.state.actionMasks.data, envSet.state.numPlayers, deterministic, policyTemperature);
 
-            g_ThreadPool.StartBatchedJobs([&](int arenaIndex) {
-                if (arenaActive[arenaIndex])
-                    stepArena(arenaIndex, actionIndices, recordReturnStats, startNewEpisodes);
-            }, numArenas, false);
+            envSet.StepSecondHalf(actionIndices, playerParsers, async);
+
+            RunJobsAndRethrow(
+                [&](int arenaIndex) {
+                    if (arenaActive[arenaIndex])
+                        collectArena(arenaIndex, recordReturnStats, startNewEpisodes);
+                    else if (envSet.state.terminals[arenaIndex] != TerminalType::NOT_TERMINAL)
+                        startEpisode(arenaIndex);
+                },
+                numArenas
+            );
 
             // Fold in arena order so results don't depend on which worker finished first.
             bool anyCompleted = false;
@@ -922,12 +759,7 @@ TeamSizeImpactResult RunTeamSizeAnalysis(
                 // Point every arena at a normal-gameplay setter and restart episodes.
                 for (int arenaIndex = 0; arenaIndex < numArenas; arenaIndex++) {
                     envSet.stateSetters[arenaIndex] = topUpSetters[arenaIndex].get();
-                    envSet.ResetArena(arenaIndex);
-                    arenaEpisodeIsNormalGameplay[arenaIndex] =
-                        IsNormalGameplayEpisode(envSet.stateSetters[arenaIndex]->setterType);
-                    envSet.state.terminals[arenaIndex] = TerminalType::NOT_TERMINAL;
-                    for (WeightedReward& weightedReward : arenaResources.arenaRewards[arenaIndex])
-                        weightedReward.reward->Reset(envSet.state.gameStates[arenaIndex]);
+                    startEpisode(arenaIndex);
                     arenaEpisodes[arenaIndex].Clear();
                     arenaActive[arenaIndex] = 1;
                 }
@@ -949,7 +781,7 @@ TeamSizeImpactResult RunTeamSizeAnalysis(
                 accumulator.FlushAdaptiveWindow();
             }
         }
-    }   // envSet destructor: deletes arenas, eventTrackers, eventCallbackInfos.
+    } // envSet destructor: deletes arenas and event trackers.
 
     return BuildTeamSizeResult(
         accumulator, arenaResources.arenaRewards[0], teamSizeA, teamSizeB);
@@ -1038,6 +870,106 @@ void FinalizeAdaptiveRate(
     dstMax = maxWeightedSum / collectedWeight;
 }
 
+TeamSizeImpactResult AverageTeamSizes(const vector<TeamSizeImpactResult>& results) {
+    if (results.empty())
+        return {};
+
+    float totalWeight = 0.f;
+    for (const TeamSizeImpactResult& teamResult : results)
+        totalWeight += teamResult.weight;
+
+    // Combining standard deviations needs per-group means that aren't kept, so they stay 0 here.
+    TeamSizeImpactResult average;
+    average.label = "average";
+
+    float episodesRun = 0.f;
+
+    // Two rewards of one team size can share a name, so each is matched by its name and its place among those.
+    using RewardKey = pair<string, int>;
+
+    struct RewardScratch {
+        size_t index = 0;
+        float usedWeight = 0.f;
+        float adaptiveAverageSum = 0.f;
+        float adaptiveMaxSum = 0.f;
+        float adaptiveWeight = 0.f;
+    };
+
+    map<RewardKey, RewardScratch> scratchByReward;
+
+    for (const TeamSizeImpactResult& teamResult : results) {
+        const float share = totalWeight < ZERO_GUARD ? 1.f / static_cast<float>(results.size()) : teamResult.weight / totalWeight;
+        episodesRun += static_cast<float>(teamResult.episodesRun) * share;
+        average.meanEpisodeLength += teamResult.meanEpisodeLength * share;
+        average.meanTotalDiscountedReturn += teamResult.meanTotalDiscountedReturn * share;
+
+        map<string, int> copies;
+
+        for (const RewardImpactEntry& source : teamResult.rewards) {
+            const auto [found, isNew] = scratchByReward.try_emplace(RewardKey(source.name, copies[source.name]++));
+            RewardScratch& scratch = found->second;
+
+            if (isNew) {
+                scratch.index = average.rewards.size();
+                RewardImpactEntry& added = average.rewards.emplace_back();
+                added.name = source.name;
+                added.category = source.category;
+                added.weight = source.weight;
+            }
+
+            RewardImpactEntry& entry = average.rewards[scratch.index];
+            entry.meanDiscountedReturn += source.meanDiscountedReturn * share;
+            entry.meanAbsDiscountedReturn += source.meanAbsDiscountedReturn * share;
+            entry.impactFraction += source.impactFraction * share;
+            entry.meanWeightedPerStep += source.meanWeightedPerStep * share;
+            entry.meanFiresPerEpisode += source.meanFiresPerEpisode * share;
+            entry.meanWeightedPerFire += source.meanWeightedPerFire * share;
+            entry.totalFires += source.totalFires;
+            scratch.usedWeight += share;
+
+            FoldAdaptiveRate(
+                source.normalGameplayAvgPerStep,
+                source.normalGameplayMaxPerStep,
+                source.normalGameplaySampleCount,
+                teamResult.weight,
+                scratch.adaptiveAverageSum,
+                scratch.adaptiveMaxSum,
+                scratch.adaptiveWeight,
+                entry.normalGameplaySampleCount
+            );
+        }
+    }
+
+    average.episodesRun = static_cast<int>(std::round(episodesRun));
+
+    for (const auto& [key, scratch] : scratchByReward) {
+        RewardImpactEntry& entry = average.rewards[scratch.index];
+        if (scratch.usedWeight > ZERO_GUARD)
+            entry.meanWeightedPerFire /= scratch.usedWeight;
+
+        FinalizeAdaptiveRate(
+            scratch.adaptiveAverageSum,
+            scratch.adaptiveMaxSum,
+            scratch.adaptiveWeight,
+            entry.normalGameplayAvgPerStep,
+            entry.normalGameplayMaxPerStep
+        );
+    }
+
+    return average;
+}
+
+unique_ptr<TrainingStage> CreateRewardAnalysisStage(const string& agentName, const string& stageName, const filesystem::path& segmentRoot) {
+    RocketForgeTraining::StageSettings entry;
+
+    if (const optional<TrainingSetupSnapshot> saved = LoadExistingTrainingSetupSnapshot(segmentRoot / TrainingSetupSnapshot::FILE_NAME)) {
+        if (saved->stageName == stageName)
+            entry.parameterOverrides = saved->parameterOverrides;
+    }
+
+    return RocketForgeTraining::CreateTrainingStage(agentName, stageName, {}, entry);
+}
+
 RewardAnalysisResult RunRewardAnalysis(
     TrainingStage* stage,
     const filesystem::path& modelsPath,
@@ -1048,29 +980,37 @@ RewardAnalysisResult RunRewardAnalysis(
     if (numTimesteps <= 0)
         numTimesteps = stage->GetTimestepsPerIteration();
 
-    // Resolve an inference-ready agent (applies the segment's saved agent setup if present,
-    // sets modelPath) via the shared helper, so mismatched/imported models load uniformly.
+    // Loading the model can take seconds, so a cancelled run ends between the steps of it.
+    if (isCancelled && isCancelled())
+        return {};
+
+    // Resolve an inference-ready agent (applies the segment's saved agent setup if present)
+    // via the shared helper, so mismatched/imported models load uniformly.
     ResolvedInferenceAgent resolved = ResolveInferenceAgent(FromSegmentCheckpoint(stage->agent->agentName, modelsPath));
 
     if (resolved.appliedSnapshot.has_value())
         RG_LOG("RunRewardAnalysis: applied saved agent setup from " << resolved.checkpointFolder);
 
-    // Build obs/action + InferUnit from the resolved agent before moving it into the stage.
-    // The InferUnit keeps no Agent reference after construction (it only calls MakeInferenceModels
-    // during the ctor), so the later move is safe. obsBuilder/actionParser are borrowed by the
-    // InferUnit and must outlive it — they do (locals for the whole function).
+    if (isCancelled && isCancelled())
+        return {};
+
+    // Build the obs builder, action parser and InferUnit before the agent moves into the stage.
+    // The InferUnit keeps no Agent reference after its constructor (which only calls MakeInferenceNetworks),
+    // so the later move is safe.
+    // The InferUnit borrows obsBuilder and actionParser, which are locals that outlive it.
     unique_ptr<ObsBuilder>   obsBuilder(resolved.agent->MakeConfiguredObsBuilder());
     unique_ptr<ActionParser> actionParser(resolved.agent->MakeActionParser());
 
     const bool useGPU = ResolveInferenceUseGPU();
-    unique_ptr<GGL::InferUnit> inferUnitPtr = MakeInferUnit(resolved, obsBuilder.get(), actionParser.get(), useGPU);
-    GGL::InferUnit& inferUnit = *inferUnitPtr;
+    unique_ptr<RocketForge::InferUnit> inferUnitPtr = MakeInferUnit(resolved, obsBuilder.get(), actionParser.get(), useGPU);
+    RocketForge::InferUnit& inferUnit = *inferUnitPtr;
+    inferUnit.minActionProbability = stage->learnerConfig.networks.inference.minActionProbability;
 
     // The analysis rollout drives stage->agent (obs/action/team sizes). Swap in the resolved
     // (snapshot-adjusted) agent so the env matches the saved weights.
     stage->agent = std::move(resolved.agent);
 
-    const float gaeGamma = stage->learnerConfig.ppo.gaeGamma;
+    const float gaeGamma = stage->learnerConfig.advantages.gamma;
     const vector<WeightedTeamSize>& teamSizes = stage->GetWeightedTeamSizes();
 
     RewardAnalysisResult result;
@@ -1113,7 +1053,7 @@ RewardAnalysisResult RunRewardAnalysis(
     }
 
     if (!result.teamSizes.empty())
-        result.average = ComputeAverage(result.teamSizes);
+        result.average = AverageTeamSizes(result.teamSizes);
 
     return result;
 }

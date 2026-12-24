@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(RocketSimV3 LANGUAGES C CXX)
 
-include("${CMAKE_SOURCE_DIR}/cmake/DetectRocketSimV3.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DetectRocketSimV3.cmake")
 
 set(ROCKETSIM_V3_RUST_TOOLCHAIN "" CACHE STRING "Overrides the Rust toolchain pinned in bindings/rust-toolchain.toml (requires Rust 1.95+)")
 RocketForgeDetectRocketSimV3("${CMAKE_CURRENT_SOURCE_DIR}/upstream")

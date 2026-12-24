@@ -357,6 +357,49 @@ namespace ForgeGUI::ModelBenchmarkTables
             return modeName[0] - '0';
         }
 
+        constexpr const char* BetterThanContentWidthProperty = "forgeBetterThanContentWidth";
+        constexpr const char* BetterThanColumnProperty = "forgeBetterThanColumn";
+        constexpr const char* BetterThanFilterProperty = "forgeBetterThanFilter";
+        constexpr int MinimumBetterThanWidth = 80;
+
+        /**
+         * Gives the "Better Than" column the viewport's spare width, but never less than its contents.
+         * A Stretch section would shrink below its text and hide the overflow without a scrollbar.
+         */
+        void FillBetterThanColumn(QTableWidget* table) {
+            const int betterThanColumn = table->property(BetterThanColumnProperty).toInt();
+
+            if (betterThanColumn < 0 || betterThanColumn >= table->columnCount())
+                return;
+
+            int fixedWidth = 0;
+
+            for (int column = 0; column < table->columnCount(); column++) {
+                if (column != betterThanColumn)
+                    fixedWidth += table->columnWidth(column);
+            }
+
+            const int contentWidth = std::max(MinimumBetterThanWidth, table->property(BetterThanContentWidthProperty).toInt());
+            const int availableWidth = std::max(0, table->viewport()->width());
+            table->horizontalHeader()->resizeSection(betterThanColumn, std::max(contentWidth, availableWidth - fixedWidth));
+        }
+
+        /** Refits the "Better Than" column when the table's viewport changes width. */
+        class BetterThanResizeFilter : public QObject {
+        public:
+            explicit BetterThanResizeFilter(QTableWidget* table) : QObject(table), m_table(table) {}
+
+            bool eventFilter(QObject* watched, QEvent* event) override {
+                if (event->type() == QEvent::Resize && watched == m_table->viewport())
+                    FillBetterThanColumn(m_table);
+
+                return false;
+            }
+
+        private:
+            QTableWidget* m_table;
+        };
+
         void FitRankingTableColumnsImpl(QTableWidget* table, int betterThanColumn)
         {
             if (!table || !table->horizontalHeader())
@@ -369,18 +412,15 @@ namespace ForgeGUI::ModelBenchmarkTables
             header->setSectionResizeMode(QHeaderView::Interactive);
             table->resizeColumnsToContents();
 
-            int fixedWidth = 0;
-            for (int column = 0; column < table->columnCount(); column++) {
-                if (column != betterThanColumn)
-                    fixedWidth += table->columnWidth(column);
-            }
-
-            const int availableWidth = std::max(0, table->viewport()->width());
-            const int betterWidth = std::max(80, availableWidth - fixedWidth);
-            header->resizeSection(betterThanColumn, betterWidth);
+            table->setProperty(BetterThanContentWidthProperty, table->columnWidth(betterThanColumn));
+            table->setProperty(BetterThanColumnProperty, betterThanColumn);
+            FillBetterThanColumn(table);
 
             // Follow viewport resizing without refitting every live result update.
-            header->setSectionResizeMode(betterThanColumn, QHeaderView::Stretch);
+            if (!table->property(BetterThanFilterProperty).toBool()) {
+                table->viewport()->installEventFilter(new BetterThanResizeFilter(table));
+                table->setProperty(BetterThanFilterProperty, true);
+            }
         }
     }
 
@@ -446,17 +486,14 @@ namespace ForgeGUI::ModelBenchmarkTables
         return QString("%1%2").arg(value >= 0.0 ? "+" : "").arg(value, 0, 'f', precision);
     }
 
-    QString FormatOptionalElo(bool available, double value)
-    {
+    QString FormatOptionalMmr(bool available, double value) {
         return available ? FormatSigned(value) : "N/A";
     }
 
-    QString FormatEloEstimate(bool available, double elo, double rangeLow, double rangeHigh)
-    {
+    QString FormatMmrEstimate(bool available, double mmr, double rangeLow, double rangeHigh) {
         if (!available)
             return "N/A";
-        return QString("%1 [%2, %3]")
-            .arg(FormatSigned(elo), FormatSigned(rangeLow), FormatSigned(rangeHigh));
+        return QString("%1 [%2, %3]").arg(FormatSigned(mmr), FormatSigned(rangeLow), FormatSigned(rangeHigh));
     }
 
     void FitTableColumnsToContentsAndFillWidth(QTableWidget* table)
@@ -495,23 +532,35 @@ namespace ForgeGUI::ModelBenchmarkTables
     void PopulateRankingTable(QTableWidget* table, const RocketForgeTraining::ModelBenchmarkResult& result, bool refreshLayout)
     {
         const bool firstRows = table->rowCount() == 0 && !result.rankings.empty();
-        const bool schemaChanged = PrepareResultTable(table, {
-            "Rank", "Model", "Benchmark Elo", "Elo Range", "1v1 Elo", "2v2 Elo", "3v3 Elo", "Record", "Better Than"
-        }, (int)result.rankings.size());
+        const bool schemaChanged = PrepareResultTable(
+            table,
+            {"Rank", "Model", "MMR", "MMR Range", "1v1", "2v2", "3v3", "Record", "Better Than"},
+            (int)result.rankings.size()
+        );
 
         table->horizontalHeaderItem(8)->setToolTip(
             "<qt>Estimated probability this model is stronger than each listed lower-rated model. "
             "Probabilities are shown for all lower-rated models.</qt>");
-        table->horizontalHeaderItem(0)->setToolTip("<qt>Position in this comparison, ordered from highest to lowest overall Elo. N/A means the saved games do not connect all models into one comparison.</qt>");
+        table->horizontalHeaderItem(0)->setToolTip("<qt>Position in this comparison, ordered from highest to lowest overall MMR. N/A means "
+                                                   "the saved games do not connect all models into one comparison.</qt>");
         table->horizontalHeaderItem(1)->setToolTip("The model version represented by this row.");
         table->horizontalHeaderItem(2)->setToolTip(
             "<qt>Estimated relative strength from the included wins and losses. Higher is stronger; the lowest overall model is set to zero. "
             "Each matchup is balanced so frequently tested pairs do not dominate. Shared opponents can connect models that never played directly. "
             "These ratings belong to this comparison, not an external leaderboard.</qt>");
-        table->horizontalHeaderItem(3)->setToolTip("<qt>Uncertainty interval for the overall Elo estimate, at 95% confidence. A narrower interval means a more precise estimate; it is not a minimum and maximum observed score.</qt>");
+        table->horizontalHeaderItem(3)->setToolTip(
+            "<qt>Uncertainty interval for the overall MMR estimate, at 95% confidence. A narrower interval means a more precise estimate; "
+            "it is not a minimum and maximum observed score.</qt>"
+        );
         for (int column = 4; column <= 6; ++column)
-            table->horizontalHeaderItem(column)->setToolTip(QString("Relative Elo using only %1v%1 games. N/A means those games do not provide a connected comparison for all models.").arg(column - 3));
-        table->horizontalHeaderItem(7)->setToolTip("<qt>Wins and losses, followed by win percentage, across the included games. Draws are omitted here and do not affect Elo or win percentage; see Pairwise Summary for draw counts.</qt>");
+            table->horizontalHeaderItem(column)->setToolTip(
+                QString("Relative MMR using only %1v%1 games. N/A means those games do not provide a connected comparison for all models.")
+                    .arg(column - 3)
+            );
+        table->horizontalHeaderItem(7)->setToolTip(
+            "<qt>Wins and losses, followed by win percentage, across the included games. Draws are omitted here and do not affect MMR or "
+            "win percentage; see Pairwise Summary for draw counts.</qt>"
+        );
 
         QVariantList modelMentions;
         for (int row = 0; row < (int)result.rankings.size(); row++) {
@@ -524,15 +573,21 @@ namespace ForgeGUI::ModelBenchmarkTables
         for (int row = 0; row < (int)result.rankings.size(); row++) {
             const auto& value = result.rankings[row];
             const int colorIndex = ResultRowColorIndex(row);
-            SetOrReuseItem(table, row, 0, ReadOnlyItem(result.overallEloAvailable ? QString::number(value.rank) : "N/A"));
+            SetOrReuseItem(table, row, 0, ReadOnlyItem(result.overallMmrAvailable ? QString::number(value.rank) : "N/A"));
             SetOrReuseItem(table, row, 1, ReadOnlyModelItem(QString::fromStdString(value.modelName), colorIndex));
-            SetOrReuseItem(table, row, 2, ReadOnlyItem(FormatOptionalElo(result.overallEloAvailable, value.relativeElo)));
-            SetOrReuseItem(table, row, 3, ReadOnlyItem(result.overallEloAvailable
-                ? QString("[%1, %2]").arg(FormatSigned(value.rangeLow), FormatSigned(value.rangeHigh))
-                : "N/A"));
-            SetOrReuseItem(table, row, 4, ReadOnlyItem(FormatOptionalElo(value.elo1v1Available, value.elo1v1)));
-            SetOrReuseItem(table, row, 5, ReadOnlyItem(FormatOptionalElo(value.elo2v2Available, value.elo2v2)));
-            SetOrReuseItem(table, row, 6, ReadOnlyItem(FormatOptionalElo(value.elo3v3Available, value.elo3v3)));
+            SetOrReuseItem(table, row, 2, ReadOnlyItem(FormatOptionalMmr(result.overallMmrAvailable, value.relativeMmr)));
+            SetOrReuseItem(
+                table,
+                row,
+                3,
+                ReadOnlyItem(
+                    result.overallMmrAvailable ? QString("[%1, %2]").arg(FormatSigned(value.rangeLow), FormatSigned(value.rangeHigh))
+                                               : "N/A"
+                )
+            );
+            SetOrReuseItem(table, row, 4, ReadOnlyItem(FormatOptionalMmr(value.mmr1v1Available, value.mmr1v1)));
+            SetOrReuseItem(table, row, 5, ReadOnlyItem(FormatOptionalMmr(value.mmr2v2Available, value.mmr2v2)));
+            SetOrReuseItem(table, row, 6, ReadOnlyItem(FormatOptionalMmr(value.mmr3v3Available, value.mmr3v3)));
             SetOrReuseItem(table, row, 7, ReadOnlyItem(FormatRecord(value.totalRecord)));
             QTableWidgetItem* betterThanItem = ReadOnlyItem(QString::fromStdString(value.betterThanSummary));
             betterThanItem->setData(ModelMentionsRole, modelMentions);
@@ -561,25 +616,31 @@ namespace ForgeGUI::ModelBenchmarkTables
             return rankA != rankB ? rankA < rankB : a.modelName < b.modelName;
         });
 
-        const QString rangeLabel = QString("%1% Range")
-            .arg(result.eloRangeConfidence * 100.0f, 0, 'f', 0);
-        const bool schemaChanged = PrepareResultTable(table, {
-            "Model",
-            "Overall Elo",
-            QString("Kickoff Elo (%1)").arg(rangeLabel),
-            "Kickoff Games",
-            QString("Post-Kickoff Elo (%1)").arg(rangeLabel),
-            "Post-Kickoff Games",
-            "Kickoff Delta"
-        }, (int)rows.size());
+        const QString rangeLabel = QString("%1% Range").arg(result.mmrRangeConfidence * 100.0f, 0, 'f', 0);
+        const bool schemaChanged = PrepareResultTable(
+            table,
+            {"Model",
+             "Overall MMR",
+             QString("Kickoff MMR (%1)").arg(rangeLabel),
+             "Kickoff Games",
+             QString("Post-Kickoff MMR (%1)").arg(rangeLabel),
+             "Post-Kickoff Games",
+             "Kickoff Delta"},
+            (int)rows.size()
+        );
         const std::array<QString, 7> breakdownTooltips = {
             "The model version represented by this row.",
             "Relative strength from all included games with a goal, regardless of when the goal occurred.",
-            QString("<qt>Elo from games decided within the kickoff goal window (%1 seconds), with its uncertainty range. Uses the overall ranking's zero point, so values can be negative. N/A means these games do not connect all models.</qt>").arg(result.kickoffGoalWindowSeconds),
+            QString("<qt>MMR from games decided within the kickoff goal window (%1 seconds), with its uncertainty range. Uses the overall "
+                    "ranking's zero point, so values can be negative. N/A means these games do not connect all models.</qt>")
+                .arg(result.kickoffGoalWindowSeconds),
             "Games with a goal during the kickoff window that contribute to this model's kickoff estimate.",
-            QString("<qt>Elo from games decided after the kickoff goal window (%1 seconds), with its uncertainty range. Uses the overall ranking's zero point. N/A means these games do not connect all models.</qt>").arg(result.kickoffGoalWindowSeconds),
+            QString("<qt>MMR from games decided after the kickoff goal window (%1 seconds), with its uncertainty range. Uses the overall "
+                    "ranking's zero point. N/A means these games do not connect all models.</qt>")
+                .arg(result.kickoffGoalWindowSeconds),
             "Games with a goal after the kickoff window that contribute to this model's post-kickoff estimate.",
-            "Kickoff Elo minus post-kickoff Elo. A positive value means the model performs relatively better in early-decided games; a negative value means it performs better in later-decided games."
+            "Kickoff MMR minus post-kickoff MMR. A positive value means the model performs relatively better in early-decided games; a "
+            "negative value means it performs better in later-decided games."
         };
         for (int column = 0; column < (int)breakdownTooltips.size(); ++column)
             table->horizontalHeaderItem(column)->setToolTip(breakdownTooltips[column]);
@@ -588,23 +649,32 @@ namespace ForgeGUI::ModelBenchmarkTables
             const auto& value = rows[row];
             const int colorIndex = ResultRowColorIndex(row);
             SetOrReuseItem(table, row, 0, ReadOnlyModelItem(QString::fromStdString(value.modelName), colorIndex));
-            SetOrReuseItem(table, row, 1, ReadOnlyItem(FormatOptionalElo(result.overallEloAvailable, value.combinedElo)));
-            SetOrReuseItem(table, row, 2, ReadOnlyItem(FormatEloEstimate(
-                value.kickoffEloAvailable,
-                value.kickoffElo,
-                value.kickoffRangeLow,
-                value.kickoffRangeHigh)));
+            SetOrReuseItem(table, row, 1, ReadOnlyItem(FormatOptionalMmr(result.overallMmrAvailable, value.combinedMmr)));
+            SetOrReuseItem(
+                table,
+                row,
+                2,
+                ReadOnlyItem(FormatMmrEstimate(value.kickoffMmrAvailable, value.kickoffMmr, value.kickoffRangeLow, value.kickoffRangeHigh))
+            );
             SetOrReuseItem(table, row, 3, ReadOnlyItem(QString::number(value.kickoffGames)));
-            SetOrReuseItem(table, row, 4, ReadOnlyItem(FormatEloEstimate(
-                value.postKickoffEloAvailable,
-                value.postKickoffElo,
-                value.postKickoffRangeLow,
-                value.postKickoffRangeHigh)));
+            SetOrReuseItem(
+                table,
+                row,
+                4,
+                ReadOnlyItem(FormatMmrEstimate(
+                    value.postKickoffMmrAvailable,
+                    value.postKickoffMmr,
+                    value.postKickoffRangeLow,
+                    value.postKickoffRangeHigh
+                ))
+            );
             SetOrReuseItem(table, row, 5, ReadOnlyItem(QString::number(value.postKickoffGames)));
-            SetOrReuseItem(table, row, 6, ReadOnlyItem(
-                value.kickoffEloAvailable && value.postKickoffEloAvailable
-                    ? FormatSigned(value.kickoffDelta)
-                    : "N/A"));
+            SetOrReuseItem(
+                table,
+                row,
+                6,
+                ReadOnlyItem(value.kickoffMmrAvailable && value.postKickoffMmrAvailable ? FormatSigned(value.kickoffDelta) : "N/A")
+            );
             for (int column = 0; column < table->columnCount(); column++)
                 table->item(row, column)->setData(ModelColorRole, colorIndex);
         }
@@ -646,17 +716,16 @@ namespace ForgeGUI::ModelBenchmarkTables
             return a.opponentName < b.opponentName;
         });
 
-        const bool schemaChanged = PrepareResultTable(
-            table,
-            { "Model", "Opponent", "Mode", "Overall", "Kickoff", "Post-Kickoff" },
-            (int)rows.size());
+        const bool schemaChanged =
+            PrepareResultTable(table, {"Model", "Opponent", "Team Size", "Overall", "Kickoff", "Post-Kickoff"}, (int)rows.size());
         table->horizontalHeaderItem(0)->setToolTip("The model whose wins, losses, and draws are shown on this row.");
         table->horizontalHeaderItem(1)->setToolTip("<qt>The other model in these games. This heading describes a matchup, not the model's Next run role.</qt>");
         table->horizontalHeaderItem(2)->setToolTip("The team size for these games: 1v1, 2v2, or 3v3.");
         for (int column = 3; column <= 5; ++column)
             table->horizontalHeaderItem(column)->setToolTip(
-                "<qt>Wins/losses/draws (win percentage). Draws do not affect Elo or win percentage. "
-                "Games without a goal are counted as draws in Overall only.</qt>");
+                "<qt>Wins/losses/draws (win percentage). Draws do not affect MMR or win percentage. "
+                "Games without a goal are counted as draws in Overall only.</qt>"
+            );
 
         const auto formatRecord = [](const RocketForgeTraining::ModelBenchmarkRecord& record) {
             return QString("%1/%2/%3 (%4)")
@@ -676,8 +745,14 @@ namespace ForgeGUI::ModelBenchmarkTables
                 : std::max(0, value.opponentIndex) % ModelColorCount;
             SetOrReuseItem(table, row, 0, ReadOnlyModelItem(QString::fromStdString(value.modelName), modelColorIndex));
             SetOrReuseItem(table, row, 1, ReadOnlyModelItem(QString::fromStdString(value.opponentName), opponentColorIndex));
-            SetOrReuseItem(table, row, 2, ReadOnlyItem(QString("%1 (%2)")
-                .arg(QString::fromStdString(value.modeName), FormatSigned(value.modeElo))));
+            SetOrReuseItem(
+                table,
+                row,
+                2,
+                ReadOnlyItem(
+                    QString("%1 (%2)").arg(QString::fromStdString(value.modeName), FormatOptionalMmr(value.modeMmrAvailable, value.modeMmr))
+                )
+            );
             SetOrReuseItem(table, row, 3, ReadOnlyItem(formatRecord(value.combined)));
             SetOrReuseItem(table, row, 4, ReadOnlyItem(formatRecord(value.kickoff)));
             SetOrReuseItem(table, row, 5, ReadOnlyItem(formatRecord(value.postKickoff)));

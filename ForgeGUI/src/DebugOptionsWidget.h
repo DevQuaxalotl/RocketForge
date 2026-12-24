@@ -20,7 +20,7 @@ class QTimer;
  * Visibility is managed externally (MainWindow calls setVisible).
  * Control changes are forwarded to DebugBridge::Request*() and emit Changed()
  * so MainWindow triggers the auto-save debounce.
- **/
+ */
 class DebugOptionsWidget : public QWidget
 {
     Q_OBJECT
@@ -28,22 +28,22 @@ class DebugOptionsWidget : public QWidget
 public:
     explicit DebugOptionsWidget(DebugBridge* bridge, QWidget* parent = nullptr);
 
-    /** Load persisted values. showRewards lives in ForgeDebugSettings, not DebugSettings. **/
+    /** Load persisted values. showRewards lives in ForgeDebugSettings, not DebugSettings. */
     void LoadSettings(const ForgeDebug::DebugSettings& settings, bool showRewards);
 
-    /** Read control values back for saving. **/
+    /** Read control values back for saving. */
     ForgeDebug::DebugSettings ToDebugSettings() const;
 
-    /** Whether the Show Rewards checkbox is checked (saved to ForgeDebugSettings::showRewards). **/
+    /** Whether the Show Rewards checkbox is checked (saved to ForgeDebugSettings::showRewards). */
     bool IsShowRewardsChecked() const;
 
-    /** Repopulate the team size combo from stage data. **/
+    /** Repopulate the team size combo from stage data. */
     void SetTeamSizes(const std::vector<RocketForge::WeightedTeamSize>& sizes);
 
-    /** Repopulate force-setter choices from stage data. **/
+    /** Repopulate force-setter choices from stage data. */
     void SetStateSetterOptions(const std::vector<RocketForge::DebugStateSetterOption>& options);
 
-    /** Enable/disable controls that only apply during active training. **/
+    /** Enable/disable controls that only apply during active training. */
     void SetTrainingActive(bool active);
 
 signals:

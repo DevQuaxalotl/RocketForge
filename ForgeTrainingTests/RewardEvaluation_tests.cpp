@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
 
+#include "TestSupport.h"
+
 #include <RLGymCPP/Rewards/CommonRewards.h>
 #include <RLGymCPP/Rewards/MultiPartReward.h>
 #include <RLGymCPP/Rewards/ZeroSumReward.h>
+#include <RLGymCPP/StateSetters/RandomState.h>
+#include <RocketSim/Arena.h>
+#include <RocketSim/Math.h>
 
 #include <bit>
 #include <cmath>
@@ -156,6 +161,130 @@ TEST(RewardEvaluation, PlainWrapperRetainsPerPlayerSemanticsAndSubclassBatchOver
     DerivedBatch<ZeroSumReward> zero(new DifferentBatch(), 0.5f);
     zero.GetAllRewardsInto(state, false, out);
     EXPECT_EQ(out, std::vector<float>(2, 53.f));
+}
+
+TEST(RewardEvaluation, AWrapperThatLosesTheZeroSumPartFails) {
+    GameState state = MakeRewardState(2);
+    RewardWrapper outside(new ZeroSumReward(new DifferentBatch(), 0.f));
+    std::vector<float> out;
+    EXPECT_THROW(outside.GetAllRewardsInto(state, false, out), std::logic_error);
+
+    ZeroSumReward inside(new RewardWrapper(new DifferentBatch()), 0.f);
+    EXPECT_NO_THROW(inside.GetAllRewardsInto(state, false, out));
+    EXPECT_EQ(out, std::vector<float>(2, 0.f)) << "both cars earn the same";
+}
+
+TEST(VelocityBallToGoalReward, TargetsHoopsCenterOnHoopsAndBackNetOnSoccar) {
+    const bool attackOpponent = false, ownGoal = true, isFinal = false;
+    VelocityBallToGoalReward attackReward(attackOpponent);
+    VelocityBallToGoalReward ownGoalReward(ownGoal);
+    EXPECT_EQ(attackReward.GetName(), "VelocityBallToGoalReward");
+
+    GameState soccar = MakeRewardState(2);
+    soccar.gameMode = RocketSim::GameMode::SOCCAR;
+    soccar.ball.pos = Vec(0.f, 0.f, 500.f);
+    soccar.ball.vel = Vec(0.f, 3000.f, 0.f);
+
+    GameState hoops = soccar;
+    hoops.gameMode = RocketSim::GameMode::HOOPS;
+
+    const auto expectedScore = [](const Vec& ballPos, const Vec& ballVel, const Vec& target) {
+        return (target - ballPos).Normalized().Dot(ballVel / CommonValues::BALL_MAX_SPEED);
+    };
+
+    // Blue attacks orange goal; orange attacks blue goal.
+    EXPECT_NEAR(
+        attackReward.GetReward(soccar.players[0], soccar, isFinal),
+        expectedScore(soccar.ball.pos, soccar.ball.vel, CommonValues::ORANGE_GOAL_BACK),
+        1e-5f
+    );
+    EXPECT_NEAR(
+        attackReward.GetReward(soccar.players[1], soccar, isFinal),
+        expectedScore(soccar.ball.pos, soccar.ball.vel, CommonValues::BLUE_GOAL_BACK),
+        1e-5f
+    );
+    EXPECT_NEAR(
+        attackReward.GetReward(hoops.players[0], hoops, isFinal),
+        expectedScore(hoops.ball.pos, hoops.ball.vel, CommonValues::ORANGE_GOAL_CENTER_HOOPS),
+        1e-5f
+    );
+    EXPECT_NEAR(
+        attackReward.GetReward(hoops.players[1], hoops, isFinal),
+        expectedScore(hoops.ball.pos, hoops.ball.vel, CommonValues::BLUE_GOAL_CENTER_HOOPS),
+        1e-5f
+    );
+    EXPECT_NEAR(
+        ownGoalReward.GetReward(hoops.players[0], hoops, isFinal),
+        expectedScore(hoops.ball.pos, hoops.ball.vel, CommonValues::BLUE_GOAL_CENTER_HOOPS),
+        1e-5f
+    );
+
+    const std::vector<DebugLine> soccarLines = attackReward.GetDebugLines(soccar.players[0], soccar);
+    const std::vector<DebugLine> hoopsLines = attackReward.GetDebugLines(hoops.players[0], hoops);
+    ASSERT_EQ(soccarLines.size(), 1u);
+    ASSERT_EQ(hoopsLines.size(), 1u);
+    EXPECT_EQ(soccarLines[0].end, CommonValues::ORANGE_GOAL_BACK);
+    EXPECT_EQ(hoopsLines[0].end, CommonValues::ORANGE_GOAL_CENTER_HOOPS);
+}
+
+TEST(VelocityBallToGoalReward, RefusesDropshotWhichHasNoGoals) {
+    GameState state = MakeRewardState(2);
+    state.gameMode = RocketSim::GameMode::DROPSHOT;
+
+    const bool isFinal = false;
+    VelocityBallToGoalReward reward;
+    EXPECT_THROW(reward.GetReward(state.players[0], state, isFinal), std::logic_error);
+}
+
+TEST(RandomState, StaysInsideArenaBoundsForSoccarAndHoops) {
+    ROCKETFORGE_REQUIRE_ROCKETSIM();
+    ROCKETFORGE_REQUIRE_HOOPS_MESHES();
+
+    struct Case {
+        const char* label;
+        RocketSim::GameMode mode;
+        float wallX, wallY, ceilingZ;
+    };
+
+    const Case cases[] = {
+        {"soccar", RocketSim::GameMode::SOCCAR, CommonValues::SIDE_WALL_X, CommonValues::BACK_WALL_Y, CommonValues::CEILING_Z},
+        {"hoops",
+         RocketSim::GameMode::HOOPS,
+         CommonValues::SIDE_WALL_X_HOOPS,
+         CommonValues::BACK_WALL_Y_HOOPS,
+         CommonValues::CEILING_Z_HOOPS},
+    };
+
+    for (const Case& testCase : cases) {
+        SCOPED_TRACE(testCase.label);
+        std::unique_ptr<RocketSim::Arena> arena(RocketSim::Arena::Create(testCase.mode));
+        arena->AddCar(RocketSim::Team::BLUE);
+        arena->AddCar(RocketSim::Team::ORANGE);
+
+        std::default_random_engine rng(19);
+        RocketSim::Math::ScopedRandEngine scope(rng);
+        const bool randBallSpeed = true, randCarSpeed = true, carsOnGround = false;
+        RLGC::RandomState setter(randBallSpeed, randCarSpeed, carsOnGround);
+
+        for (int reset = 0; reset < 256; reset++) {
+            setter.ResetArena(arena.get());
+
+            EXPECT_FALSE(arena->IsBallScored());
+            const RocketSim::BallState ball = arena->ball->GetState();
+            EXPECT_LT(std::abs(ball.pos.x), testCase.wallX);
+            EXPECT_LT(std::abs(ball.pos.y), testCase.wallY);
+            EXPECT_GT(ball.pos.z, 0.f);
+            EXPECT_LT(ball.pos.z, testCase.ceilingZ);
+
+            for (RocketSim::Car* car : arena->GetCars()) {
+                const RocketSim::CarState carState = car->GetState();
+                EXPECT_LT(std::abs(carState.pos.x), testCase.wallX);
+                EXPECT_LT(std::abs(carState.pos.y), testCase.wallY);
+                EXPECT_GT(carState.pos.z, 0.f);
+                EXPECT_LT(carState.pos.z, testCase.ceilingZ);
+            }
+        }
+    }
 }
 
 TEST(RewardEvaluation, StockRewardsMatchReturningApiAndReuseStorage) {

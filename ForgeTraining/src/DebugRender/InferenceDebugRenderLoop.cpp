@@ -6,9 +6,9 @@
 #include <Inference/InferenceModelSource.h>
 #include <Inference/PersistedAdaptiveWeights.h>
 
-#include <GigaLearnInfer/Agent.h>
-#include <GigaLearnInfer/InferUnit.h>
-#include <GigaLearnCPP/Util/RenderSender.h>
+#include <RocketForgeInference/Agents/Agent.h>
+#include <RocketForgeInference/Inference/InferUnit.h>
+#include <ForgePython/RenderSender.h>
 
 #include <ForgeDebugger.h>
 
@@ -46,13 +46,12 @@ namespace {
 		RocketForge::ResolvedInferenceAgent resolved;
 		std::unique_ptr<RLGC::ObsBuilder>   obsBuilder;
 		std::unique_ptr<RLGC::ActionParser> actionParser;
-		std::unique_ptr<GGL::InferUnit>     inferUnit;
+		std::unique_ptr<RocketForge::InferUnit> inferUnit;
 		std::string                         displayName;
 	};
 
-	LoadedStaticOpponent LoadStaticOpponentInferUnit(
-		const RocketForgeTraining::StaticOpponentSelectionEntry& entry, bool useGPU)
-	{
+	// The opponent samples without the stage's minimum action probability, as static opponents do in training.
+	LoadedStaticOpponent LoadStaticOpponentInferUnit(const RocketForgeTraining::StaticOpponentSelectionEntry& entry, bool useGPU) {
 		LoadedStaticOpponent loaded;
 		const RocketForge::InferenceModelSource source = RocketForge::FromStaticOpponentEntry(entry);
 		loaded.resolved = RocketForge::ResolveInferenceAgent(source);
@@ -90,15 +89,18 @@ namespace RocketForge
 
 	void RunInferenceDebugRender(const InferenceDebugRenderConfig& config)
 	{
-		for (RocketSim::EngineId engine : ResolveDebugEngines(config))
-			RocketSim::RequireEngine(engine);
-
 		if (config.pollControls)
 			config.pollControls();
 
-		// Ensure the embedded interpreter + RocketSim are initialized before we build the arena
-		// or the RenderSender. Idempotent; the GUI runs this on a dedicated worker thread that
-		// never went through the training path that would otherwise have initialized them.
+		const auto stopRequested = [&config] { return config.shouldStop && config.shouldStop(); };
+
+		// A render can be stopped before the thread it was queued on starts it.
+		if (stopRequested())
+			return;
+
+		for (RocketSim::EngineId engine : ResolveDebugEngines(config))
+			RocketSim::RequireEngine(engine);
+
 		RocketForgeTraining::InitializeTraining();
 
 		// 1. Build the stage (rewards / team sizes / state setters live here).
@@ -108,8 +110,8 @@ namespace RocketForge
 			throw std::runtime_error("InferenceDebugRender: stage '" + config.stageName
 				+ "' is unavailable for agent '" + config.agentName + "'");
 
-		// 2. Resolve an inference-ready agent (snapshot applied for segments; imported uses
-		//    INFERENCE_POLICY.json via MakeInferenceModels).
+		// 2. Resolve an inference-ready agent.
+		//    Segments apply their saved setup; imported models use INFERENCE_POLICY.json through MakeInferenceNetworks.
 		InferenceModelSource source = config.isImported
 			? FromImportedModel(config.agentName, config.checkpointFolder)
 			: FromSegmentCheckpoint(config.agentName, config.checkpointFolder);
@@ -119,6 +121,8 @@ namespace RocketForge
 				+ config.agentName + "'");
 
 		ResolvedInferenceAgent resolved = ResolveInferenceAgent(source);
+		if (stopRequested())
+			return;
 
 		// 3. Build obs/action + InferUnit from the resolved agent BEFORE moving the agent into the
 		//    stage. The InferUnit keeps no Agent reference after construction, so the move is safe;
@@ -127,9 +131,10 @@ namespace RocketForge
 		std::unique_ptr<ActionParser> actionParser(resolved.agent->MakeActionParser());
 
 		const bool useGPU = ResolveInferenceUseGPU(config.useGPU);
-		std::unique_ptr<GGL::InferUnit> inferUnitPtr =
-			MakeInferUnit(resolved, obsBuilder.get(), actionParser.get(), useGPU);
-		GGL::InferUnit& inferUnit = *inferUnitPtr;
+		std::unique_ptr<RocketForge::InferUnit> inferUnitPtr = MakeInferUnit(resolved, obsBuilder.get(), actionParser.get(), useGPU);
+		RocketForge::InferUnit& inferUnit = *inferUnitPtr;
+		if (stopRequested())
+			return;
 
 		// Swap the snapshot-applied agent into the stage so CreateEnvironment builds the env
 		// (obs/rewards/team sizes/car config) against the saved-weights setup.
@@ -208,7 +213,7 @@ namespace RocketForge
 					probeConfig.agent = stage->agent.get();
 					probeConfig.checkpointFolder = resolved.checkpointFolder;
 					probeConfig.numActions = actionParser->GetActionAmount();
-					probeConfig.popArtSigmaFloor = stage->learnerConfig.ppo.decomposedCritic.popArtSigmaFloor;
+					probeConfig.popArtSigmaFloor = stage->learnerConfig.critic.decomposed.popArtSigmaFloor;
 					probeConfig.rewards = &newEnv->rewards[0];
 					probeConfig.useGPU = useGPU;
 					criticProbe = CriticProbe::TryLoad(probeConfig);
@@ -247,6 +252,8 @@ namespace RocketForge
 		};
 
 		buildEnv();
+		if (stopRequested())
+			return;
 
 		// Only the weighted default re-rolls; an explicit override (fixed or picked live in the GUI) keeps the same arena.
 		auto shouldRerollTeamSize = [&]() {
@@ -257,19 +264,17 @@ namespace RocketForge
 
 		std::atomic<float> localTimeScale{ DEFAULT_GAME_SPEED };
 
-		std::unique_ptr<GGL::RenderSender> renderSender;
-		if (config.renderScene)
-			renderSender = std::make_unique<GGL::RenderSender>();
-
 		std::atomic<float>& gameSpeed = config.timeScale ? *config.timeScale : localTimeScale;
-		if (renderSender)
-			renderSender->SetRuntimeTimeScale(&gameSpeed);
+		std::unique_ptr<RocketForge::RenderSender> renderSender;
+		if (config.renderScene)
+			renderSender = RocketForge::OpenRenderSender(gameSpeed);
 
 		// Recomputed from live settings before each step below.
 		int maxEpisodeLength = 1 << 30;
 
-		const bool deterministic = stage->learnerConfig.ppo.deterministic;
-		const float temperature = stage->learnerConfig.ppo.policyTemperature;
+		const bool deterministic = stage->learnerConfig.networks.inference.deterministic;
+		const float temperature = stage->learnerConfig.networks.inference.temperature;
+		inferUnit.minActionProbability = stage->learnerConfig.networks.inference.minActionProbability;
 
 		// Optional static opponent. Its team is chosen per episode: opposite the setter's focus car, else ORANGE.
 		// An empty selection key re-picks a random allowlist entry each episode;
@@ -364,7 +369,7 @@ namespace RocketForge
 			renderSender->PollCommands();
 		setFocus(config.playerIndex);
 
-		while (!config.shouldStop || !config.shouldStop()) {
+		while (!stopRequested()) {
 			if (config.pollControls)
 				config.pollControls();
 
@@ -374,9 +379,8 @@ namespace RocketForge
 					setFocus(index);
 			}
 
-			const float duration = config.debugSettings && config.debugSettings->maxEpisodeTimeEnabled
-				? config.debugSettings->maxEpisodeTime
-				: stage->learnerConfig.ppo.maxEpisodeDuration;
+			// Training has no episode cap, so only the viewer's own setting caps an episode.
+			const float duration = config.debugSettings && config.debugSettings->maxEpisodeTimeEnabled ? config.debugSettings->maxEpisodeTime : 0.f;
 			maxEpisodeLength = duration > 0 ? std::max(1, int(duration * (120.f / tickSkip))) : 1 << 30;
 
 			applyViewerCommands();
@@ -385,7 +389,7 @@ namespace RocketForge
 				applyGuiSettings();
 
 				const GameState& pausedGs = envSet->state.gameStates[0];
-				const GGL::RenderViewState pausedView{ focusIndex, true };
+				const RocketForge::RenderViewState pausedView{focusIndex, true};
 
 				if (collector && !pausedGs.players.empty() && focusIndex < (int)pausedGs.players.size()) {
 					// The collector records nothing while paused, so its snapshot still names the pre-pause player;
@@ -481,7 +485,7 @@ namespace RocketForge
 			for (int playerIdx = 0; playerIdx < (int)gs.players.size(); playerIdx++) {
 				const Player& player = gs.players[playerIdx];
 				const bool driveWithStaticOpponent = useStaticOpponent && player.team == staticTeam;
-				GGL::InferUnit& unit = driveWithStaticOpponent ? *opponent->inferUnit : inferUnit;
+				RocketForge::InferUnit& unit = driveWithStaticOpponent ? *opponent->inferUnit : inferUnit;
 				actionIndices.push_back(unit.InferActionIndex(player, gs, deterministic, temperature));
 
 				if (criticProbe && playerIdx == focusIndex && !driveWithStaticOpponent)
@@ -497,7 +501,7 @@ namespace RocketForge
 			// rather than producing a distinct post-step snapshot.
 			GameState& postGs = envSet->state.gameStates[0];
 
-			const GGL::RenderViewState view{ focusIndex, false };
+			const RocketForge::RenderViewState view{focusIndex, false};
 
 			if (collector) {
 				// Defensive: focus is clamped whenever it changes, but must never index past this arena's players.

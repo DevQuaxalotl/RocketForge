@@ -1,11 +1,8 @@
 #include "Reward.h"
 
-#include <cstring>
+#include "../TypeName.h"
 
-#ifndef _MSC_VER
-#include <cxxabi.h>
-#include <cstdlib>
-#endif
+#include <cstring>
 
 using namespace RLGC;
 
@@ -24,18 +21,8 @@ void RLGC::Reward::GetAllRewardsInto(const GameState& state, bool isFinal, std::
 }
 
 std::string RLGC::GetRewardTypeName(const std::type_info& type) {
-
-#ifndef _MSC_VER
-	std::string rewardName;
-	{
-		int status = 0;
-		char* demangled = abi::__cxa_demangle(type.name(), nullptr, nullptr, &status);
-		rewardName = (status == 0 && demangled) ? demangled : type.name();
-		free(demangled);
-	}
-#else
-	std::string rewardName = type.name();
-#endif
+	// Not StableTypeName: reward names feed setup hashes and critic heads, so a template's name keeps this older trimming.
+	std::string rewardName = ReadableTypeName(type);
 
 	// Trim the string to after cetain keys
 	{
