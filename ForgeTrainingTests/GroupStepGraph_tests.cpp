@@ -10,8 +10,11 @@
 
 #include <torch/cuda.h>
 
+#include <array>
+#include <bit>
 #include <chrono>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef RG_CUDA_SUPPORT
@@ -339,12 +342,24 @@ TEST(GroupStepGraph, RecapturesWhenAnOpponentGainsOrLosesNormalization) {
 
 	const auto indexed = rollout.states.options().dtype(torch::kLong);
 	const auto rows = torch::arange(GroupRollout::ROWS, indexed);
-	const auto owners = torch::zeros_like(rows);
-	const auto hostOwners = torch::zeros_like(rollout.hostActions, rollout.hostActions.options().pinned_memory(true));
+	const auto hostPackedRows =
+		torch::arange(GroupRollout::ROWS, rollout.hostActions.options().pinned_memory(true)).view({1, GroupRollout::ROWS});
+	const auto packedRows = torch::zeros({1, GroupRollout::ROWS}, indexed);
+	const auto hostPackedPos = torch::arange(GroupRollout::ROWS, rollout.hostActions.options().pinned_memory(true));
+	const auto packedPos = torch::zeros({GroupRollout::ROWS}, indexed);
 	constexpr int slotCount = 1;
 	constexpr bool perSlot = true;
 	RocketForge::RecentPolicyEnsemble ensemble(slotCount, perSlot);
-	const RocketForge::GroupOpponentInputs opponents{ensemble, rows, hostOwners, owners, 1};
+	const RocketForge::GroupOpponentInputs opponents{
+		ensemble,
+		rows,
+		hostPackedRows,
+		packedRows,
+		hostPackedPos,
+		packedPos,
+		1,
+		GroupRollout::ROWS
+	};
 	RocketForge::GroupStepGraph graph;
 	graph.BeginRollout();
 	torch::Tensor previous;
@@ -396,5 +411,140 @@ TEST(GroupStepGraph, ACancelledStepWhoseGateStoppedWaitingNeedsNoRerun) {
 	std::this_thread::sleep_for(pastTimeout);
 	EXPECT_TRUE(graph.CancelPrelaunch());
 	EXPECT_FALSE(graph.RerunTimedOutStep());
+}
+
+TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGrowth) {
+	ROCKETFORGE_REQUIRE_CUDA();
+	torch::NoGradGuard noGrad;
+	torch::manual_seed(709);
+	const torch::Device device(torch::kCUDA);
+	GroupRollout rollout(device);
+
+	if (!RocketForge::ModelManager::CanSampleActionsInto(rollout.masks))
+		GTEST_SKIP() << "Fused action sampling is unavailable";
+
+	constexpr int slotCount = 3;
+	constexpr bool perSlot = true;
+	RocketForge::RecentPolicyEnsemble ensemble(slotCount, perSlot);
+	std::vector<RocketForge::NetworkSet> slotModels;
+
+	for (int slot = 0; slot < slotCount; ++slot) {
+		slotModels.push_back(rollout.models.ClonePolicy());
+		for (torch::Tensor& param : slotModels.back().Policy().parameters())
+			param.add_(0.25f * static_cast<float>(slot + 1));
+		ensemble.SetSlot(slot, slotModels.back());
+	}
+
+	const auto deviceLong = rollout.states.options().dtype(torch::kLong);
+	const auto hostLong = torch::TensorOptions().dtype(torch::kLong).pinned_memory(true);
+	constexpr int64_t oppRows = 32;
+	constexpr int64_t maxControlled = 16;
+	const torch::Tensor rows = torch::arange(oppRows, deviceLong);
+	const torch::Tensor hostPackedRowsStorage = torch::zeros({slotCount * maxControlled}, hostLong);
+	const torch::Tensor packedRowsStorage = torch::zeros({slotCount * maxControlled}, deviceLong);
+	const torch::Tensor hostPackedPos = torch::full({oppRows}, -1, hostLong);
+	const torch::Tensor packedPos = torch::full({oppRows}, -1, deviceLong);
+
+	auto stageStep = [&](uint32_t slots, int64_t rowsPerSlot, const std::vector<std::pair<int64_t, int>>& assignments) {
+		const int64_t activeSlots = std::popcount(slots);
+		int64_t* packedPtr = hostPackedRowsStorage.data_ptr<int64_t>();
+		int64_t* posPtr = hostPackedPos.data_ptr<int64_t>();
+		std::fill_n(packedPtr, activeSlots * rowsPerSlot, 0);
+		std::fill_n(posPtr, oppRows, -1);
+		std::array<int64_t, slotCount> cursors = {};
+
+		for (const auto& [row, slot] : assignments) {
+			const int compact = std::popcount(slots & ((uint32_t{1} << slot) - 1));
+			const int64_t flat = static_cast<int64_t>(compact) * rowsPerSlot + cursors[compact]++;
+			packedPtr[flat] = row;
+			posPtr[row] = flat;
+		}
+
+		return RocketForge::GroupOpponentInputs{
+			ensemble,
+			rows,
+			hostPackedRowsStorage.narrow(0, 0, activeSlots * rowsPerSlot).view({activeSlots, rowsPerSlot}),
+			packedRowsStorage.narrow(0, 0, activeSlots * rowsPerSlot).view({activeSlots, rowsPerSlot}),
+			hostPackedPos,
+			packedPos,
+			slots,
+			rowsPerSlot,
+		};
+	};
+
+	RocketForge::GroupStepGraph graph;
+	graph.BeginRollout();
+
+	// Step 0: sparse slots 0b101, rowsPerSlot=8.
+	const std::vector<std::pair<int64_t, int>> step0Assign = {
+		{0, 0}, {1, 0}, {4, 0}, {5, 0}, {8, 2}, {9, 2}, {12, 2}, {13, 2}
+	};
+	rollout.Stage(0);
+	const RocketForge::GroupOpponentInputs opp0 = stageStep(0b101, 8, step0Assign);
+	auto inputs0 = rollout.Inputs(0, 1.f);
+	inputs0.deterministic = true;
+	inputs0.opponents = &opp0;
+	ASSERT_TRUE(graph.Prepare(inputs0));
+	graph.Replay();
+	torch::cuda::synchronize();
+
+	const torch::Tensor learnerActions0 = rollout.models.Policy().Forward(rollout.states).argmax(-1).cpu();
+	const torch::Tensor slot0Actions0 = slotModels[0].Policy().Forward(rollout.states).argmax(-1).cpu();
+	const torch::Tensor slot2Actions0 = slotModels[2].Policy().Forward(rollout.states).argmax(-1).cpu();
+	torch::Tensor expected0 = learnerActions0.clone();
+	for (const auto& [row, slot] : step0Assign)
+		expected0[row] = (slot == 0 ? slot0Actions0 : slot2Actions0)[row];
+	EXPECT_TRUE(rollout.hostActions.equal(expected0));
+
+	const torch::Tensor logProbs0 = rollout.gridLogProbs.select(1, 0).cpu();
+	for (const auto& [row, slot] : step0Assign)
+		EXPECT_EQ(logProbs0[row].item<float>(), 0.f) << "controlled row " << row;
+
+	// Step 1: grow rowsPerSlot (8 -> 12) while keeping the exact same slot mask (0b101) to verify rowsPerSlot is part of the graph key.
+	const bool prelaunchedSameMask = graph.Prelaunch();
+	const std::vector<std::pair<int64_t, int>> step1Assign = {
+		{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}, {9, 2}, {10, 2}
+	};
+	rollout.Stage(1);
+	const RocketForge::GroupOpponentInputs opp1 = stageStep(0b101, 12, step1Assign);
+	auto inputs1 = rollout.Inputs(1, 1.f);
+	inputs1.deterministic = true;
+	inputs1.opponents = &opp1;
+	ASSERT_TRUE(graph.Prepare(inputs1));
+	graph.Replay();
+	torch::cuda::synchronize();
+	(void)prelaunchedSameMask;
+
+	const torch::Tensor learnerActions1 = rollout.models.Policy().Forward(rollout.states).argmax(-1).cpu();
+	const torch::Tensor slot0Actions1 = slotModels[0].Policy().Forward(rollout.states).argmax(-1).cpu();
+	const torch::Tensor slot2Actions1 = slotModels[2].Policy().Forward(rollout.states).argmax(-1).cpu();
+	torch::Tensor expected1 = learnerActions1.clone();
+	for (const auto& [row, slot] : step1Assign)
+		expected1[row] = (slot == 0 ? slot0Actions1 : slot2Actions1)[row];
+	EXPECT_TRUE(rollout.hostActions.equal(expected1));
+
+	// Step 2: prelaunch the 0b101/rowsPerSlot=12 graph if the step gate is available, then expand both activeSlots (0b111) and rowsPerSlot (16).
+	const bool prelaunched = graph.Prelaunch();
+	const std::vector<std::pair<int64_t, int>> step2Assign = {
+		{0, 0}, {1, 0}, {2, 1}, {3, 1}, {4, 1}, {5, 1}, {6, 1}, {7, 1}, {8, 1}, {9, 1}, {10, 1}, {11, 2}, {12, 2}
+	};
+	rollout.Stage(2);
+	const RocketForge::GroupOpponentInputs opp2 = stageStep(0b111, 16, step2Assign);
+	auto inputs2 = rollout.Inputs(2, 1.f);
+	inputs2.deterministic = true;
+	inputs2.opponents = &opp2;
+	ASSERT_TRUE(graph.Prepare(inputs2));
+	graph.Replay();
+	torch::cuda::synchronize();
+	(void)prelaunched;
+
+	const torch::Tensor learnerActions2 = rollout.models.Policy().Forward(rollout.states).argmax(-1).cpu();
+	const torch::Tensor slot0Actions2 = slotModels[0].Policy().Forward(rollout.states).argmax(-1).cpu();
+	const torch::Tensor slot1Actions2 = slotModels[1].Policy().Forward(rollout.states).argmax(-1).cpu();
+	const torch::Tensor slot2Actions2 = slotModels[2].Policy().Forward(rollout.states).argmax(-1).cpu();
+	torch::Tensor expected2 = learnerActions2.clone();
+	for (const auto& [row, slot] : step2Assign)
+		expected2[row] = (slot == 0 ? slot0Actions2 : (slot == 1 ? slot1Actions2 : slot2Actions2))[row];
+	EXPECT_TRUE(rollout.hostActions.equal(expected2));
 }
 #endif

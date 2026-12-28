@@ -98,12 +98,16 @@ torch::Tensor RocketForge::SampleRecentOpponentActions(
 	const float noActionFloor = 0;
 	torch::Tensor chosen;
 
-	// Rows no slot controls read the lowest set slot, whose logits always exist.
-	const int64_t slotDim = 0;
-	const int64_t firstSlot = std::countr_zero(opponents.slots);
-	const torch::Tensor logits = opponents.ensemble.SlotLogits(states.index_select(0, rows), opponents.slots);
-	const torch::Tensor index = opponents.owners.clamp_min(firstSlot).view({1, -1, 1}).expand({1, logits.size(1), logits.size(2)});
-	const torch::Tensor ownLogits = logits.gather(slotDim, index).squeeze(slotDim);
+	const int64_t activeSlots = opponents.packedRows.size(0);
+	const int64_t rowsPerSlot = opponents.packedRows.size(1);
+	const torch::Tensor flatRows = opponents.packedRows.reshape({-1});
+	const torch::Tensor packedObs = states.index_select(0, flatRows).view({activeSlots, rowsPerSlot, -1});
+	const torch::Tensor packedLogits = opponents.ensemble.PackedSlotLogits(packedObs, opponents.slots);
+	const torch::Tensor flatLogits = packedLogits.reshape({-1, packedLogits.size(-1)});
+
+	// Clamping keeps a cancelled prelaunch in bounds if a subsequent step grew the packed capacity or active slots.
+	const torch::Tensor safePos = opponents.packedPos.clamp(0, flatLogits.size(0) - 1);
+	const torch::Tensor ownLogits = flatLogits.index_select(0, safePos);
 	ModelManager::SampleLogitsInto(ownLogits, rowMasks, deterministic, temperature, noActionFloor, chosen, sampleRng);
 	return chosen;
 }
@@ -115,7 +119,7 @@ void RocketForge::MergeRecentOpponents(
 	torch::Tensor& logProbs
 ) {
 	const torch::Tensor& rows = opponents.rows;
-	const torch::Tensor controlled = opponents.owners.ge(0);
+	const torch::Tensor controlled = opponents.packedPos.ge(0);
 	actions.index_copy_(0, rows, torch::where(controlled, chosen, actions.index_select(0, rows)));
 	logProbs.index_copy_(0, rows, logProbs.index_select(0, rows).masked_fill(controlled, 0));
 }
@@ -415,9 +419,15 @@ RocketForge::GroupStepGraph::Key RocketForge::GroupStepGraph::MakeKey(const Grou
 
 	if (inputs.opponents) {
 		key.ensemble = &inputs.opponents->ensemble;
-		key.opponentStorage =
-			{inputs.opponents->rows.data_ptr(), inputs.opponents->hostOwners.data_ptr(), inputs.opponents->owners.data_ptr()};
+		key.opponentStorage = {
+			inputs.opponents->rows.data_ptr(),
+			inputs.opponents->hostPackedRows.data_ptr(),
+			inputs.opponents->packedRows.data_ptr(),
+			inputs.opponents->hostPackedPos.data_ptr(),
+			inputs.opponents->packedPos.data_ptr()
+		};
 		key.opponentSlots = inputs.opponents->slots;
+		key.opponentRowsPerSlot = inputs.opponents->rowsPerSlot;
 		key.opponentInputGeneration = inputs.opponents->ensemble.InputLayoutGeneration();
 	}
 
@@ -515,13 +525,20 @@ bool RocketForge::GroupStepGraph::Capture(const GroupStepInputs& inputs) {
 		const bool nonBlocking = true;
 		states.copy_(inputs.hostStates, nonBlocking);
 		masks.copy_(inputs.hostMasks, nonBlocking);
+		if (inputs.opponents)
+			inputs.opponents->packedRows.copy_(inputs.opponents->hostPackedRows, nonBlocking);
 
 		// Initialize the captured batch shape's kernels without consuming any action draws.
 		for (int i = 0; i < WARMUP_FORWARDS; ++i) {
 			ModelManager::InferPolicyProbsFromModels(inputs.models, states, masks, inputs.temperature, inputs.minActionProbability);
 
-			if (inputs.opponents)
-				inputs.opponents->ensemble.SlotLogits(states.index_select(0, inputs.opponents->rows), inputs.opponents->slots);
+			if (inputs.opponents) {
+				const auto& opponents = *inputs.opponents;
+				const torch::Tensor flatRows = opponents.packedRows.reshape({-1});
+				const torch::Tensor packedObs =
+					states.index_select(0, flatRows).view({opponents.packedRows.size(0), opponents.packedRows.size(1), -1});
+				opponents.ensemble.PackedSlotLogits(packedObs, opponents.slots);
+			}
 
 			// Greedy picks, so the warm-up consumes no draws.
 			const bool greedy = true;
@@ -624,8 +641,15 @@ void RocketForge::GroupStepGraph::RecordStep(const GroupStepInputs& inputs, bool
 	const GroupStaticInputs* statics = inputs.statics;
 
 	if (opponents) {
-		TORCH_CHECK(opponents->owners.is_contiguous() && opponents->owners.nbytes() == opponents->hostOwners.nbytes(), "Mismatched owners");
-		CopyStepRows(opponents->owners, opponents->hostOwners, cudaMemcpyHostToDevice, hasCopyKernel);
+		TORCH_CHECK(
+			opponents->packedRows.is_contiguous() && opponents->hostPackedRows.is_contiguous() &&
+				opponents->packedRows.nbytes() == opponents->hostPackedRows.nbytes() &&
+				opponents->packedPos.is_contiguous() && opponents->hostPackedPos.is_contiguous() &&
+				opponents->packedPos.nbytes() == opponents->hostPackedPos.nbytes(),
+			"Mismatched packed opponent buffers"
+		);
+		CopyStepRows(opponents->packedRows, opponents->hostPackedRows, cudaMemcpyHostToDevice, hasCopyKernel);
+		CopyStepRows(opponents->packedPos, opponents->hostPackedPos, cudaMemcpyHostToDevice, hasCopyKernel);
 	}
 
 	if (statics) {
