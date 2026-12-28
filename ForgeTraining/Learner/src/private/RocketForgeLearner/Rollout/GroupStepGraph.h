@@ -27,24 +27,34 @@ namespace RocketForge {
 	class ExclusiveCudaStream;
 	class RecentPolicyEnsemble;
 
-	/** A group's recent opponents: the rows they can control and, for each row, the ensemble slot that does (-1 for a learner). */
+	/**
+	 * A group's recent opponents: the opponent-arena rows, a packed [activeSlot, rowsPerSlot] table of group-local player indices,
+	 * and for each opponent-arena row its flat index in that table (-1 for a learner row).
+	 */
 	struct GroupOpponentInputs {
 		RocketForge::RecentPolicyEnsemble& ensemble;
 
-		/** Group-local rows on the device; fixed for the collector's lifetime. */
+		/** Group-local rows of every player in arenas that can face an opponent; fixed for the collector's lifetime. */
 		const torch::Tensor& rows;
 
-		/** Pinned host owners, written before each step, and the device copy the step reads. */
-		const torch::Tensor& hostOwners;
-		const torch::Tensor& owners;
+		/** Pinned host and device [activeSlot, rowsPerSlot] group-local row indices, packed in ascending slot bit order. */
+		torch::Tensor hostPackedRows;
+		torch::Tensor packedRows;
 
-		/** One bit per ensemble slot that controls any row this step; a captured graph runs only these slots. */
+		/** Pinned host and device flat indices into packedRows for each entry of rows (-1 for a learner row). */
+		const torch::Tensor& hostPackedPos;
+		const torch::Tensor& packedPos;
+
+		/** One bit per ensemble slot that controls any row this step; per-slot mode runs only these slots, dense mode runs up to the highest set slot. */
 		uint32_t slots = 0;
+
+		/** Per-slot row capacity baked into the packed tensors and captured graph. */
+		int64_t rowsPerSlot = 0;
 	};
 
 	/**
-	 * Samples one action per opponent row from its owner's logits, with every slot in opponents.slots inferring every row.
-	 * Rows no slot controls get an action from the lowest set slot, which MergeRecentOpponents ignores.
+	 * Samples one action per opponent-arena row, evaluating each active recent slot only on its own packed rows.
+	 * Controlled rows receive logits from their assigned slot while preserving the per-row sampling order and RNG draws.
 	 * Nothing synchronizes, so a group step graph can capture it, and lockstep collection draws the same random numbers.
 	 */
 	torch::Tensor SampleRecentOpponentActions(
@@ -221,8 +231,9 @@ namespace RocketForge {
 
 			/** The ensemble and the opponent rows' buffers; null without opponents. */
 			const RecentPolicyEnsemble* ensemble = nullptr;
-			std::array<const void*, 3> opponentStorage = {};
+			std::array<const void*, 5> opponentStorage = {};
 			uint32_t opponentSlots = 0;
+			int64_t opponentRowsPerSlot = 0;
 			uint64_t opponentInputGeneration = 0;
 
 			/** Each static slot's networks, sampling and buffers, then the static owners' buffers. */

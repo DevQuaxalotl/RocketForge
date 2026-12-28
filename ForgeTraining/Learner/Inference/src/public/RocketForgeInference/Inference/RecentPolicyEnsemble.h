@@ -43,6 +43,9 @@ namespace RocketForge {
 		/** Fixed by the first SetSlot, so false before it. */
 		bool UsesPerSlotInference() const;
 
+		/** Total fixed policy slots in this ensemble. */
+		int SlotCount() const;
+
 		~RecentPolicyEnsemble();
 
 		RecentPolicyEnsemble(const RecentPolicyEnsemble&) = delete;
@@ -83,6 +86,14 @@ namespace RocketForge {
 		 * Throws when slots names no slot, a slot past the last, or an empty slot.
 		 */
 		torch::Tensor SlotLogits(const torch::Tensor& obs, uint32_t slots);
+
+		/**
+		 * Returns the [activeSlot, row, action] policy logits of obs, which is [activeSlot, row, feature],
+		 * running each slot whose bit is set in slots only on its own slice of obs in ascending slot bit order.
+		 * Under CUDA graph capture the set slots of a per-slot ensemble run side by side on separate streams.
+		 * Throws when slots names no slot, a slot past the last, an empty slot, or when obs.size(0) mismatches popcount(slots).
+		 */
+		torch::Tensor PackedSlotLogits(const torch::Tensor& obs, uint32_t slots);
 
 		RecentPolicyEnsembleStats GetStats() const;
 		void ResetStats();

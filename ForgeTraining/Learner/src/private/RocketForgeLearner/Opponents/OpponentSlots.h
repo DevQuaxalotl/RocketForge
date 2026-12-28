@@ -146,16 +146,37 @@ namespace RocketForge {
 		RecentPolicyEnsemble* RecentEnsemble() const { return _recentPolicyEnsemble.get(); }
 
 		/**
-		 * The group-local rows of every player in the group's arenas that can face an opponent, in the order WriteRecentOwners fills.
+		 * The group-local rows of every player in the group's arenas that can face an opponent, in the order WriteRecentPacked fills.
 		 * Those arenas are fixed when the opponent slots are created, so the rows never change.
 		 */
 		std::vector<int64_t> OpponentArenaRows(const ArenaStepGroup& group) const;
 
+		/** Upper bound on the number of rows in group that recent opponents can control in a single step. */
+		int64_t MaxRecentControlledRows(const ArenaStepGroup& group) const;
+
+		/** Result of packing a group's active recent-opponent rows into a fixed-capacity [activeSlot, rowsPerSlot] table. */
+		struct RecentPackedStep {
+			uint32_t slots = 0;
+			int64_t controlledRows = 0;
+			int64_t rowsPerSlot = 0;
+		};
+
 		/**
-		 * Writes, for each of OpponentArenaRows' rows, the ensemble slot of the recent version that controls it, or -1 for a learner row.
-		 * Returns the mask of slots used by this group and counts the rows that are actually controlled by an opponent.
+		 * Packs each active slot's controlled rows into packedRows ([popcount(slots), rowsPerSlot], group-local indices).
+		 * Writes each OpponentArenaRows entry's flat position in packedRows into packedPos, or -1 for a learner row.
+		 * Unused tail entries in each slot's row slice are padded with the slot's first controlled row.
+		 * Callers must size packedRows to at least slotCount * maxControlledRows and packedPos to OpponentArenaRows(group).size().
+		 * Pass previousSlots and previousRowsPerSlot from this group's prior call (or 0) to keep capacity stable with hysteresis.
+		 * Returns zeroed fields and leaves packedRows/packedPos untouched when no recent opponent controls any row in group.
 		 */
-		uint32_t WriteRecentOwners(const ArenaStepGroup& group, int64_t* owners, int64_t& controlledRows) const;
+		RecentPackedStep WriteRecentPacked(
+			const ArenaStepGroup& group,
+			int64_t maxControlledRows,
+			uint32_t previousSlots,
+			int64_t previousRowsPerSlot,
+			int64_t* packedRows,
+			int64_t* packedPos
+		) const;
 
 		/** Counts opponent rows and their padded forward work for a committed group step. */
 		void CountRecentInferenceRows(uint64_t actual, uint64_t evaluated) {

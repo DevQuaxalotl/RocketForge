@@ -863,21 +863,59 @@ RocketForge::GroupOpponentInputs* RocketForge::StepJob::GroupOpponents(size_t in
 		return nullptr;
 
 	GroupOpponentBuffers& buffers = OpponentBuffers(index, group);
-
-	if (!buffers.inputs) {
-		const auto rowOptions = torch::TensorOptions().dtype(torch::kLong);
-		buffers.hostOwners = torch::empty({buffers.rows.numel()}, rowOptions.pinned_memory(_device->PinsStaging()));
-		buffers.owners = torch::empty({buffers.rows.numel()}, rowOptions.device(_ppo.device));
-		buffers.inputs = std::make_unique<GroupOpponentInputs>(
-			GroupOpponentInputs{*_opponents.RecentEnsemble(), buffers.rows, buffers.hostOwners, buffers.owners}
-		);
-	}
-
 	if (buffers.rows.numel() == 0)
 		return nullptr;
 
-	buffers.inputs->slots = _opponents.WriteRecentOwners(group, buffers.hostOwners.data_ptr<int64_t>(), buffers.controlledRows);
-	return buffers.inputs->slots ? buffers.inputs.get() : nullptr;
+	RecentPolicyEnsemble& ensemble = *_opponents.RecentEnsemble();
+
+	if (!buffers.inputs) {
+		buffers.maxControlledRows = _opponents.MaxRecentControlledRows(group);
+		if (buffers.maxControlledRows <= 0)
+			return nullptr;
+
+		const auto rowOptions = torch::TensorOptions().dtype(torch::kLong);
+		const int64_t maxPackedEntries = static_cast<int64_t>(ensemble.SlotCount()) * buffers.maxControlledRows;
+
+		// Zero-initialized once so a cancelled prelaunch always sees valid group-local row indices.
+		buffers.hostPackedRowsStorage = torch::zeros({maxPackedEntries}, rowOptions.pinned_memory(_device->PinsStaging()));
+		buffers.packedRowsStorage = torch::zeros({maxPackedEntries}, rowOptions.device(_ppo.device));
+		buffers.hostPackedPos = torch::full({buffers.rows.numel()}, -1, rowOptions.pinned_memory(_device->PinsStaging()));
+		buffers.packedPos = torch::full({buffers.rows.numel()}, -1, rowOptions.device(_ppo.device));
+		buffers.inputs = std::make_unique<GroupOpponentInputs>(GroupOpponentInputs{
+			ensemble,
+			buffers.rows,
+			buffers.hostPackedRowsStorage,
+			buffers.packedRowsStorage,
+			buffers.hostPackedPos,
+			buffers.packedPos,
+		});
+	}
+
+	const OpponentSlots::RecentPackedStep packed = _opponents.WriteRecentPacked(
+		group,
+		buffers.maxControlledRows,
+		buffers.lastRecentSlots,
+		buffers.lastRowsPerSlot,
+		buffers.hostPackedRowsStorage.data_ptr<int64_t>(),
+		buffers.hostPackedPos.data_ptr<int64_t>()
+	);
+	buffers.controlledRows = packed.controlledRows;
+
+	if (!packed.slots) {
+		buffers.lastRecentSlots = 0;
+		buffers.lastRowsPerSlot = 0;
+		return nullptr;
+	}
+
+	const int64_t activeSlots = std::popcount(packed.slots);
+	const int64_t activeEntries = activeSlots * packed.rowsPerSlot;
+	buffers.lastRecentSlots = packed.slots;
+	buffers.lastRowsPerSlot = packed.rowsPerSlot;
+	buffers.inputs->hostPackedRows = buffers.hostPackedRowsStorage.narrow(0, 0, activeEntries).view({activeSlots, packed.rowsPerSlot});
+	buffers.inputs->packedRows = buffers.packedRowsStorage.narrow(0, 0, activeEntries).view({activeSlots, packed.rowsPerSlot});
+	buffers.inputs->slots = packed.slots;
+	buffers.inputs->rowsPerSlot = packed.rowsPerSlot;
+	return buffers.inputs.get();
 }
 
 RocketForge::GroupStaticInputs* RocketForge::StepJob::GroupStatic(size_t index, const ArenaStepGroup& group) {
@@ -986,7 +1024,7 @@ void RocketForge::StepJob::CountGroupOpponentRows(size_t index) {
 	const uint32_t slots = buffers.inputs->slots;
 	const int forwards = buffers.inputs->ensemble.UsesPerSlotInference() ? std::popcount(slots) : std::bit_width(slots);
 	_actualRows -= buffers.controlledRows;
-	_opponents.CountRecentInferenceRows(buffers.controlledRows, buffers.rows.numel() * forwards);
+	_opponents.CountRecentInferenceRows(buffers.controlledRows, buffers.inputs->rowsPerSlot * forwards);
 }
 
 void RocketForge::StepJob::ReplayGroup(size_t index, StepTimings& timing) {
@@ -1601,7 +1639,8 @@ torch::Tensor RocketForge::StepJob::InferGroup(size_t index, const ArenaStepGrou
 		const bool asyncCopy = true;
 		chosen = chosen.clone();
 		likelihood = likelihood.clone();
-		opponents->owners.copy_(opponents->hostOwners, asyncCopy);
+		opponents->packedRows.copy_(opponents->hostPackedRows, asyncCopy);
+		opponents->packedPos.copy_(opponents->hostPackedPos, asyncCopy);
 		SampleRecentOpponents(
 			*opponents,
 			policy.states.narrow(0, group.firstPlayer, count),

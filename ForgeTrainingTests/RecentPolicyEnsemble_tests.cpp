@@ -367,3 +367,39 @@ TEST(RecentPolicyEnsemble, SlotLogitsRunOnlyTheSetSlotsAndMatchUnderCapture) {
 	EXPECT_THROW(ensemble.SlotLogits(obs, pastLastSlot), std::invalid_argument);
 #endif
 }
+
+TEST(RecentPolicyEnsemble, PackedSlotLogitsMatchesIndependentPoliciesForDenseAndPerSlot) {
+	torch::NoGradGuard noGrad;
+	torch::manual_seed(53);
+	const torch::Device cpu(torch::kCPU);
+	constexpr int slots = 4, rows = 9, features = 5, actions = 8;
+
+	constexpr bool withSharedHead = true;
+	std::vector<RocketForge::NetworkSet> models;
+
+	for (int slot = 0; slot < slots; ++slot)
+		models.push_back(MakePolicy(cpu, features, actions, slot * 0.2f, withSharedHead));
+
+	const torch::Tensor packedObs = torch::randn({2, rows, features}, cpu);
+	constexpr uint32_t secondAndFourth = 0b1010;
+
+	for (bool perSlot : {false, true}) {
+		SCOPED_TRACE(perSlot ? "perSlot" : "dense");
+		RocketForge::RecentPolicyEnsemble ensemble(slots, perSlot);
+		for (int slot = 0; slot < slots; ++slot)
+			ensemble.SetSlot(slot, models[slot]);
+
+		const torch::Tensor packed = ensemble.PackedSlotLogits(packedObs, secondAndFourth);
+		ASSERT_EQ(packed.sizes(), torch::IntArrayRef({2, rows, actions}));
+
+		const torch::Tensor expected1 = ensemble.SlotLogits(packedObs[0], 0b0010)[1];
+		const torch::Tensor expected3 = ensemble.SlotLogits(packedObs[1], 0b1000)[3];
+		EXPECT_TRUE(torch::allclose(packed[0], expected1, 2e-5, 2e-5));
+		EXPECT_TRUE(torch::allclose(packed[1], expected3, 2e-5, 2e-5));
+
+		// Input count mismatch or invalid masks throw.
+		EXPECT_THROW(ensemble.PackedSlotLogits(packedObs, 0b0010), std::invalid_argument);
+		EXPECT_THROW(ensemble.PackedSlotLogits(packedObs, 0), std::invalid_argument);
+		EXPECT_THROW(ensemble.PackedSlotLogits(packedObs, 0b10000), std::invalid_argument);
+	}
+}

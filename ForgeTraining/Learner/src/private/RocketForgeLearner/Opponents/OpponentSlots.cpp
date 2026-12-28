@@ -6,10 +6,12 @@
 #include <RocketForgeInference/Inference/ModelManager.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -595,28 +597,135 @@ std::vector<int64_t> RocketForge::OpponentSlots::OpponentArenaRows(const ArenaSt
 	return rows;
 }
 
-uint32_t RocketForge::OpponentSlots::WriteRecentOwners(const ArenaStepGroup& group, int64_t* owners, int64_t& controlledRows) const {
-	const int64_t learner = -1;
+int64_t RocketForge::OpponentSlots::MaxRecentControlledRows(const ArenaStepGroup& group) const {
+	int64_t total = 0;
+
+	for (int arena = group.firstArena; arena < group.endArena; ++arena) {
+		if (!_opponentArenas[arena] && !_arenaFormats[arena].focus)
+			continue;
+
+		int64_t blue = 0;
+		int64_t orange = 0;
+
+		for (const Player& player : _envSet.state.gameStates[arena].players) {
+			if (player.team == Team::BLUE)
+				++blue;
+			else if (player.team == Team::ORANGE)
+				++orange;
+		}
+
+		total += std::max(blue, orange);
+	}
+
+	return total;
+}
+
+RocketForge::OpponentSlots::RecentPackedStep RocketForge::OpponentSlots::WriteRecentPacked(
+	const ArenaStepGroup& group,
+	int64_t maxControlledRows,
+	uint32_t previousSlots,
+	int64_t previousRowsPerSlot,
+	int64_t* packedRows,
+	int64_t* packedPos
+) const {
+	constexpr int64_t PACKED_ROWS_QUANTUM = 16;
+	constexpr int64_t MIN_HEADROOM = 8;
+	const int slotBits = std::numeric_limits<uint32_t>::digits;
+
+	std::array<int64_t, 32> slotCounts = {};
+	std::array<int64_t, 32> firstRowForSlot = {};
+	firstRowForSlot.fill(-1);
+
 	uint32_t slots = 0;
-	controlledRows = 0;
+	int64_t controlledRows = 0;
 
 	for (int arena = group.firstArena; arena < group.endArena; ++arena) {
 		if (!_opponentArenas[arena] && !_arenaFormats[arena].focus)
 			continue;
 
 		const ArenaOpponentAssignment& assignment = _assignments[arena];
+		if (assignment.kind != ArenaOpponentKind::RECENT || assignment.recentSlot < 0 || assignment.recentSlot >= slotBits)
+			continue;
 
-		for (const Player& player : _envSet.state.gameStates[arena].players) {
-			const bool recent = assignment.kind == ArenaOpponentKind::RECENT && player.team == assignment.opponentTeam;
-			*owners++ = recent ? assignment.recentSlot : learner;
-			if (recent) {
-				slots |= uint32_t{1} << assignment.recentSlot;
-				++controlledRows;
-			}
+		const int first = _envSet.state.arenaPlayerStartIdx[arena];
+		const auto& players = _envSet.state.gameStates[arena].players;
+
+		for (size_t playerIdx = 0; playerIdx < players.size(); ++playerIdx) {
+			if (players[playerIdx].team != assignment.opponentTeam)
+				continue;
+
+			const int slot = assignment.recentSlot;
+			const int64_t localRow = first + static_cast<int64_t>(playerIdx) - group.firstPlayer;
+			if (firstRowForSlot[slot] < 0)
+				firstRowForSlot[slot] = localRow;
+
+			slots |= uint32_t{1} << slot;
+			++slotCounts[slot];
+			++controlledRows;
 		}
 	}
 
-	return slots;
+	if (slots == 0)
+		return {};
+
+	int64_t maxSlotRows = 0;
+
+	for (uint32_t remaining = slots; remaining; remaining &= remaining - 1) {
+		const int slot = std::countr_zero(remaining);
+		maxSlotRows = std::max(maxSlotRows, slotCounts[slot]);
+	}
+
+	const auto targetCapacity = [&](int64_t rows) {
+		const int64_t headroom = std::max(MIN_HEADROOM, rows / 6);
+		const int64_t rounded = ((rows + headroom + PACKED_ROWS_QUANTUM - 1) / PACKED_ROWS_QUANTUM) * PACKED_ROWS_QUANTUM;
+		return std::max<int64_t>(rows, std::min(maxControlledRows, rounded));
+	};
+
+	int64_t rowsPerSlot = previousRowsPerSlot;
+	const int64_t target = targetCapacity(maxSlotRows);
+
+	// Re-fit freely when the active slot mask changed (already a recapture), or when growth/hysteresis shrinking is needed.
+	if (slots != previousSlots || rowsPerSlot <= 0 || maxSlotRows > rowsPerSlot ||
+		(maxSlotRows * 2 <= rowsPerSlot && target <= rowsPerSlot - 2 * PACKED_ROWS_QUANTUM)) {
+		rowsPerSlot = target;
+	}
+
+	const int activeSlots = std::popcount(slots);
+	std::array<int64_t, 32> slotCursors = {};
+	int compactIdx = 0;
+
+	for (uint32_t remaining = slots; remaining; remaining &= remaining - 1, ++compactIdx) {
+		const int slot = std::countr_zero(remaining);
+		const int64_t padRow = firstRowForSlot[slot] >= 0 ? firstRowForSlot[slot] : 0;
+		std::fill_n(packedRows + static_cast<int64_t>(compactIdx) * rowsPerSlot, rowsPerSlot, padRow);
+	}
+
+	for (int arena = group.firstArena; arena < group.endArena; ++arena) {
+		if (!_opponentArenas[arena] && !_arenaFormats[arena].focus)
+			continue;
+
+		const ArenaOpponentAssignment& assignment = _assignments[arena];
+		const int first = _envSet.state.arenaPlayerStartIdx[arena];
+		const auto& players = _envSet.state.gameStates[arena].players;
+
+		for (size_t playerIdx = 0; playerIdx < players.size(); ++playerIdx) {
+			const bool recent = assignment.kind == ArenaOpponentKind::RECENT && players[playerIdx].team == assignment.opponentTeam;
+
+			if (!recent) {
+				*packedPos++ = -1;
+				continue;
+			}
+
+			const int slot = assignment.recentSlot;
+			const int compactSlot = std::popcount(slots & ((uint32_t{1} << slot) - 1));
+			const int64_t flatPos = static_cast<int64_t>(compactSlot) * rowsPerSlot + slotCursors[compactSlot]++;
+			packedRows[flatPos] = first + static_cast<int64_t>(playerIdx) - group.firstPlayer;
+			*packedPos++ = flatPos;
+		}
+	}
+
+	RG_ASSERT(activeSlots > 0 && rowsPerSlot >= maxSlotRows);
+	return {slots, controlledRows, rowsPerSlot};
 }
 
 int RocketForge::OpponentSlots::EnsureRecentSlot(const PolicyVersionKey& key) {
