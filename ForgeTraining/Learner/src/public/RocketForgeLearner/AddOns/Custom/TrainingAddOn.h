@@ -211,6 +211,15 @@ namespace RocketForge {
 		 * Set the same names, shapes and types every rollout, since a change makes the update record its CUDA graphs again.
 		 */
 		std::map<std::string, torch::Tensor>& columns;
+
+		/**
+		 * Which rows the update trains on, as bool [rows]; undefined, as it starts, trains every row.
+		 * A row left out trains nothing: not the policy, the entropy bonus or the critics, and it reaches no add-on's Loss.
+		 * The update has that many fewer rows to go through, so it also takes less time.
+		 * An add-on is given what those before it chose, and can only leave out more: a row trains when every add-on keeps it.
+		 * At least one row must be left to train on.
+		 */
+		torch::Tensor& trains;
 	};
 
 	/**
@@ -336,7 +345,8 @@ namespace RocketForge {
 
 		/**
 		 * Runs once for each rollout, on the CPU, after the critic's targets are fixed and before the rows go to the training device.
-		 * It is the place to turn labels and RolloutValues into targets for Loss, and to change or replace the policy's advantages.
+		 * It is the place to turn labels and RolloutValues into targets for Loss, to change or replace the policy's advantages,
+		 * and to choose which rows train.
 		 * Add-ons run in the stage's order, after RocketForge's own changes to the advantages.
 		 */
 		virtual void PrepareRollout(RolloutRows& rows) {}

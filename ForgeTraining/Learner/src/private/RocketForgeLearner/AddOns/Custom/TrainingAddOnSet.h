@@ -89,13 +89,16 @@ namespace RocketForge {
 		/**
 		 * Runs each add-on's PrepareRollout, which may replace advantages, and returns every column they set:
 		 * the add-ons in the stage's order, each one's columns in name order.
+		 * trains receives the rows that every add-on kept, as CPU bool [rows], or stays undefined when none of them chose.
 		 * AddLosses expects the columns of the last rollout prepared here.
-		 * Throws c10::Error for a column or an advantage tensor that doesn't have one entry per row.
+		 * Throws c10::Error for a column or an advantage tensor that doesn't have one entry per row,
+		 * and for a choice of rows that isn't one bool per row or leaves none to train on.
 		 */
 		std::vector<torch::Tensor> PrepareRollout(
 			const AddOnRolloutSource& source,
 			float returnScale,
 			torch::Tensor& advantages,
+			torch::Tensor& trains,
 			Report& report
 		);
 

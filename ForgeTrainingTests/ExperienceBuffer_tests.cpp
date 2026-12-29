@@ -73,6 +73,51 @@ TEST(ExperienceBuffer, InvalidRowsAreNeverPacked) {
 	EXPECT_EQ(validRows, oddRows);
 }
 
+TEST(ExperienceBuffer, RowsLeftOutTrainAsIfTheyWereNeverCollected) {
+	constexpr int64_t ROWS = 12, BATCH_ROWS = 3, CHUNK_ROWS = 2;
+	const torch::Tensor collectedForLearner = torch::tensor({1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0}, torch::kFloat32);
+
+	// One flag per row that would otherwise train, and the physical rows that leaves.
+	struct Case {
+		const char* name;
+		bool gridHasOtherRows;
+		std::vector<int> trains;
+		std::vector<int64_t> keptRows;
+	};
+
+	const Case cases[] = {
+		{"every row is the learner's", false, {0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1}, {1, 4, 5, 7, 10, 11}},
+		{"some rows aren't the learner's", true, {1, 0, 1, 0, 1, 1, 0, 1}, {0, 3, 6, 7, 10}},
+	};
+
+	for (const Case& test : cases) {
+		SCOPED_TRACE(test.name);
+		ExperienceBuffer experience = MakeBuffer(ROWS);
+
+		if (test.gridHasOtherRows) {
+			experience.data.valid = collectedForLearner.clone();
+			experience.validRowIndices = experience.data.valid.nonzero().flatten();
+		}
+
+		experience.TrainOnly(torch::tensor(test.trains).to(torch::kBool));
+		EXPECT_TRUE(experience.data.valid.nonzero().flatten().equal(torch::tensor(test.keptRows)));
+
+		// The same rows alone in a buffer, which shuffles them in the same order.
+		ExperienceBuffer alone = MakeBuffer(ROWS);
+		alone.data = alone._GetSamples(torch::tensor(test.keptRows));
+
+		const std::vector<ExperienceTensors> batches = experience.GetPackedBatches(BATCH_ROWS, CHUNK_ROWS);
+		const std::vector<ExperienceTensors> expected = alone.GetPackedBatches(BATCH_ROWS, CHUNK_ROWS);
+		ASSERT_EQ(batches.size(), expected.size());
+
+		for (size_t index = 0; index < batches.size(); ++index) {
+			EXPECT_EQ(RowsOf(batches[index]), RowsOf(expected[index]));
+			EXPECT_TRUE(batches[index].valid.equal(expected[index].valid));
+			EXPECT_EQ(batches[index].validRows, expected[index].validRows);
+		}
+	}
+}
+
 TEST(ExperienceBuffer, RowsSplitEvenlyIntoBatches) {
 	// 103 rows at a batch size of 25 make 4 batches of 26, 26, 26 and 25 rows, not 4 of 25 and a batch of 3.
 	ExperienceBuffer experience = MakeBuffer(103);

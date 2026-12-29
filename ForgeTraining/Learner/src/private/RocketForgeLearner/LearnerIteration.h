@@ -64,6 +64,9 @@ namespace RocketForge {
 		/** The per-row columns a bot's add-ons set for their losses, in TrainingAddOnSet::PrepareRollout's order. */
 		std::vector<torch::Tensor> addOnColumns;
 
+		/** [length] bool, the rows a bot's add-ons chose to train on; undefined when they left that to the learner. */
+		torch::Tensor trains;
+
 		/** The decomposed critic's per-head results; empty otherwise. */
 		DecomposedGAEResult headGAE;
 

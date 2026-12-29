@@ -64,12 +64,19 @@ namespace RocketForge {
 
 		ExperienceTensors data;
 
-		/** CPU indices derived once from the collector's validity mask for every shuffle of this rollout. */
+		/** CPU indices of the rows every shuffle of this rollout takes: those of the collector's validity mask, less what TrainOnly leaves out. */
 		torch::Tensor validRowIndices;
 
 		std::default_random_engine rng;
 
 		ExperienceBuffer(int seed, torch::Device device);
+
+		/**
+		 * Leaves the rows that trains marks false out of every shuffle of this rollout.
+		 * trains is CPU bool, with one entry for each row that would otherwise train, in row order.
+		 * Set data and validRowIndices first.
+		 */
+		void TrainOnly(const torch::Tensor& trains);
 
 		/** Gathers the given rows of every defined data field. */
 		ExperienceTensors _GetSamples(const torch::Tensor& indices) const;

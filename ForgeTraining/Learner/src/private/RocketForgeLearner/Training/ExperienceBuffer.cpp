@@ -60,6 +60,16 @@ RocketForge::ExperienceTensors RocketForge::ExperienceBuffer::_GetSamples(const 
 	return result;
 }
 
+void RocketForge::ExperienceBuffer::TrainOnly(const Tensor& trains) {
+	RG_ASSERT(trains.size(0) == (validRowIndices.defined() ? validRowIndices.size(0) : data.states.size(0)));
+	const Tensor kept = trains.nonzero().flatten();
+	validRowIndices = validRowIndices.defined() ? validRowIndices.index_select(0, kept) : kept;
+
+	const torch::Device dataDevice = data.states.device();
+	data.valid = torch::zeros({data.states.size(0)}, torch::TensorOptions(torch::kFloat32).device(dataDevice));
+	data.valid.index_fill_(0, validRowIndices.to(dataDevice), 1);
+}
+
 std::vector<int64_t> RocketForge::ExperienceBuffer::TrainingRows() const {
 	std::vector<int64_t> indices;
 	if (data.valid.defined()) {

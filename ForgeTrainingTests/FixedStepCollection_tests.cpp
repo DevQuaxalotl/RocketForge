@@ -1671,6 +1671,47 @@ namespace {
 
 	REGISTER_TRAINING_ADDON("TestLabelRecorder", LabelRecorder)
 
+	std::vector<std::pair<double, double>> g_trainedRows;
+
+	// Trains on every other row of each rollout, and records how many kept and left-out rows its loss was shown.
+	class EveryOtherRow : public TrainingAddOn {
+	public:
+		static constexpr const char* NAME = "TestEveryOtherRow";
+		static constexpr const char* KEPT = "kept";
+
+		explicit EveryOtherRow(const TrainingAddOnBuild& build) :
+				_kept(torch::zeros({}, torch::TensorOptions().device(build.device))),
+				_leftOut(torch::zeros_like(_kept)) {
+			g_trainedRows.clear();
+		}
+
+		bool SupportsCapture() const override { return true; }
+
+		void PrepareRollout(RolloutRows& rows) override {
+			rows.trains = torch::arange(rows.advantages.size(0)) % 2 == 0;
+			rows.columns[KEPT] = rows.trains.to(torch::kFloat32);
+		}
+
+		torch::Tensor Loss(const TrainingRows& rows) override {
+			const torch::Tensor& kept = rows.columns.at(KEPT);
+			_kept.add_((kept * rows.valid).sum());
+			_leftOut.add_(((1 - kept) * rows.valid).sum());
+
+			return {};
+		}
+
+		void FinishUpdate(Report&) override {
+			g_trainedRows.emplace_back(_kept.item<double>(), _leftOut.item<double>());
+			_kept.zero_();
+			_leftOut.zero_();
+		}
+
+	private:
+		torch::Tensor _kept, _leftOut;
+	};
+
+	REGISTER_TRAINING_ADDON("TestEveryOtherRow", EveryOtherRow)
+
 	// A head whose target changes sides every rollout, held in a tensor or, when "frozen", in a float that a graph records once.
 	// It counts its loss calls in the same way, so a frozen count misses the replays.
 	class RolloutScale : public TrainingAddOn {
@@ -1854,6 +1895,39 @@ TEST(FixedStepCollection, AnAddOnReadsTheRolloutsOwnRowsAndOnlyThoseThatTrain) {
 	}
 
 	EXPECT_TRUE(sawOtherRows);
+}
+
+// Some cars are played by an older version, so the add-on's choice has to land on the right rows of the grid.
+TEST(FixedStepCollection, TheUpdateTrainsOnlyOnTheRowsAnAddOnKeeps) {
+	ROCKETFORGE_REQUIRE_ROCKETSIM();
+	constexpr bool DECOMPOSED = false;
+
+	for (const bool cuda : {false, true}) {
+		if (cuda && !torch::cuda::is_available())
+			continue;
+
+		SCOPED_TRACE(cuda ? "CUDA" : "CPU");
+		RunOptions options = MixedOwnershipOptions(cuda, DECOMPOSED);
+		options.addOns = {{EveryOtherRow::NAME}};
+		int epochs = 0;
+		options.onBuilt = [&](Learner& learner) { epochs = learner.Config().PPO().epochs; };
+
+		const auto run = RunLearner(options);
+		ASSERT_EQ(g_trainedRows.size(), run.rollouts.size());
+		ASSERT_GT(epochs, 0);
+		bool sawOtherRows = false;
+
+		for (size_t index = 0; index < run.rollouts.size(); ++index) {
+			SCOPED_TRACE("rollout " + std::to_string(index));
+			const auto [kept, leftOut] = g_trainedRows[index];
+			const int64_t rows = static_cast<int64_t>(run.rollouts[index].steps.Length());
+			sawOtherRows |= run.collected[index].Length() > run.rollouts[index].steps.Length();
+			EXPECT_EQ(kept, epochs * ((rows + 1) / 2));
+			EXPECT_EQ(leftOut, 0);
+		}
+
+		EXPECT_TRUE(sawOtherRows);
+	}
 }
 
 TEST(FixedStepCollection, TheGraphComparisonFindsTheNetworkThatGraphsTrainDifferently) {

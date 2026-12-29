@@ -14,6 +14,7 @@ An add-on can also do more, through functions called *hooks* that the learner ca
 | Record a number for each player on every step. | [Labels](#labels) |
 | Add rewards that come from a network. | [Rewards](#rewards) |
 | Change the advantages before the update. | [Prepare the rollout](#prepare-the-rollout) |
+| Train on only some of the rows. | [Choose which rows train](#choose-which-rows-train) |
 | Use your own policy loss. | [Replace the policy loss](#replace-the-policy-loss) |
 | Use your own critic. | [Replace the critic](#replace-the-critic) |
 | Use your own training algorithm. | [Custom training algorithms](CustomAlgorithms.md) |
@@ -328,7 +329,7 @@ All of them are optional, and they run in this order in each iteration:
 1. **`RolloutValues`** computes [values](#values) for the finished rollout, usually with a head.
 1. **`RolloutRewards`** adds [rewards](#rewards).
 1. The learner computes the critic's targets and the advantages, and then makes RocketForge's own changes to the advantages.
-1. **`PrepareRollout`** [reads the whole rollout](#prepare-the-rollout), and can change the advantages and store columns for the loss.
+1. **`PrepareRollout`** [reads the whole rollout](#prepare-the-rollout), and can change the advantages, choose which rows train, and store columns for the loss.
 1. The update calls `Loss` for each pass, and `FinishUpdate` at the end.
 
 For the fields that `RolloutRewards` and `PrepareRollout` receive, see [What the rollout hooks receive](#what-the-rollout-hooks-receive).
@@ -388,9 +389,10 @@ In `CuriosityReward`, `RolloutValues` returns the network's prediction error on 
 ### Prepare the rollout
 
 `PrepareRollout(rows)` runs once per rollout, on the CPU, before the update.
-Use it for two things:
+Use it for three things:
 
 - **Change the advantages.** Replace `rows.advantages` with a tensor of the same shape.
+- **Choose which rows train.** Set `rows.trains`. See [Choose which rows train](#choose-which-rows-train).
 - **Store columns for the loss.** Set a tensor with one entry per row in `rows.columns`, under any name.
   `Loss` finds the pass's rows of it in `TrainingRows::columns`.
 
@@ -400,6 +402,23 @@ The error names the add-on.
 Columns exist for one rollout: they aren't saved, and the next rollout's columns replace them.
 Keep their names, shapes, and types the same between rollouts.
 Changing any of them makes the update record its CUDA graphs again.
+
+### Choose which rows train
+
+To leave rows out of the update, set `rows.trains` in `PrepareRollout` to a tensor with one bool per row.
+For example, an advantage filter trains only on the rows with the largest advantages.
+
+A row marked false trains nothing: not the policy, the critics, or any add-on's `Loss`.
+The batch size stays the same, so fewer rows make the update faster, and can also mean fewer optimizer steps.
+
+- When several add-ons choose rows, a row trains only if all of them keep it.
+- The choice doesn't change the value targets or advantages of the rows that are kept.
+  If the stage turns on `policyUpdate.normalizeAdvantages`, each batch normalizes over its kept rows only.
+- Metrics that the update measures, such as `Policy/Entropy`, describe the kept rows only.
+- In a [custom training algorithm](CustomAlgorithms.md), `update.Shuffle()` and `update.Rollout()` return only the kept rows.
+
+Keep about the same number of rows in each rollout, because a large change makes the update record its CUDA graphs again.
+The learner refuses a `trains` that isn't one bool per row, or that leaves no row to train on.
 
 ### The critic's features
 
@@ -599,7 +618,7 @@ Every tensor's first dimension is the pass's rows, padding rows included.
 ## What the rollout hooks receive
 
 `PrepareRollout` receives a `RolloutRows`, with every field in the following table.
-`RolloutRewards` receives a `RolloutRewardRows`, which lacks `returnScale`, `advantages`, and `columns` because they don't exist at that point.
+`RolloutRewards` receives a `RolloutRewardRows`, which lacks `returnScale`, `advantages`, `trains`, and `columns` because they don't exist at that point.
 
 Both hold one entry per training row, in the order of the advantages: each car's rows together and in time order.
 
@@ -617,6 +636,7 @@ Both hold one entry per training row, in the order of the advantages: each car's
 | `truncObs()` | The observations that follow truncated rows, in row order. Undefined when no row was truncated. |
 | `values`, `truncValues` | What `RolloutValues` returned for the rows, and for the observations that follow truncated rows. Undefined when it returned nothing. |
 | `advantages` | The policy's advantages. Replace the tensor to change them. |
+| `trains` | Which rows train, as bool, with what earlier add-ons chose. Undefined trains every row. See [Choose which rows train](#choose-which-rows-train). |
 | `columns` | Empty. Set tensors here for `Loss` to read. |
 | `report` | The iteration's metrics. |
 

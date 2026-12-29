@@ -514,6 +514,7 @@ std::vector<Tensor> RocketForge::TrainingAddOnSet::PrepareRollout(
 	const AddOnRolloutSource& source,
 	float returnScale,
 	Tensor& advantages,
+	Tensor& trains,
 	Report& report
 ) {
 	const int64_t rows = advantages.size(0);
@@ -525,7 +526,10 @@ std::vector<Tensor> RocketForge::TrainingAddOnSet::PrepareRollout(
 		std::map<std::string, Tensor> columns;
 
 		const std::vector<int64_t> advantageShape = advantages.sizes().vec();
-		RolloutRows view{RowsFor(i, source, labels, source.rewards, report), returnScale, advantages, columns};
+
+		// A copy, because the add-on can write to the tensor it's given.
+		const Tensor chosenBefore = trains.defined() ? trains.clone() : Tensor();
+		RolloutRows view{RowsFor(i, source, labels, source.rewards, report), returnScale, advantages, columns, trains};
 		entry.addOn->PrepareRollout(view);
 
 		TORCH_CHECK(
@@ -534,6 +538,26 @@ std::vector<Tensor> RocketForge::TrainingAddOnSet::PrepareRollout(
 			entry.name,
 			"\" changed the shape of the advantages"
 		);
+
+		if (trains.defined()) {
+			trains = trains.cpu();
+			TORCH_CHECK(
+				trains.scalar_type() == torch::kBool && trains.dim() == 1 && trains.size(0) == rows,
+				"Training add-on \"",
+				entry.name,
+				"\" has to choose the rows that train with one bool for each of the rollout's ",
+				rows,
+				" rows"
+			);
+
+			if (chosenBefore.defined())
+				trains = trains.logical_and(chosenBefore);
+
+			TORCH_CHECK(trains.any().item<bool>(), "Training add-on \"", entry.name, "\" left no row of the rollout to train on");
+		} else {
+			trains = chosenBefore;
+		}
+
 		entry.columns.clear();
 
 		for (const auto& [name, column] : columns) {

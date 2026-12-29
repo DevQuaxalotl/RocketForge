@@ -212,6 +212,30 @@ namespace {
 		}
 	};
 
+	Tensor g_chosenRows;
+
+	// Trains on the rows of g_chosenRows, whatever it holds.
+	class ChosenRows : public TrainingAddOn {
+	public:
+		static constexpr const char* NAME = "TestChosenRows";
+
+		explicit ChosenRows(const TrainingAddOnBuild&) {}
+
+		void PrepareRollout(RolloutRows& rows) override { rows.trains = g_chosenRows; }
+	};
+
+	// Trains on the first half of the rows.
+	class FirstHalfRows : public TrainingAddOn {
+	public:
+		static constexpr const char* NAME = "TestFirstHalfRows";
+
+		explicit FirstHalfRows(const TrainingAddOnBuild&) {}
+
+		static Tensor Rows(int64_t rows) { return torch::arange(rows) < rows / 2; }
+
+		void PrepareRollout(RolloutRows& rows) override { rows.trains = Rows(rows.advantages.size(0)); }
+	};
+
 	// Renaming the unused column moves "target" to the other slot without changing either tensor's shape or type.
 	class ReorderedColumns : public TrainingAddOn {
 	public:
@@ -335,6 +359,8 @@ namespace {
 	REGISTER_TRAINING_ADDON("TestPerRowLoss", PerRowLoss)
 	REGISTER_TRAINING_ADDON("TestNamedLabels", NamedLabels)
 	REGISTER_TRAINING_ADDON("TestRowColumns", RowColumns)
+	REGISTER_TRAINING_ADDON("TestChosenRows", ChosenRows)
+	REGISTER_TRAINING_ADDON("TestFirstHalfRows", FirstHalfRows)
 	REGISTER_TRAINING_ADDON("TestColumnUpdate", ColumnUpdate)
 
 	TrainingAddOnConfig Probe(json settings = json::object()) {
@@ -392,7 +418,7 @@ namespace {
 	// One rollout taken through the add-ons' rollout hooks, as consumption takes it.
 	struct PreparedRollout {
 		std::vector<Tensor> values, truncValues, columns;
-		Tensor advantages;
+		Tensor advantages, trains;
 		Report report;
 	};
 
@@ -427,7 +453,7 @@ namespace {
 			.truncValues = prepared.truncValues
 		};
 		constexpr float RETURN_SCALE = 1;
-		prepared.columns = addOns.PrepareRollout(source, RETURN_SCALE, prepared.advantages, prepared.report);
+		prepared.columns = addOns.PrepareRollout(source, RETURN_SCALE, prepared.advantages, prepared.trains, prepared.report);
 
 		return prepared;
 	}
@@ -996,6 +1022,57 @@ TEST(TrainingAddOnRollout, AColumnOrAdvantagesThatDoNotCoverEveryRowAreRefusedBy
 
 		EXPECT_NE(error.find(RowColumns::NAME), std::string::npos) << error;
 	}
+}
+
+TEST(TrainingAddOnRollout, AChoiceOfTrainingRowsNeedsOneBoolPerRowAndARowToTrainOn) {
+	const ExperienceTensors data = MakeExperience(torch::kCPU, NETWORK_SEED + 1);
+
+	struct Case {
+		const char* name;
+		Tensor choice;
+		bool accepted;
+	};
+
+	const Case cases[] = {
+		{"some rows", torch::arange(ROWS) % 2 == 0, true},
+		{"no rows", torch::zeros({ROWS}, torch::kBool), false},
+		{"too few entries", torch::ones({ROWS - 1}, torch::kBool), false},
+		{"numbers", torch::ones({ROWS}), false},
+	};
+
+	for (const Case& test : cases) {
+		SCOPED_TRACE(test.name);
+		g_chosenRows = test.choice;
+		const TestLearner learner = MakeLearner({.addOns = {{ChosenRows::NAME}}, .sharedHead = false});
+		std::string error;
+
+		try {
+			const PreparedRollout prepared = PrepareRollout(*learner, data, MakeRolloutFacts());
+			EXPECT_TRUE(prepared.trains.equal(test.choice));
+		} catch (const c10::Error& refused) {
+			error = refused.what();
+		}
+
+		EXPECT_EQ(error.empty(), test.accepted) << error;
+		EXPECT_EQ(error.find(ChosenRows::NAME) != std::string::npos, !test.accepted) << error;
+	}
+}
+
+TEST(TrainingAddOnRollout, ARowTrainsOnlyWhenEveryAddOnKeepsIt) {
+	const ExperienceTensors data = MakeExperience(torch::kCPU, NETWORK_SEED + 1);
+	const TestLearner learner = MakeLearner({.addOns = {{FirstHalfRows::NAME}, {ChosenRows::NAME}}, .sharedHead = false});
+	const Tensor firstHalf = FirstHalfRows::Rows(ROWS), evenRows = torch::arange(ROWS) % 2 == 0;
+
+	g_chosenRows = evenRows;
+	EXPECT_TRUE(PrepareRollout(*learner, data, MakeRolloutFacts()).trains.equal(firstHalf.logical_and(evenRows)));
+
+	// The second add-on takes the first one's choice away and makes none of its own.
+	g_chosenRows = Tensor();
+	EXPECT_TRUE(PrepareRollout(*learner, data, MakeRolloutFacts()).trains.equal(firstHalf));
+
+	// Each choice is fine alone, but no row is in both.
+	g_chosenRows = firstHalf.logical_not();
+	EXPECT_THROW(PrepareRollout(*learner, data, MakeRolloutFacts()), c10::Error);
 }
 
 TEST(TrainingAddOnRollout, ABatchWithoutTheColumnsTheAddOnsSetIsRefused) {

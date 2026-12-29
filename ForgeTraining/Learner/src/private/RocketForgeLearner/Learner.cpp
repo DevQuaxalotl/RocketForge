@@ -1101,6 +1101,9 @@ void RocketForge::Learner::UploadExperience(
 
 	data.valid = tensors.validMask.defined() ? tensors.validMask.to(device, torch::kFloat32, nonBlocking) : torch::Tensor();
 	experience.validRowIndices = tensors.validIndices;
+
+	if (advantages.trains.defined())
+		experience.TrainOnly(advantages.trains);
 }
 
 void RocketForge::Learner::PublishConsumedRollout(

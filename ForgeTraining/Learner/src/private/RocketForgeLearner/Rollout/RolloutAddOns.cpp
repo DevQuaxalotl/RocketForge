@@ -141,8 +141,9 @@ namespace {
 			RolloutAdvantages& advantages,
 			Report& report
 		) const override {
+			const AddOnRolloutSource source = SourceFor(rollout, tensors, values);
 			advantages.addOnColumns =
-				_addOns.PrepareRollout(SourceFor(rollout, tensors, values), advantages.returnScale, advantages.advantages, report);
+				_addOns.PrepareRollout(source, advantages.returnScale, advantages.advantages, advantages.trains, report);
 		}
 
 	private:
