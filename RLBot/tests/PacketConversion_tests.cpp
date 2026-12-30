@@ -6,7 +6,6 @@
 #include <RLGymCPP/Gamestates/DropshotTileLayout.h>
 #include <RocketSim/RLConst.h>
 
-#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -151,6 +150,184 @@ TEST(RLBotPacketConversion, TouchesArmAndDamageDisarmsTheBall) {
 
     builder.packet.match_info->match_phase = flat::MatchPhase::GoalScored;
     EXPECT_EQ(converter.Convert(builder).ball.dsInfo.yTargetDir, 0);
+}
+
+namespace {
+    /** Dropshot hits in packets one tick apart. The expected forces are what the real game does, measured with controlled hits. */
+    struct DropshotHits {
+        PacketBuilder builder;
+        Converter converter;
+        int tick = 0;
+
+        /** RLBot's charge level from the next hit on; the runner keeps the force within it. */
+        int reportedLevel = 0;
+
+        float Step() {
+            builder.packet.match_info->seconds_elapsed = ++tick * TICK;
+            return converter.Convert(builder).ball.dsInfo.accumulatedHitForce;
+        }
+
+        float Wait(int ticks) {
+            float force = 0.f;
+
+            for (int i = 0; i < ticks; i++)
+                force = Step();
+
+            return force;
+        }
+
+        /** A hit in the packet this many ticks from now, with the velocities from just before it. Returns the ball's force after it. */
+        float HitAfter(int ticks, int car, flat::Vector3 carVelocity, flat::Vector3 ballVelocity = {}) {
+            const flat::Vector3 origin = {};
+            *builder.Car(car).physics = flat::Physics(origin, flat::Rotator(), carVelocity, origin);
+            *builder.packet.balls[0]->physics = flat::Physics(origin, flat::Rotator(), ballVelocity, origin);
+            Wait(ticks - 1);
+
+            const int hitTick = tick + 1;
+            builder.Touch(car, hitTick * TICK);
+            builder.packet.balls[0]->charge_level = reportedLevel;
+            return Step();
+        }
+
+        float HitAfter(int ticks, int car, float speed) { return HitAfter(ticks, car, flat::Vector3(speed, 0.f, 0.f)); }
+
+        void DamageTile() {
+            builder.packet.tiles[0] = flat::TileDamageLevel::Damaged;
+            Step();
+        }
+    };
+
+    constexpr float FORCE_TOLERANCE = 1.f;
+    constexpr int ONE_SECOND = 120;
+}
+
+TEST(RLBotPacketConversion, AHitAddsItsFullRelativeSpeed) {
+    DropshotHits glancing;
+    const flat::Vector3 carVelocity(300.f, 900.f, 0.f), ballVelocity(-300.f, 100.f, 0.f);
+    EXPECT_NEAR(glancing.HitAfter(2, 0, carVelocity, ballVelocity), 1000.f, FORCE_TOLERANCE);
+
+    DropshotHits slow;
+    EXPECT_EQ(slow.HitAfter(2, 0, 490.f), 0.f);
+    EXPECT_NEAR(slow.HitAfter(ONE_SECOND, 0, 510.f), 510.f, FORCE_TOLERANCE);
+}
+
+TEST(RLBotPacketConversion, TheBallAbsorbsALimitedForceInAShortTime) {
+    // Six ticks after a hit of 2000, 125 of it has decayed, which leaves room for 625.
+    DropshotHits hits;
+    EXPECT_NEAR(hits.HitAfter(2, 0, 2000.f), 2000.f, FORCE_TOLERANCE);
+    hits.reportedLevel = 1;
+    EXPECT_NEAR(hits.HitAfter(6, 1, 2000.f), 2625.f, FORCE_TOLERANCE);
+
+    // After a second the ball absorbs a full hit again, up to the limit for one hit.
+    EXPECT_NEAR(hits.HitAfter(ONE_SECOND, 0, 4000.f), 5125.f, FORCE_TOLERANCE);
+}
+
+TEST(RLBotPacketConversion, DamageKeepsTheLimitOnAbsorbedForce) {
+    DropshotHits hits;
+    hits.HitAfter(2, 0, 2000.f);
+    hits.DamageTile();
+    EXPECT_NEAR(hits.HitAfter(5, 1, 2000.f), 625.f, FORCE_TOLERANCE);
+
+    // A goal clears everything.
+    hits.builder.packet.match_info->match_phase = flat::MatchPhase::GoalScored;
+    hits.Step();
+    hits.builder.packet.match_info->match_phase = flat::MatchPhase::Active;
+    EXPECT_NEAR(hits.HitAfter(2, 0, 2000.f), 2000.f, FORCE_TOLERANCE);
+}
+
+TEST(RLBotPacketConversion, AQuickRepeatedHitAddsNothingWhenTheChargeStarts) {
+    // The first hit after a kickoff starts the 12 ticks.
+    for (int ticks : {5, 12, 13}) {
+        SCOPED_TRACE(ticks);
+        DropshotHits hits;
+        hits.HitAfter(2, 0, 600.f);
+        EXPECT_NEAR(hits.HitAfter(ticks, 0, 600.f), ticks <= 12 ? 600.f : 1200.f, FORCE_TOLERANCE);
+    }
+
+    // Late in a match, the packets' times are less exact.
+    DropshotHits late;
+    late.tick = 40000;
+    late.HitAfter(2, 0, 600.f);
+    EXPECT_NEAR(late.HitAfter(12, 0, 600.f), 600.f, FORCE_TOLERANCE);
+    EXPECT_NEAR(late.HitAfter(2, 0, 600.f), 1200.f, FORCE_TOLERANCE);
+
+    // Damage starts them too, and forgets who hit the ball before it.
+    DropshotHits afterDamage;
+    afterDamage.HitAfter(2, 0, 600.f);
+    afterDamage.DamageTile();
+    EXPECT_NEAR(afterDamage.HitAfter(4, 0, 600.f), 600.f, FORCE_TOLERANCE);
+    EXPECT_NEAR(afterDamage.HitAfter(4, 0, 600.f), 600.f, FORCE_TOLERANCE);
+
+    // The hit that added nothing didn't start the ticks again.
+    EXPECT_NEAR(afterDamage.HitAfter(5, 0, 600.f), 1200.f, FORCE_TOLERANCE);
+
+    // Later in the charge, quick repeated hits count.
+    EXPECT_NEAR(afterDamage.HitAfter(5, 0, 600.f), 1800.f, FORCE_TOLERANCE);
+}
+
+TEST(RLBotPacketConversion, TheChargeStartsOverOnceWhenTheLevelFallsAfterTheTiles) {
+    DropshotHits hits;
+    hits.reportedLevel = 1;
+    hits.HitAfter(2, 0, 2600.f);
+    hits.Wait(ONE_SECOND);
+
+    // The level falls a packet after the tiles.
+    hits.DamageTile();
+    hits.builder.packet.balls[0]->charge_level = 0;
+    hits.reportedLevel = 0;
+    EXPECT_EQ(hits.Step(), 0.f);
+
+    // The second hit is 13 ticks after the tiles, and 12 after the level.
+    EXPECT_NEAR(hits.HitAfter(4, 0, 600.f), 600.f, FORCE_TOLERANCE);
+    EXPECT_NEAR(hits.HitAfter(8, 0, 600.f), 1200.f, FORCE_TOLERANCE);
+}
+
+TEST(RLBotPacketConversion, HitsInOnePacketCountInTimeOrder) {
+    // Car 1 hits 6 ticks before car 0, though the packet lists car 0 first.
+    DropshotHits hits;
+    const flat::Vector3 origin = {}, velocity(2000.f, 0.f, 0.f);
+    *hits.builder.Car(0).physics = flat::Physics(origin, flat::Rotator(), velocity, origin);
+    *hits.builder.Car(1).physics = flat::Physics(origin, flat::Rotator(), velocity, origin);
+    hits.Step();
+
+    hits.tick += 9;
+    hits.builder.Touch(0, 11 * TICK);
+    hits.builder.Touch(1, 5 * TICK);
+    hits.builder.packet.balls[0]->charge_level = 1;
+    EXPECT_NEAR(hits.Step(), 2625.f, FORCE_TOLERANCE);
+}
+
+TEST(RLBotPacketConversion, AQuickHitByAnotherCarCounts) {
+    DropshotHits hits;
+    hits.HitAfter(2, 0, 600.f);
+    EXPECT_NEAR(hits.HitAfter(4, 1, 600.f), 1200.f, FORCE_TOLERANCE);
+    EXPECT_NEAR(hits.HitAfter(4, 0, 600.f), 1800.f, FORCE_TOLERANCE);
+}
+
+TEST(RLBotPacketConversion, AbsorbedForceStaysWithinTheReportedChargeLevel) {
+    namespace Dropshot = RocketSim::RLConst::Dropshot;
+
+    PacketBuilder builder;
+    Converter converter;
+    const auto forceAtLevel = [&](int charge) {
+        builder.packet.balls[0]->charge_level = charge;
+        return converter.Convert(builder).ball.dsInfo.accumulatedHitForce;
+    };
+
+    // No packet showed the hits that charged this ball.
+    EXPECT_EQ(forceAtLevel(0), 0.f);
+    EXPECT_EQ(forceAtLevel(1), Dropshot::MIN_ABSORBED_FORCE_FOR_CHARGE);
+    EXPECT_EQ(forceAtLevel(2), Dropshot::MIN_ABSORBED_FORCE_FOR_SUPERCHARGE);
+
+    // A lower level means the ball lost its force, even when no packet showed the tiles it damaged.
+    EXPECT_EQ(forceAtLevel(1), Dropshot::MIN_ABSORBED_FORCE_FOR_CHARGE);
+    EXPECT_EQ(forceAtLevel(0), 0.f);
+
+    // The damaged tile arrives a packet before the level it resets.
+    EXPECT_EQ(forceAtLevel(1), Dropshot::MIN_ABSORBED_FORCE_FOR_CHARGE);
+    builder.packet.tiles[10] = flat::TileDamageLevel::Damaged;
+    EXPECT_EQ(forceAtLevel(1), Dropshot::MIN_ABSORBED_FORCE_FOR_CHARGE);
+    EXPECT_EQ(forceAtLevel(0), 0.f);
 }
 
 TEST(RLBotPacketConversion, HeatseekerBallSeeksTheGoalRocketSimGivesIt) {

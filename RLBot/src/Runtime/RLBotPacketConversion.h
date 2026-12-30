@@ -36,6 +36,29 @@ struct PlayerTimingState {
     float handbrakeVal = 0.f;
 };
 
+/** The hits that charge the Dropshot ball; packets only have the charge level they give. */
+struct DropshotCharge {
+    /** The force the ball has absorbed since it last damaged the floor. */
+    float absorbedForce = 0.f;
+
+    /** The force absorbed lately, as of the last hit; it limits what the next hit adds, and damaging the floor doesn't clear it. */
+    float recentForce = 0.f;
+    float lastHitSeconds = 0.f;
+
+    /** Game time the ball last damaged the floor, or its first hit after a kickoff; unset until then. */
+    std::optional<float> startSeconds;
+
+    /** Index in the packet of the last player to hit the ball since the charge started; unset when nobody has. */
+    std::optional<int> lastHitPlayer;
+
+    /** Drops the absorbed force when the ball damages the floor at this game time. */
+    void StartOver(float seconds) {
+        absorbedForce = 0.f;
+        startSeconds = seconds;
+        lastHitPlayer.reset();
+    }
+};
+
 /**
  * What the runner tracks about the ball between packets, for modes where the ball has state of its own.
  * RLBot doesn't report which team's side the Dropshot or Heatseeker ball is after,
@@ -50,6 +73,18 @@ struct BallTracking {
 
     /** In Dropshot, the previous packet's tiles in GameState::dropshotTiles order. */
     std::vector<uint8_t> previousTiles = {};
+
+    DropshotCharge charge = {};
+
+    /** In Dropshot, the previous packet's charge level, on RocketSim's scale from 1 to 3. */
+    int chargeLevel = 1;
+
+    /**
+     * In Dropshot, the ball and each car in the previous packet, from just before any touch the next packet reports.
+     * Clear the cars after a gap between packets, so no hit is measured from where they were before it.
+     */
+    RocketSim::PhysState previousBall = {};
+    std::vector<RocketSim::PhysState> previousCars = {};
 
     /** In Heatseeker, the speed the ball is steered to, and the time since a touch last raised it. */
     float targetSpeed = RocketSim::RLConst::Heatseeker::INITIAL_TARGET_SPEED;

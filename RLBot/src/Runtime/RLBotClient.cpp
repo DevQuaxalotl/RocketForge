@@ -387,6 +387,7 @@ void RLBotBot::ResetEpisode() {
 
     // Every car's timers start over, not only the controlled cars' that ClearExtensionControls resets.
     m_playerTiming.clear();
+    m_ballTracking.previousCars.clear();
     m_inputDelay.ClearPending();
     for (auto& [index, outputDelay] : m_outputDelays)
         outputDelay.Clear();

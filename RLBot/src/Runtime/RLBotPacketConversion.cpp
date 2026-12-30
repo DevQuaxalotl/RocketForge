@@ -186,6 +186,77 @@ namespace {
         return toucher;
     }
 
+    /**
+     * Adds one hit to the charge by the real game's rule, which was measured with controlled hits in the game.
+     * RocketSim v3's rule differs: it adds up closing speeds without a limit.
+     * Hits must come in time order.
+     */
+    void AbsorbHit(DropshotCharge& charge, int player, float relativeSpeed, float seconds) {
+        // The game blocks a repeated hit for 12 ticks; half a tick more allows for rounding in the packets' times.
+        constexpr float REPEAT_BLOCK_SECONDS = 12.5f * CommonValues::TICK_TIME;
+        constexpr float MAX_RECENT_FORCE = 2500.f;
+        constexpr float RECENT_FORCE_DECAY_PER_SECOND = 2500.f;
+
+        const float decay = RECENT_FORCE_DECAY_PER_SECOND * (seconds - charge.lastHitSeconds);
+        charge.recentForce = std::max(charge.recentForce - decay, 0.f);
+        charge.lastHitSeconds = seconds;
+
+        if (!charge.startSeconds)
+            charge.startSeconds = seconds;
+
+        const bool isRepeated = charge.lastHitPlayer == player;
+        const bool isBlocked = isRepeated && seconds - *charge.startSeconds <= REPEAT_BLOCK_SECONDS;
+        charge.lastHitPlayer = player;
+
+        if (isBlocked || relativeSpeed < RLConst::Dropshot::MIN_CHARGE_HIT_SPEED)
+            return;
+
+        const float force = std::min(relativeSpeed, MAX_RECENT_FORCE - charge.recentForce);
+        charge.recentForce += force;
+        charge.absorbedForce += force;
+    }
+
+    /**
+     * Adds each player's latest hit, if it's new, to the Dropshot ball's charge.
+     * A packet has only the latest touch, so a player's earlier hits since the previous packet aren't counted.
+     * The game also counts wheels landing on the ball as a hit, but RLBot doesn't report a touch for wheels alone.
+     * Reads the touches TakeNewTouch hasn't taken yet.
+     */
+    void AbsorbNewHits(const rlbot::flat::GamePacket& packet, BallTracking& dropshot) {
+        const size_t players = packet.players() ? packet.players()->size() : 0;
+        std::vector<std::pair<float, int>> hits; // game time, player
+
+        for (size_t i = 0; i < std::min(players, dropshot.previousCars.size()); i++) {
+            const rlbot::flat::Touch* touch = packet.players()->Get(i)->latest_touch();
+
+            if (touch && touch->ball_index() == 0 && touch->game_seconds() > dropshot.lastTouchSeconds)
+                hits.emplace_back(touch->game_seconds(), (int)i);
+        }
+
+        std::sort(hits.begin(), hits.end());
+
+        for (const auto& [seconds, player] : hits) {
+            const float relativeSpeed = (dropshot.previousCars[player].vel - dropshot.previousBall.vel).Length();
+            AbsorbHit(dropshot.charge, player, relativeSpeed, seconds);
+        }
+    }
+
+    /** The least absorbed force at each charge level, from 1 to 3, and the end of the last level. */
+    constexpr float CHARGE_LEVEL_STARTS[] = {
+        0.f,
+        RLConst::Dropshot::MIN_ABSORBED_FORCE_FOR_CHARGE,
+        RLConst::Dropshot::MIN_ABSORBED_FORCE_FOR_SUPERCHARGE,
+        std::numeric_limits<float>::max(),
+    };
+
+    /** Keeps the absorbed force within the charge level the game reports, however the runner judged the hits. */
+    float FitToChargeLevel(float absorbedForce, int chargeLevel) {
+        const float lowest = CHARGE_LEVEL_STARTS[chargeLevel - 1];
+        const float highest = std::nextafter(CHARGE_LEVEL_STARTS[chargeLevel], lowest);
+
+        return std::clamp(absorbedForce, lowest, highest);
+    }
+
     /** The side a player's touch sends the ball after: the player's opponents'. */
     int8_t OpponentSide(const rlbot::flat::PlayerInfo& toucher) {
         return toucher.team() == (uint32_t)Team::BLUE ? 1 : -1;
@@ -233,17 +304,45 @@ namespace {
         dropshot.previousTiles = gs.dropshotTiles;
 
         const bool ballReset = EpisodeEnded(*packet);
-        if (damaged || repaired || ballReset)
+        const bool disarmed = damaged || repaired || ballReset;
+
+        if (disarmed)
             dropshot.yTargetDir = 0;
+
+        // The level only falls when the ball loses all its force, and the packet with the lower level can come after the tiles'.
+        const rlbot::flat::BallInfo* ball = packet->balls()->Get(0);
+        const int chargeLevel = std::clamp(ball->charge_level() + 1, 1, 3);
+
+        // A charge that already started over at the tiles doesn't start over again at the level.
+        const bool levelFell = chargeLevel < dropshot.chargeLevel;
+        const bool stillCharged = dropshot.charge.absorbedForce >= CHARGE_LEVEL_STARTS[dropshot.chargeLevel - 1];
+
+        if (ballReset || repaired)
+            dropshot.charge = {};
+        else if (damaged || (levelFell && stillCharged))
+            dropshot.charge.StartOver(packet->match_info()->seconds_elapsed());
+
+        dropshot.chargeLevel = chargeLevel;
+
+        if (!ballReset)
+            AbsorbNewHits(*packet, dropshot);
 
         // v3 arms the ball against the toucher's opponents on every touch; a touch after the damage wins.
         const rlbot::flat::PlayerInfo* toucher = TakeNewTouch(*packet, dropshot);
         if (toucher && !ballReset)
             dropshot.yTargetDir = OpponentSide(*toucher);
 
-        const rlbot::flat::BallInfo* ball = packet->balls()->Get(0);
-        gs.ball.dsInfo.chargeLevel = std::clamp(ball->charge_level() + 1, 1, 3);
+        gs.ball.dsInfo.chargeLevel = chargeLevel;
         gs.ball.dsInfo.yTargetDir = dropshot.yTargetDir;
+
+        gs.ball.dsInfo.accumulatedHitForce = FitToChargeLevel(dropshot.charge.absorbedForce, chargeLevel);
+
+        // The level can still be the old charge's in the packet that damages the tiles, so it doesn't correct the new one there.
+        if (!disarmed)
+            dropshot.charge.absorbedForce = gs.ball.dsInfo.accumulatedHitForce;
+
+        dropshot.previousBall = gs.ball;
+        dropshot.previousCars.assign(gs.players.begin(), gs.players.end());
     }
 
     /** Fills in which goal the Heatseeker ball seeks and how fast, by v3's rules for touches and back walls. */

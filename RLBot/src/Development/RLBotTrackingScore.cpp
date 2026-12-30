@@ -190,8 +190,10 @@ void RLBotTrackingScorer::Add(const rlbot::flat::GamePacket& packet) {
         return;
 
     // The runner starts its timers over at a break, so the reading of the packet does too.
-    if (step.restarted)
+    if (step.restarted) {
         _playerTiming.clear();
+        _ballTracking.previousCars.clear();
+    }
 
     const float deltaTime = step.ticks * CommonValues::TICK_TIME;
     const std::vector<int> packetTileOrder = {};

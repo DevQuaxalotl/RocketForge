@@ -503,8 +503,13 @@ The jump and air timers are approximations, unless the shadow arena is on.
 - **Which floor the ball can damage:** RLBot doesn't report this, so the runner follows v3's rule.
   A touch arms the ball against the toucher's opponents.
   The ball disarms at a goal, or when tiles are damaged or repaired.
-- **Not available:** RLBot doesn't report the hit force that the ball has built up, or when it last damaged a tile.
-  `ball.dsInfo.accumulatedHitForce` and `ball.dsInfo.lastDamageTick` keep their defaults, unlike in training.
+- **Hit force:** RLBot doesn't report the force that the ball has built up, so the runner estimates `ball.dsInfo.accumulatedHitForce`
+  from each touch and the relative speed of the car and the ball.
+  The estimate follows the game's rule, which differs from RocketSim's, so the value can differ from training.
+  It always stays within the charge level that RLBot reports.
+- **Not available:** RLBot doesn't report when the ball last damaged a tile, or a touch by a car's wheels alone.
+  `ball.dsInfo.lastDamageTick` keeps its default, unlike in training.
+  The runner misses the wheel touches, which in the game arm the ball and add hit force.
 
 ### Heatseeker
 
