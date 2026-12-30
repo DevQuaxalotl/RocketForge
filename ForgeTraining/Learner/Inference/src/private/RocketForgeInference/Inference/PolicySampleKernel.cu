@@ -16,8 +16,16 @@ namespace {
 	// The constants of PolicyProbsFromLogits, which training uses to score the same actions.
 	constexpr float ACTION_ZERO_PROB = 1e-11f, ACTION_DISABLED_LOGIT = -1e10f, LOGIT_LIMIT = 50.f;
 
-	// RocketForge::ENTROPY_PROBABILITY_EPSILON, which keeps training's entropy finite for zero-probability actions.
+	// RocketForge::ENTROPY_PROBABILITY_EPSILON, which keeps the log finite for zero-probability actions.
 	constexpr float ENTROPY_PROBABILITY_EPSILON = 1e-11f;
+
+	// Shares of a row's mass up to this size are within the rounding of its running sum.
+	constexpr float UNDRAWABLE_SHARE = 0x1p-24f;
+
+	// RocketForge::PolicyLogProbs for one action.
+	__device__ float LogProb(float prob) {
+		return logf(prob + ENTROPY_PROBABILITY_EPSILON);
+	}
 
 	__device__ float WarpSum(float value) {
 		for (int offset = WARP / 2; offset > 0; offset /= 2)
@@ -116,7 +124,7 @@ namespace {
 			float laneEntropy = 0;
 #pragma unroll
 			for (int k = 0; k < PerLane; ++k)
-				laneEntropy -= probs[k] * logf(probs[k] + ENTROPY_PROBABILITY_EPSILON);
+				laneEntropy -= probs[k] * LogProb(probs[k]);
 
 			const float rowEntropy = WarpSum(laneEntropy);
 			if (lane == 0)
@@ -165,26 +173,30 @@ namespace {
 
 			// curand_uniform excludes zero, so a draw never lands on a leading zero-probability action.
 			const float target = __shfl_sync(ALL_LANES, uniform, 0) * total;
-			const unsigned hits = __ballot_sync(ALL_LANES, laneMass > 0 && inclusive >= target);
-			const unsigned positive = __ballot_sync(ALL_LANES, laneMass > 0);
-			owner = hits ? __ffs(hits) - 1 : positive ? 31 - __clz(positive) : 0;
+
+			// The scan and the loop below add the same values in different orders, so their sums round differently.
+			// Without this cutoff, a draw between the two sums would pick an action however small its probability is.
+			const float cutoff = total * UNDRAWABLE_SHARE;
+			const unsigned hits = __ballot_sync(ALL_LANES, laneBest > cutoff && inclusive >= target);
+			const unsigned drawable = __ballot_sync(ALL_LANES, laneBest > cutoff);
+			owner = hits ? __ffs(hits) - 1 : drawable ? 31 - __clz(drawable) : 0;
 
 			if (lane == owner) {
 				float running = exclusive;
-				int lastPositive = -1;
+				int lastDrawable = -1;
 #pragma unroll
 				for (int k = 0; k < PerLane; ++k) {
-					if (!present[k] || probs[k] <= 0)
+					if (!present[k] || probs[k] <= cutoff)
 						continue;
 					running += probs[k];
-					lastPositive = first + k;
+					lastDrawable = first + k;
 					if (chosen < 0 && running >= target)
 						chosen = first + k;
 				}
 
 				// Summing one action at a time can round below the lane's scanned total.
 				if (chosen < 0)
-					chosen = lastPositive < 0 ? 0 : lastPositive;
+					chosen = lastDrawable < 0 ? 0 : lastDrawable;
 			}
 		}
 
@@ -202,7 +214,7 @@ namespace {
 		if (compactActions)
 			compactActions[row] = chosen;
 		if (logProbs)
-			logProbs[row] = logf(chosenProb);
+			logProbs[row] = LogProb(chosenProb);
 	}
 
 	template <typename T>

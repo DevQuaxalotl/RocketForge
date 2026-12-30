@@ -38,7 +38,9 @@ namespace RocketForge {
 	/**
 	 * Builds each row's action distribution as PolicyProbsFromLogits does and picks one action per row,
 	 * the most likely one when greedy, else a draw from rng.
-	 * Writes the action to actions or compactActions, whichever is non-null, and its log probability to logProbs when non-null.
+	 * A draw never picks an action with 2^-24 or less of its row's probability, which float sums can't tell from zero.
+	 * Writes the action to actions or compactActions, whichever is non-null,
+	 * and its log probability to logProbs when non-null, as RocketForge::PolicyLogProbs measures it.
 	 * When entropies is non-null, also writes each row's entropy in nats, as RocketForge::PolicyEntropy measures it.
 	 * Rows wider than POLICY_SAMPLE_MAX_ACTIONS use the wide variant, up to POLICY_SAMPLE_MAX_WIDE_ACTIONS.
 	 */

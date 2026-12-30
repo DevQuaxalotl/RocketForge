@@ -360,7 +360,7 @@ namespace {
 						const torch::Tensor probs = forward();
 						staticOutput = output == GraphOutput::Sampled ? torch::multinomial(probs, 1, true).flatten() : probs.argmax(1);
 						if (logProbs)
-							staticLogProbs = probs.gather(1, staticOutput.unsqueeze(1)).flatten().log();
+							staticLogProbs = PolicyLogProbs(probs.gather(1, staticOutput.unsqueeze(1)).flatten());
 						if (entropies)
 							staticEntropies = PolicyEntropy(probs);
 						if (output == GraphOutput::CompactGreedy)
@@ -664,7 +664,7 @@ void RocketForge::ModelManager::InferActionsFromModels(
 	if (outActions)
 		*outActions = action.flatten();
 	if (outLogProbs)
-		*outLogProbs = probs.gather(1, action).flatten().log();
+		*outLogProbs = PolicyLogProbs(probs.gather(1, action).flatten());
 	if (outEntropies)
 		*outEntropies = PolicyEntropy(probs);
 }

@@ -29,7 +29,7 @@ namespace RocketForge {
 
 	inline PolicyActionEvaluation EvaluatePolicyActions(
 		const torch::Tensor& probs, const torch::Tensor& actions, const torch::Tensor& actionMasks, bool maskEntropy) {
-		const torch::Tensor allLogProbs = (probs + ENTROPY_PROBABILITY_EPSILON).log();
+		const torch::Tensor allLogProbs = PolicyLogProbs(probs);
 		const torch::Tensor entropy = NormalizedEntropy(-(allLogProbs * probs).sum(-1), actionMasks, maskEntropy);
 
 		return {allLogProbs.gather(-1, actions.reshape({-1, 1})).flatten(), entropy.flatten()};

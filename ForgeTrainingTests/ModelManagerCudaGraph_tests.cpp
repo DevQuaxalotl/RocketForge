@@ -7,6 +7,7 @@
 #include <RocketForgeInference/Inference/PolicyProbsFromLogits.h>
 #include <RocketForgeInference/Networks/Encoders/EncoderRegistry.h>
 #include <RocketForgeInference/Networks/Model.h>
+#include <RocketForgeLearner/Training/PolicyObjective.h>
 
 #include <ATen/ops/index_select.h>
 #include <torch/cuda.h>
@@ -1136,6 +1137,104 @@ TEST(ModelManager, WideSamplerDrawsFromThePolicyDistribution) {
 		const auto frequencies = torch::bincount(actions, {}, numActions).to(torch::kFloat) / rows;
 		EXPECT_LT((frequencies - probs[0]).abs().max().item<float>(), 4.f * 0.5f / std::sqrt(static_cast<float>(rows)));
 		EXPECT_GT(torch::count_nonzero(frequencies).item<int64_t>(), 1);
+	}
+}
+
+TEST(ModelManager, FusedSamplerNeverPicksNearZeroActions) {
+	ROCKETFORGE_REQUIRE_CUDA();
+	torch::NoGradGuard noGrad;
+	torch::manual_seed(5);
+	const torch::Device device(torch::kCUDA);
+
+	// The kernel sums runs of 8 neighbouring actions, so each run ends with an action that only a rounding error could pick.
+	const int rows = 65536, numActions = 256, run = 8;
+	const float nearZeroLogit = -60;
+	torch::Tensor logits = torch::randn({rows, numActions}, device);
+	const torch::Tensor nearZero = torch::arange(numActions, device) % run == run - 1;
+	logits.masked_fill_(nearZero, nearZeroLogit);
+	const torch::Tensor masks = torch::ones({rows, numActions}, logits.options().dtype(torch::kUInt8));
+
+	if (!RocketForge::ModelManager::CanSampleActionsInto(masks))
+		GTEST_SKIP() << "Fused action sampling is unavailable";
+
+	// A rounding error decides about one draw in two million, so this many draws meet dozens.
+	const int launches = 1500;
+	const bool deterministic = false;
+	const float temperature = 1, minActionProbability = 0;
+	torch::Tensor picks = torch::zeros({}, logits.options().dtype(torch::kLong));
+
+	for (int i = 0; i < launches; ++i) {
+		torch::Tensor actions;
+		RocketForge::ModelManager::SampleLogitsInto(logits, masks, deterministic, temperature, minActionProbability, actions);
+		picks += nearZero.index_select(0, actions).sum();
+	}
+
+	EXPECT_EQ(picks.item<int64_t>(), 0);
+}
+
+TEST(ModelManager, RecordedLogProbsMatchTrainingForUnlikelyActions) {
+	torch::NoGradGuard noGrad;
+	const int rows = 1 << 18;
+	const bool deterministic = false, maskEntropy = true;
+	const float temperature = 1, minActionProbability = 0;
+
+	// Small enough that the epsilon training adds moves the log by 5e-5, and large enough that the fused sampler still draws it.
+	const float unlikely = 2e-7f, logRounding = 1e-5f;
+
+	struct Case {
+		const char* label;
+		int numActions;
+		bool cuda, useGraph;
+	};
+
+	// 256 actions take the fused sampler on CUDA; 300 are wider than it samples, so they take LibTorch's.
+	const Case cases[] = {
+		{"cpu", 256, false, false},
+		{"fused eager", 256, true, false},
+		{"fused graph", 256, true, true},
+		{"libtorch eager", 300, true, false},
+		{"libtorch graph", 300, true, true},
+	};
+
+	for (const Case& testCase : cases) {
+		if (testCase.cuda && !torch::cuda::is_available())
+			continue;
+
+		SCOPED_TRACE(testCase.label);
+		const torch::Device device(testCase.cuda ? torch::kCUDA : torch::kCPU);
+
+		// One linear layer with an identity weight, so the observations are the logits.
+		RocketForge::PartialModelConfig policy;
+		policy.layerSizes = {};
+		RocketForge::NetworkSet models({.policy = policy, .addLayerNorm = false}, {testCase.numActions, testCase.numActions}, device);
+		const std::vector<torch::Tensor> parameters = models.Policy().parameters();
+		ASSERT_EQ(parameters.size(), 2u);
+		parameters[0].copy_(torch::eye(testCase.numActions));
+		parameters[1].zero_();
+
+		torch::Tensor logits = torch::full({rows, testCase.numActions}, std::log(unlikely), device);
+		logits.select(1, 0).zero_();
+		const torch::Tensor masks = torch::ones({rows, testCase.numActions}, logits.options().dtype(torch::kUInt8));
+
+		torch::Tensor actions, logProbs;
+		torch::manual_seed(11);
+		RocketForge::ModelManager::InferActionsFromModels(
+			models,
+			logits,
+			masks,
+			deterministic,
+			temperature,
+			&actions,
+			&logProbs,
+			minActionProbability,
+			testCase.useGraph
+		);
+
+		const torch::Tensor probs = RocketForge::PolicyProbsFromLogits(logits, masks, temperature, minActionProbability);
+		const torch::Tensor trained = RocketForge::EvaluatePolicyActions(probs, actions, masks, maskEntropy).logProbs;
+
+		ASSERT_GT(torch::count_nonzero(actions).item<int64_t>(), 0);
+		EXPECT_LT((logProbs - trained).abs().max().item<float>(), logRounding);
 	}
 }
 

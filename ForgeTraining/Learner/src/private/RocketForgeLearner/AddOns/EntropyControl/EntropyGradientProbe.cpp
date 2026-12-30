@@ -30,7 +30,7 @@ namespace RocketForge {
 		/** Per-row entropy on the two scales the gates and logs compare, from the same probabilities training uses. */
 		torch::Tensor GateEntropies(const torch::Tensor& probs, const torch::Tensor& masks) {
 			torch::NoGradGuard noGrad;
-			const torch::Tensor raw = -((probs + ENTROPY_PROBABILITY_EPSILON).log() * probs).sum(-1);
+			const torch::Tensor raw = PolicyEntropy(probs);
 
 			// The same clamp as masked training entropy, so the share matches it exactly when Mask Entropy is on.
 			const torch::Tensor validActions = masks.to(torch::kFloat32).sum(-1).clamp_min(MIN_ENTROPY_NORMALIZING_ACTIONS);

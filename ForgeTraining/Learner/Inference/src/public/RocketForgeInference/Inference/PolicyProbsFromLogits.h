@@ -48,8 +48,16 @@ namespace RocketForge {
 		return result;
 	}
 
-	/** Each row's entropy in nats, -sum(p log(p + ENTROPY_PROBABILITY_EPSILON)) over the last dimension, as training measures it. */
+	/**
+	 * The log of each probability, log(p + ENTROPY_PROBABILITY_EPSILON).
+	 * NOTE: Collection and training must both use it. A plain log on one side turns a near-zero probability into a huge PPO ratio.
+	 */
+	inline torch::Tensor PolicyLogProbs(const torch::Tensor& probs) {
+		return (probs + ENTROPY_PROBABILITY_EPSILON).log();
+	}
+
+	/** Each row's entropy in nats, -sum(p PolicyLogProbs(p)) over the last dimension, as training measures it. */
 	inline torch::Tensor PolicyEntropy(const torch::Tensor& probs) {
-		return -((probs + ENTROPY_PROBABILITY_EPSILON).log() * probs).sum(-1);
+		return -(PolicyLogProbs(probs) * probs).sum(-1);
 	}
 }
