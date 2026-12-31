@@ -1,7 +1,7 @@
 # Adaptive reward weights
 
 An *adaptive weight* is a reward weight that the trainer tunes during training,
-based on how often the agent actually produces the reward.
+based on how often the agent produces the reward.
 Instead of guessing a weight that's strong enough to discover a behavior but not so strong that the agent farms it,
 you set a target production rate and a weight range,
 and a controller moves the weight within that range.
@@ -16,10 +16,13 @@ aw_air = AdaptiveWeightSettings::TargetReward(AdaptiveTargetContinuous(1.f, 30.f
 { new AirReward(), rw_air, aw_air },
 ```
 
-A default-constructed config is disabled,
-and the weight stays fixed at its configured value.
+Here, the bot gets a weight of 0.5 until it spends 1 second of every 30 in the air.
+The weight then settles at `rw_air`, and falls to 0.02 if the bot spends twice that much time there.
 
-ExampleBot's `example-weight-tuning` stage uses adaptive weights for air time, boost pickups and being bumped.
+An `AdaptiveWeightConfig` that you don't set is off, and the weight stays fixed at its configured value.
+When it's on, a configured weight outside the range is moved to the nearer end of it.
+
+ExampleBot's `example-weight-tuning` stage uses adaptive weights for air time, boost pickups, and being bumped.
 Its values are starting points, not a tuned setup, so `example-basic-score` remains the stage to train with.
 
 ## Targets
@@ -32,6 +35,10 @@ The following helpers convert a target from units that are easier to reason abou
 | `AdaptiveTargetContinuous(fullRewardSeconds, overSeconds)` | `fullRewardSeconds` worth of full (1.0) reward every `overSeconds`. For continuous rewards. |
 | `AdaptiveTargetEvent(fires, overSeconds, tickSkip)` | `fires` full events every `overSeconds`. For event rewards; pass the stage's `agentTickSkip`. |
 | `AdaptiveTargetFromWeightedImpact(weightedPerStep, weight)` | Divides a weighted reward per step by its weight. |
+
+For example, `AdaptiveTargetContinuous(3.f, 30.f)` is 3 / 30 = 0.1 per step.
+`AdaptiveTargetEvent(6.f, 100.f, 8)` asks for 6 events in 100 seconds.
+With a tick skip of 8 there are 15 steps per second, so the target is 6 / 1,500 = 0.004 per step.
 
 To keep a reward at the rate a trained policy already earns it, run [reward analysis](../Debugging.md) on that policy
 and use the reward's `normal_gameplay_avg_per_step`, or `normal_gameplay_max_per_step` for `Max` aggregation, as the target.
@@ -72,39 +79,52 @@ Instead of tracking the rate every iteration, the weight moves through the follo
 | Mastered | `minWeight` | The rate falls below the target. Moves to Settled. |
 | Relearning | `maxWeight` | The rate reaches the target again. Moves to Settled. |
 
-A phase changes only after its exit condition holds for `sustainSteps` collected timesteps,
-and the weight eases toward each phase's value with a half-life of `weightHalfLifeSteps`.
-The measured rate is itself an exponential moving average with a half-life of `emaHalfLifeSteps`.
+These settings control how the phases change:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `masteredRatio` | 2 | How many times the target counts as mastered. |
+| `relearnRatio` | 0.5 | The share of the target below which the bot has to learn the behavior again. |
+| `sustainSteps` | 1,000,000 | How many collected timesteps an exit condition must hold before the phase changes. |
+| `weightHalfLifeSteps` | 500,000 | How many timesteps the weight takes to move halfway to the new phase's value. |
+| `emaHalfLifeSteps` | 2,000,000 | The half-life, in timesteps, of the moving average that the rate is measured with. |
+
+They're members of `AdaptiveWeightSettings`, so change them before you assign the settings to the config:
 
 ```cpp
-aw_air.masteredRatio = 3.f;              // demand more before dropping to minWeight
-aw_air.sustainSteps = 2'000'000.f;       // how long an exit condition must hold
-aw_air.weightHalfLifeSteps = 250'000.f;  // how quickly the weight eases toward each phase
+AdaptiveWeightSettings air = AdaptiveWeightSettings::TargetReward(AdaptiveTargetContinuous(1.f, 30.f), 0.02f, 0.5f);
+air.masteredRatio = 3.f;              // demand more before dropping to minWeight
+air.sustainSteps = 2'000'000.f;       // how long an exit condition must hold
+air.weightHalfLifeSteps = 250'000.f;  // how quickly the weight eases toward each phase
+
+aw_air = air;
 ```
 
 ## Regulate mode
 
-`mode = AdaptiveMode::Regulate` makes the weight a continuous function of `measured / target` instead.
-The weight takes the following values:
+To make the weight follow the measured rate continuously instead of in phases, set the `mode` member to `AdaptiveMode::Regulate`.
+The weight then depends on the ratio of the measured rate to the target:
 
-- `maxWeight` at or below `easeStartRatio`.
-- The configured weight at the target.
-- `minWeight` at or above `easeEndRatio`.
-- A curve shaped by `easeExponent` in between.
+- At or below `easeStartRatio` (0.5 by default), it's `maxWeight`.
+- At the target, it's the configured weight.
+- At or above `easeEndRatio` (1.5 by default), it's `minWeight`.
+- In between, it follows a curve whose shape `easeExponent` sets. 1 is a straight line, and the default is 2.
 
-A ratio within `regulateDeadband` of the target counts as exactly on the target.
+A ratio within `regulateDeadband` (0.1 by default) of 1 counts as exactly on the target.
+For a punishment, `minWeight` and `maxWeight` trade places.
 
 ## Punishments
 
 `TargetPunishment` mirrors `TargetReward`, with the target as a ceiling.
 The punishment holds at `maxWeight` until the bad behavior falls to the target,
 settles at the configured weight,
-and fades to `minWeight` once the behavior is rare.
-A `minWeight` of 0 makes the punishment scaffolding that disappears once the agent learns.
+and fades to `minWeight` after the behavior is rare.
+With a `minWeight` of 0, the punishment disappears after the agent learns.
 
-Give the weight the same sign that you'd give a fixed weight:
+Give the configured weight the same sign that you'd give a fixed weight:
 negative for a reward that emits positive values,
 and positive for a reward that already emits negative values, such as `BumpedPenalty`.
+`minWeight` and `maxWeight` are sizes without a sign, so they're never negative.
 
 ```cpp
 aw_bumped = AdaptiveWeightSettings::TargetPunishment(AdaptiveTargetEvent(1.f, 60.f, agentTickSkip), 0.f, 50.f);
@@ -131,7 +151,7 @@ aw_passing = AdaptiveWeightConfig({
 
 `AdaptiveWeightConfig::TargetPunishment` takes the same per-size targets for punishments.
 
-## Monitoring and persistence
+## Metrics and persistence
 
 For each even matchup, every controlled reward logs `Adaptive Weights/<reward> Weight <NvN>`
 and `Adaptive Weights/<reward> Ratio <NvN>`, which is measured divided by target.

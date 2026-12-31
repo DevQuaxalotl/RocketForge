@@ -1,250 +1,327 @@
 # Policy updates
 
-Every iteration, PPO turns the advantages from the critic into a change of the policy's weights.
-The plain PPO update has known weak spots:
-it stops learning from a good action once that action's probability has risen a little,
-it spends most of its effort on ordinary actions rather than the rare excellent ones,
-its exploration bonus needs hand tuning,
-a long-trained policy can come to depend on a few hidden units,
-and its gradient is noisy from one rollout to the next.
+After each round of collection, the learner updates the *policy*, the network that chooses the bot's actions.
+It makes actions that turned out better than expected more likely, and the others less likely.
+How much better or worse an action turned out is its *advantage*, which comes from the [critic](CriticNetworks.md).
 
-RocketForge's PPO learner adds one feature for each of these:
-CISPO-positive, self-imitation, the adaptive entropy controller, the Fisher penalty and Wiener-filtered Adam.
-Self-imitation and the entropy controller are off by default; the others are on.
-A bot from the first release keeps them off unless its stage turns them on; see [Behaviour versions](BehaviorVersions.md).
-This page explains why each exists and how it works.
-The settings are in [Policy update settings](../Features/PolicyUpdateSettings.md), linked from each section.
-PPG uses the classic clipped objective in its policy phase; see [Phasic Policy Gradient](PPGAlgorithm.md).
+RocketForge trains with PPO, a widely used method for this update.
+Plain PPO has some known weak spots, and RocketForge adds one feature for each:
+
+| Weak spot of plain PPO | Feature | Default |
+|---|---|---|
+| It stops learning from a good action once the action's probability has risen a little. | [CISPO-positive](#cispo-positive) | On |
+| Rare excellent actions are forgotten among many ordinary ones. | [Self-imitation](#self-imitation) | Off |
+| The bonus for exploring needs tuning by hand. | [Adaptive entropy controller](#the-adaptive-entropy-controller) | Off |
+| A policy that trains for long can come to depend on a few hidden units. | [Fisher penalty](#the-fisher-penalty) | On |
+| Each update is noisy, because it's based on one round of collection. | [Wiener-filtered Adam](#wiener-filtered-adam) | On |
+
+These are the defaults for new bots.
+A bot from the first release keeps all of them off unless its stage turns them on.
+For more information, see [Behavior versions](BehaviorVersions.md).
+
+This page explains why each feature exists and how it works.
+The features are independent, so you can read any section on its own.
+To change the settings or read the metrics, see [Policy update settings](../Features/PolicyUpdateSettings.md).
+
+PPG, the other training algorithm, uses plain PPO's objective when it updates the policy.
+For more information, see [Phasic Policy Gradient](PPGAlgorithm.md).
 
 ## Notation
 
 These symbols appear in more than one formula on this page:
 
-- `s`, `a`: a state and the action the bot took in it during collection.
-- `π(a|s)`: the probability that the policy being trained gives action `a`.
-- `π_old(a|s)`: the probability the policy gave `a` when the rollout was collected.
-- `r`: the probability ratio `π(a|s) / π_old(a|s)`.
-- `A`: the advantage of `a` in `s`.
-- `sg(x)`: *stop-gradient*: `x` is used as a constant when taking the gradient.
+- `s` is a state, and `a` is the action that the bot took in it during collection.
+- `π(a|s)` is the probability that the policy gives action `a` now, during the update.
+- `π_old(a|s)` is the probability that the policy gave `a` during collection.
+- `r` is the ratio `π(a|s) / π_old(a|s)`.
+  A ratio of 1.2 means that the action has become 20% more likely.
+- `A` is the advantage of `a` in `s`.
+- `sg(x)` is *stop-gradient*: `x` counts as a constant when the gradient is computed.
+
+A *rollout* is everything that one round of collection recorded, and a *row* is one recorded step of one car.
 
 ## CISPO-positive
 
-### Why it exists
+Plain PPO keeps its updates small by clipping the ratio `r`.
+With the usual clip of 0.2, a good action teaches the policy nothing more once it's over 20% more likely than it was during collection.
 
-Classic PPO clips the ratio `r` to `[1 − ε, 1 + ε]`.
-Once a good action's probability has risen past `1 + ε` times its rollout value, that row's gradient is zero for the rest of the update.
-That keeps steps small, but it also throws away the strongest evidence in the rollout:
-the rare actions with a large positive advantage stop teaching the policy as soon as it starts to agree with them.
+The limit prevents large jumps, but it also wastes the strongest evidence in the rollout.
+A rare action with a large advantage stops counting as soon as the policy starts to favor it.
 
 ### How it works
 
-For an action with a positive advantage, CISPO-positive keeps the gradient and bounds only its weight:
+For an action with a positive advantage, CISPO-positive never switches the learning off.
+It limits only how strongly the action counts:
 
 ```text
 loss = −sg(clamp(r, 1 − ε_low, 1 + ε_high)) · A · log π(a|s)        when A > 0
 ```
 
-Key:
+- `ε_low` and `ε_high` are the lower and upper clips, 0.20 and 0.28 by default.
+- `clamp` limits the ratio to the range between them, which is 0.80 to 1.28.
 
-- `ε_low`, `ε_high`: the lower and upper clips, 0.20 and 0.28 by default, so the weight stays between 0.80 and 1.28.
+In words, a good action always becomes more likely.
+Its weight follows the ratio, but can't fall below 0.80 or rise above 1.28.
 
-In words: a good action always pushes its own probability up,
-with a weight that follows the ratio but can't grow past 1.28 or fall below 0.80.
-Because the weight is a constant in the gradient, the push never switches off.
-Actions with zero or negative advantage use the ordinary clipped PPO objective, so the update still can't punish an action too hard.
+For example, suppose that a good action has become 50% more likely, so its ratio is 1.5.
+Plain PPO ignores it for the rest of the update.
+CISPO-positive keeps training on it, with a weight of 1.28.
 
-`Debug/Policy Positive Advantage Above Clip Fraction` reports how often a positive row would have been clipped by plain PPO,
-that is, how much signal CISPO-positive keeps.
-For the settings, see [CISPO-positive](../Features/PolicyUpdateSettings.md#cispo-positive).
+Actions with a zero or negative advantage use plain PPO's clipped objective, which limits how hard one update can push an action down.
+
+`Debug/Policy Positive Advantage Above Clip Fraction` reports how many of the good actions were past plain PPO's limit.
+Those are the ones that CISPO-positive keeps learning from.
+
+For the settings, see [CISPO-positive](../Features/PolicyUpdateSettings.md#cispo-positive) in Policy update settings.
 
 ## Self-imitation
 
-### Why it exists
-
 A rollout holds many ordinary actions and a few unusually good ones, such as a shot that scored from a hard position.
-PPO weighs each by its advantage, but a single update moves the policy only a little,
-so the rare good actions are easy to forget before they happen again.
-Self-imitation (SIL) gives those actions extra practice, using only the rollout that PPO just collected.
+One update moves the policy only a little, so a rare good action is often forgotten before it happens again.
 
-### How it works
+Self-imitation (SIL) gives those actions extra practice.
+It selects the best actions of the rollout that was just collected, and trains the policy to repeat them.
 
-SIL adds a second policy loss over a selected set of rows:
+### Which actions it selects
+
+An action can have a good outcome through luck, so beating the average isn't enough to be selected.
+An action has to pass up to two checks:
+
+1. **A strong outcome.**
+   A small network learns what a strong outcome looks like in each situation, instead of an average one.
+   The learner ranks the rollout's actions by how their return compares with that prediction, and the top 30% pass.
+1. **Room for a better scoring outcome.**
+   Three more networks estimate how much better than average the scoring outcome could be from the situation.
+   The action's situation must be in the top 30% on that measure too.
+   This check starts after those networks have trained for 300 updates by default.
+
+The first network fits an *expectile* of the return, which is a value that most outcomes in the situation fall below.
+
+### What counts as scoring
+
+For the second check, a *scoring* reward is any reward greater than 1 in the critic's units.
+In a stage that rewards only goals, that means goals.
+In a stage with other large rewards, those count too.
+
+If the recording is [truncated](Collection.md#episodes-that-are-cut), the scoring outcome isn't known yet.
+The learner then adds a network's estimate of the scoring that was still to come, or 0 if the estimate is negative.
+Both a timeout and the cut at the end of an iteration truncate a recording.
+
+### How it trains on them
+
+SIL adds a second policy loss over the selected rows:
 
 ```text
 loss_SIL = −c · mean( w · log π(a|s) )
 w = min( max(R − V(s), 0), 2σ )          for selected rows, 0 for the others
 ```
 
-Key:
+- `R` is the row's return target, which is the outcome that followed.
+- `V(s)` is the critic's ordinary prediction.
+- `σ` is the standard deviation of `R − V(s)` over the rollout.
+- `w` is the row's weight.
+- `c` is the `SIL Coefficient` setting, 0.05 by default.
+- `mean` is the average over the rows whose weight isn't zero.
 
-- `R`: the row's return target, the outcome that actually followed.
-- `V(s)`: the critic's ordinary prediction.
-- `σ`: the standard deviation of `R − V(s)` over the rollout.
-- `c`: `SIL Coefficient`, 0.05 by default.
-- `w`: the row's weight.
+In words, each selected action becomes more likely, in proportion to how much it beat the critic's prediction.
+The weight stops growing at two standard deviations, so one outlier can't dominate.
+For example, if `σ` is 1, an action that beat the prediction by 1.5 gets a weight of 1.5, and one that beat it by 3 gets 2.
 
-In words: a selected row pulls the policy toward its action in proportion to how much it beat the critic,
-with outliers capped at two standard deviations.
+The extra networks run only during training, and the deployed bot is the same with or without them.
 
-The selection is what keeps SIL from imitating luck.
-A small predictor learns an *expectile* of the return,
-a value that most outcomes in that situation fall below, so it describes a strong outcome rather than an average one.
-A row is selected only when its return beats that strong-outcome prediction by more than 70% of the rollout's rows do.
-After the scoring predictors have trained for a while, a second check also has to pass:
-those predictors estimate how much room the situation has for a better scoring outcome than an average one,
-and the row must be in the top 30% on that measure too.
-Here a *scoring* reward is any reward greater than 1 in the critic's units:
-in a goal-only stage that means goals, while in a stage with other large rewards those count too.
-A scoring return that reaches a truncation or the cut at the end of an iteration adds the mean scoring predictor's estimate for the rest of the episode,
-taken as 0 when it's negative.
-
-The predictors run only during training and never change the deployed policy's format.
 For the settings and metrics, see [PPO self-imitation](../Features/PolicyUpdateSettings.md#ppo-self-imitation).
 
 ## The adaptive entropy controller
 
-### Why it exists
+*Entropy* measures how spread out the policy's choices are.
+It's high when many actions are about equally likely, and low when the policy nearly always picks the same one.
 
-PPO adds an *entropy bonus* that rewards the policy for keeping its action choices spread out,
-so it keeps exploring instead of committing early.
-The right strength depends on the stage, the reward scale and how far training has come,
-and a value that suits the first million steps can be far too strong or too weak a billion steps later.
-The controller adjusts the bonus from measurements of the policy update itself, instead of a fixed number or a schedule.
+PPO adds an *entropy bonus* that rewards the policy for keeping its choices spread out, so that it keeps exploring instead of committing early.
+The strength of that bonus is the *entropy coefficient*.
+The right strength depends on the stage, the size of the rewards, and how far training has come.
+A value that suits the first million steps can be far too strong or too weak a billion steps later.
 
-### How it works
+The controller adjusts the coefficient during training, based on measurements of the policy update.
+
+### What it measures
 
 Learning from rewards changes the policy in two ways:
-it makes the bot more confident in the actions it already prefers (*sharpening*),
-and it moves preference from one action to another (*shifting*).
-Healthy learning does mostly the second with some of the first.
-A policy that only sharpens is collapsing onto its current habits.
 
-The controller measures both effects in the gradient of the policy's last two linear layers, and compares them:
+- **Sharpening** makes the policy more confident in the actions that it already prefers, which lowers entropy.
+- **Shifting** moves preference from one action to another.
+
+The entropy bonus works against sharpening.
+When the bonus is too strong, it keeps flattening the policy's choices,
+so most of what the policy learns from rewards goes into sharpening them again.
+When the bonus is too weak, there is little to sharpen again.
+
+The controller therefore compares the two effects:
 
 ```text
 ratio = sharpening / shifting
 ```
 
-It aims for a ratio of 5 (`Entropy Target Ratio`).
-Each update is measured on its own, and each decision averages the measurements over a window of recent timesteps (200 million by default).
-Within each update it compares groups of arenas, and each decision takes the ratio's uncertainty from how much the window's updates disagree.
-It raises the coefficient only when the whole plausible range of the ratio is below the target, and the policy's entropy isn't already high,
-lowers it only when the whole range is above,
-and otherwise holds it.
-Each step scales with the update's timesteps, so the coefficient moves at the same rate per timestep whatever the batch size.
-An optional lower entropy limit can likewise block decreases.
+- `sharpening` is the size of the part of the reward gradient that lowers entropy.
+- `shifting` is the size of the rest of that gradient.
 
-The measurement runs once per update, before the first optimizer batch, and covers every training row.
+In words, a high ratio is a sign that the bonus is too strong, and a low ratio is a sign that it's too weak.
 
-### Why it is off by default
+The measurement uses the gradient of the policy's last two linear layers, without the entropy bonus itself.
+It runs once per update, before the first optimizer batch, and covers every training row.
+
+### How it decides
+
+The controller aims for a ratio of 5, which is the `Entropy Target Ratio` setting.
+
+One update's measurement is noisy, so each decision averages the measurements from a window of recent timesteps, 200 million by default.
+How much the updates in the window disagree gives a plausible range for the true ratio.
+The decision depends on where that range lies:
+
+| Plausible range | Decision | Example |
+|---|---|---|
+| Entirely above the target | Lower the coefficient. | 6 to 8 |
+| Entirely below the target | Raise the coefficient, unless entropy is already high. | 2 to 4 |
+| Includes the target | Hold the coefficient. | 4 to 7 |
+
+You can also set a lower entropy limit, which keeps the controller from lowering the coefficient when entropy is already low.
+
+The size of a change grows with the update's timesteps, up to 5% per update.
+Until that limit applies, the coefficient moves at the same rate per timestep whatever the batch size.
+
+### Why it's off by default
 
 Shifting is a small signal in a noisy gradient, and each team size is measured from its own rows alone.
-With the few hundred thousand timesteps per iteration that most stages use, the plausible range of the ratio nearly always includes the target,
-so the controller holds the coefficient still while its measurement still costs time.
+Most stages collect a few hundred thousand timesteps per iteration or fewer.
+With so little data, the plausible range nearly always includes the target.
+The controller then holds the coefficient still, while its measurement still costs time.
 
-For the modes, settings and how to read its decisions, see [Adaptive PPO entropy coefficient](../Features/PolicyUpdateSettings.md#adaptive-ppo-entropy-coefficient).
+For the modes and settings, and how to read its decisions,
+see [Adaptive PPO entropy coefficient](../Features/PolicyUpdateSettings.md#adaptive-ppo-entropy-coefficient).
 
 ## The Fisher penalty
 
-### Why it exists
+A policy that trains for a long time can come to rely on a few of its hidden units, called *channels*, far more than on the rest.
+Such a policy is brittle.
+A small change in what those channels compute, from more training or an unfamiliar situation, changes the bot's actions a lot.
 
-As a policy trains for a long time, it can come to rely on a few hidden units (*channels*) far more than on the rest.
-Such a policy is brittle: a small change in what those units compute, from further training or from a new situation, changes its actions a lot.
-The Fisher penalty measures how much the policy depends on each channel and pushes back when one dominates.
+The Fisher penalty measures how much the policy depends on each channel, and adds a loss that discourages strong dependence.
 
-### How it works
+### What it measures
 
-The question is: if one channel's activation were set to zero, how far would the policy's action distribution move?
-For a channel `c` with activation `h_c`, a first-order estimate of that move, measured as a KL divergence, is:
+The measurement answers one question: if a channel's output were set to zero, how far would the policy's action probabilities move?
+The distance is a KL divergence, a standard measure of how different two sets of probabilities are, in units called *nats*.
+The learner estimates it without removing the channel:
 
 ```text
 KL_c ≈ ½ · E[ (h_c · ∂log π(a|s) / ∂h_c)² ]
 ```
 
-Key:
+- `h_c` is the output of channel c in one hidden layer, for state `s`.
+- `∂log π(a|s) / ∂h_c` is how much the log probability of action `a` changes when `h_c` changes.
+- `E[·]` is the average over observations, and over actions drawn from the current policy.
+- `KL_c` is the estimated KL divergence from removing channel c.
 
-- `h_c`: channel c's activation in one hidden layer, for state `s`.
-- `∂log π(a|s) / ∂h_c`: how much the log probability of action `a` changes when `h_c` changes.
-- `E[·]`: the average over observations and over actions drawn from the current policy.
-- `KL_c`: the estimated KL divergence from removing channel c.
+In words, a channel matters as much as its output times the policy's sensitivity to that output, squared and averaged.
 
-In words: a channel matters as much as its activation times the policy's sensitivity to it, squared and averaged.
-The actions are drawn from the current policy, including its temperature and probability floor.
+The penalty adds up these measurements over the channels of each layer, averages over the layers, and multiplies the result by a coefficient.
+It uses a fixed sample of rows from each optimizer batch, 1,024 by default, so it costs the same at any batch size.
 
-The measured layers are the dense hidden layers of the shared trunk and the actor,
-and each entity encoder's feed-forward activation before its down-projection on that path.
-In self-attention, removing a channel affects every visible token at once, so the tokens' contributions add before squaring.
+### How the coefficient adapts
 
-The penalty is the sum of these scores over all channels, averaged over the measured layers, times a coefficient.
-It's computed on a fixed sample of rows from each optimizer batch (1,024 by default), so it costs the same at any batch size.
-The default estimator covers every legal action in one backward pass, instead of drawing a single action:
-it weights each action's log probability by the square root of the action's probability and an independent random sign, then differentiates the sum.
-That gives the same average as drawing actions, with less noise.
+By default, the learner adjusts the coefficient to keep the most sensitive channel near a target of 0.1 nats.
+A policy that depends too much on one channel gets a stronger penalty, and a healthy one is left nearly alone.
 
-The coefficient adapts by default.
-The controller averages every channel's score over about 16 updates,
-and moves the coefficient so that the most sensitive channel's estimated KL stays near a target (0.1 nats by default).
-Averaging each channel before taking the maximum matters:
-the largest of many noisy readings is biased upward,
-and only averaging the channels themselves lets a small sample per update add up to a large one.
-Each update moves the log coefficient toward the target by at most the adapt rate,
-so a policy whose sensitivity is concentrated is pushed harder and a healthy one is left nearly alone.
+The adjustment is gradual:
 
-Two bounds keep the penalty proportionate:
-its gradient may not exceed 15% of the rest of the policy gradient,
-and once measured, it doesn't fall below 2%,
-so a policy that meets the target stays under light, steady pressure instead of drifting back until the controller has to catch up.
-The controller climbs toward the floor at the adapt rate rather than jumping to it.
+- Each channel's measurement is averaged over about 16 updates before the learner looks for the largest.
+  The largest of many noisy readings would otherwise come out too high.
+- One update normally changes the coefficient by at most about 5%.
+  For example, if the most sensitive channel measures 0.2 nats, twice the target, the coefficient rises by about 3.5%.
+
+Two limits keep the penalty in proportion to the rest of the policy gradient:
+
+- **At most 15%**, so the penalty can't take over the update.
+  This limit has priority, and applies at once.
+- **At least 2%**, so that a policy that meets the target stays under light pressure.
+  Otherwise it could drift until the learner has to correct it again.
+  If the penalty is under this limit, the coefficient climbs toward it at the normal rate.
+
+### Measurement details
+
+You don't need these details to use the penalty.
+
+- **Layers.**
+  The measured layers are the dense hidden layers of the shared head and the policy.
+  In an entity encoder on that path, they are the feed-forward activations before the projection back to the token width.
+- **Tokens.**
+  Removing a channel in an entity encoder affects every token at once, so the tokens' contributions are added before squaring.
+- **Actions.**
+  The current policy's probabilities include its temperature and its minimum action probability.
+- **Estimator.**
+  The default estimator covers every legal action in one backward pass, instead of drawing one action per row.
+  It weights each action's log probability by the square root of the action's probability and a random sign, and differentiates the sum.
+  That gives the same average as drawing actions, with less noise.
 
 For the settings and metrics, see [Fisher policy penalty](../Features/PolicyUpdateSettings.md#fisher-policy-penalty).
 
 ## Wiener-filtered Adam
 
-### Why it exists
-
+The *optimizer* turns gradients into weight changes, and Adam is the usual one.
 A policy gradient from one rollout is mostly noise.
-Adam smooths it with momentum, but the momentum still follows whatever direction the latest batches happened to point.
-Wiener-filtered Adam keeps the parts of the update that point the same way across many rollouts, and damps the parts that don't.
+Adam smooths it by averaging recent gradients, but the average still follows whatever direction the latest batches happened to point in.
+
+Wiener-filtered Adam compares the gradients of many rollouts.
+It keeps the parts of the update that keep pointing the same way, and scales down the parts that don't.
 
 ### How it works
 
-A *Wiener filter* is the classic way to separate a steady signal from noise:
-in each direction it keeps a fraction of the input equal to that direction's share of signal.
+A *Wiener filter* is a classic way to separate a steady signal from noise.
+In each direction, it keeps a fraction of the input equal to the signal's share:
 
 ```text
 gain = S / (S + N)
 ```
 
-Key:
+- `S` is the signal power: how strongly the gradient keeps pointing in that direction across rollouts.
+- `N` is the noise power that is left in that direction after Adam's averaging.
+- `gain` is the fraction of the update kept in that direction, between 0 and 1.
 
-- `S`: the signal power in a direction, how strongly the gradient keeps pointing that way across rollouts.
-- `N`: the noise power in that direction, how much it varies from one measurement to the next.
-- `gain`: the fraction of the update kept in that direction, between 0 and 1.
+In words, the filter passes the directions that the gradients agree on, and scales down the others.
 
-In words: directions the gradient agrees on pass through, and directions it doesn't agree on are scaled down.
-
-For each weight matrix, the optimizer takes one gradient measurement from each optimizer batch of the first epoch.
-It finds the matrix's main directions from two alternating histories of measurements,
-and estimates each direction's signal from the other history,
-so the noise that made a direction look important can't also confirm it.
-Each fresh measurement waits behind the next few (`Wiener Lag`, 10 by default) before it enters the statistics.
 The filtered update is then mixed with the plain Adam update:
 
 ```text
 update = f · u + (1 − f) · F(u)
 ```
 
-Key:
+- `u` is the plain Adam update.
+- `F(u)` is the update after the filter.
+- `f` is the `Wiener Floor` setting, 0.3 by default.
 
-- `u`: the ordinary Adam update.
-- `F(u)`: the update after the filter.
-- `f`: `Wiener Floor`, 0.3 by default, the fraction of the plain update always kept.
+In words, at least 30% of every Adam update goes through unchanged, and the rest is filtered.
+The policy can therefore still move in directions that the filter hasn't learned about.
 
-In words: at least 30% of every Adam update goes through unchanged, and the rest is filtered.
-The floor keeps the optimizer moving in directions the filter hasn't learned about yet.
+For example, take a direction whose signal is three times as strong as its noise.
+Its gain is 3 / (3 + 1) = 0.75, so the update keeps 0.3 + 0.7 × 0.75 = 82.5% of Adam's step in that direction.
 
-Wiener-filtered Adam is the default optimizer for a PPO policy whose stage keeps Adam as the default optimizer.
-For the settings and how to opt in or out, see [Wiener-filtered policy Adam](../Features/PolicyUpdateSettings.md#wiener-filtered-policy-adam).
+### How it finds the signal
+
+The optimizer measures the gradient once per optimizer batch in the first epoch, when the rows are new to the policy.
+
+For each weight matrix, it puts the measurements alternately into two histories.
+It finds the main directions of one history, and then checks in the other how strong the signal is in them.
+Noise that made a direction look important in one history is unlikely to appear in the other.
+
+Each measurement also waits behind the next few, 10 by default, before it enters the statistics.
+
+Biases and other vectors have no directions to find, so the optimizer filters each of their values on its own.
+
+### When it applies
+
+Wiener-filtered Adam is the default for a PPO policy when the stage's default optimizer is Adam.
+It applies to the policy only.
+
+For the settings and how to turn it off, see [Wiener-filtered policy Adam](../Features/PolicyUpdateSettings.md#wiener-filtered-policy-adam).
 
 ## Related pages
 

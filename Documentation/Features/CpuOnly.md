@@ -1,7 +1,7 @@
-# Training without an NVIDIA GPU
+# Train without an NVIDIA GPU
 
-An NVIDIA GPU is not required.
-RocketForge builds, trains and plays on the CPU, more slowly.
+An NVIDIA GPU isn't required.
+RocketForge builds, trains, and plays on the CPU, more slowly.
 This page shows you how to set up a CPU-only build, what it can't do, and how much slower it trains.
 
 ## Set up a CPU-only build
@@ -14,7 +14,7 @@ To build for the CPU on a machine that does have an NVIDIA GPU, pass `-Variant C
 ## What works on the CPU
 
 Everything works on the CPU: training (console and GUI), the tests, debug rendering, reward analysis,
-model benchmarks, RLBot and CPU submission exports.
+model benchmarks, RLBot, and CPU submission exports.
 Only the CUDA features are missing: CUDA graph inference, GPU submission packages,
 and the tests for those, which report as skipped.
 
@@ -30,4 +30,4 @@ On one machine (24-thread i9-12900K, RTX 3080), 150 seconds of a 1v1 ball-chase 
 | CUDA (RTX 3080) | about 216,000 | 30.7 million |
 | CPU only | about 31,000 | 4.5 million |
 
-Expect a larger policy or batch to widen the gap, since the PPO update grows with both.
+Expect a larger policy or batch to widen the gap, because the PPO update grows with both.

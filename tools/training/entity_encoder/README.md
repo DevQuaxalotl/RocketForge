@@ -4,8 +4,8 @@
 
 | Policy | Token processing | Readout and dense head |
 |---|---|---|
-| 18-block transformer | A 320-feature controlled-car token makes 18 gated cross-attention reads with 10 heads. Each read is followed by a residual 1,280-wide SwiGLU network. | Normalize the controlled car, then apply a 320-wide projection, layer normalization, ReLU and a 90-action output. |
-| Attention pooling | Embed the controlled car, ball and other cars at width 192. | A learned six-head query pools all present tokens. Four 256-wide SwiGLU layers feed the action output. |
+| 18-block transformer | A 320-feature controlled-car token makes 18 gated cross-attention reads with 10 heads. Each read is followed by a residual 1,280-wide SwiGLU network. | Normalize the controlled car, then apply a 320-wide projection, layer normalization, ReLU, and a 90-action output. |
+| Attention pooling | Embed the controlled car, ball, and other cars at width 192. | A learned six-head query pools all present tokens. Four 256-wide SwiGLU layers feed the action output. |
 
 ## Set up an agent
 
@@ -42,10 +42,10 @@ plan.layers = {
 };
 ```
 
-Each cycle reads the initial embeddings including pads twice, then the initial controlled car, ball and other cars four times.
+Each cycle reads the initial embeddings including pads twice, then the initial controlled car, ball, and other cars four times.
 Only the controlled-car query changes between blocks.
 Each occurrence has its own weights.
-The example uses separate two-layer embeddings for the controlled car, ball, teammates, opponents and three pad groups.
+The example uses separate two-layer embeddings for the controlled car, ball, teammates, opponents, and three pad groups.
 The packed row has 873 floats, including five trailing car-presence flags.
 The executable supplies synthetic rows for this layout.
 To run the same block schedule with the built-in observation builder,
@@ -71,10 +71,10 @@ Use `{.norm = Norm::None, .residual = false}` to replace the target with the ope
 `InputEntities` and `InputEntitiesAndPads` are read-only cross-attention memories normalized once from the original embeddings.
 Live groups always reflect earlier layers.
 Head counts must divide the embedding width.
-Pool several groups or statistics by listing them in order, e.g. `.readout = {SelfToken{}, MeanPool{Field}, MaxPool{Field}}`.
+Pool several groups or statistics by listing them in order, for example `.readout = {SelfToken{}, MeanPool{Field}, MaxPool{Field}}`.
 The resulting dense input has three times the embedding width.
 
-The stock row contract is documented in [Adding a bot](../../../Documentation/AddingABot.md#choose-the-network).
+The stock row contract is documented in [Add a bot](../../../Documentation/AddingABot.md#choose-the-network).
 Custom packed rows start with one controlled-car group and one ball group, followed by car groups and then optional pad groups.
 Each group has its own embedding weights shared across its tokens.
 Features are contiguous by group and token, followed by one presence flag per car in the same order.
@@ -84,7 +84,7 @@ When observation standardization is enabled, the controlled-car and ball prefix 
 
 `.input = {.bigPadTokens = true}` gives the six big pads one token, built from the controlled car's position and rotation in the stock `EntityObs` row,
 so the observation doesn't change.
-The token holds each big pad's value, position in the car's frame and distance, in a fixed order.
+The token holds each big pad's value, position in the car's frame, and distance, in a fixed order.
 The small pads are left out, and the pad values leave the controlled car's token.
 It can't be combined with `boostPadTokens` or custom groups.
 It's off by default, and a plan that doesn't use it saves and hashes as one that predates it.

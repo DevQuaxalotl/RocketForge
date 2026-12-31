@@ -13,11 +13,11 @@ The policy came from a private 3v3 bot:
 six dense ReLU layers, 1,024 to 512 wide, on the bot's 233-float observation.
 Its learning rate was zero.
 
-The stage played 3v3 on 256 arenas with 150,000 steps per iteration, tick skip 8, gamma 0.998 and GAE lambda 0.95.
+The stage played 3v3 on 256 arenas with 150,000 steps per iteration, tick skip 8, gamma 0.998, and GAE lambda 0.95.
 Episodes started from kickoffs 70% of the time and from random states otherwise,
 and ended on a goal or after 30 seconds without a touch.
 The goal reward, with weight 1, was the only reward, so a main critic's value estimates the discounted goal outcome.
-Self-imitation, entropy control, reachability, the Fisher penalty and the guiding policy were off.
+Self-imitation, entropy control, reachability, the Fisher penalty, and the guiding policy were off.
 HL-Gauss was off in every run.
 The goal critic was on with its default settings.
 PPO trained two main critics unless a row says otherwise.
@@ -45,7 +45,7 @@ Differences under about 0.002 EV are within noise.
 ## Encoder and trunk
 
 The attention encoders read the observation as tokens:
-the controlled car, the ball, two teammate slots and three opponent slots.
+the controlled car, the ball, two teammate slots, and three opponent slots.
 Each block is a 5-head read of the car and ball tokens by the controlled car, followed by a 1,024-wide SwiGLU feed-forward network,
 at width 160, the same blocks as ExampleBot's policy.
 The attention pool has no blocks: a 4-head pool over every token at width 128, next to the controlled car's token.
@@ -76,7 +76,7 @@ Taking the goal critic or every critic off the shared trunk was slower and score
 
 ## Critic heads
 
-Every layout below uses the two-block encoder.
+Every layout in this section uses the two-block encoder.
 "Own" layers are the dense layers each critic has to itself, after the shared trunk.
 
 | Shared dense | Own dense | SPS | EV at 10 min | EV at 30 min | Near-goal EV at 30 min | Relative gap at 30 min |
@@ -101,7 +101,7 @@ Each cell is EV / near-goal EV.
 
 After two hours all four were within 0.0006 EV of each other, inside the noise.
 The larger heads cost 11% to 19% of the speed and never pulled ahead,
-so the 30-minute screen would not have discarded a layout that wins later.
+so the 30-minute screen wouldn't have discarded a layout that wins later.
 
 ## Main critic count
 
@@ -115,8 +115,8 @@ One run trained a single main critic in the same layout.
 | One | 459,038 | 0.0821 | 0.0954 | 0.686 |
 
 The single critic matched the pair.
-It is not faster, because each of the two critics trains on its own half of every optimizer batch.
-One main head removes the second head's parameters, weights file and optimizer file.
+It isn't faster, because each of the two critics trains on its own half of every optimizer batch.
+One main head removes the second head's parameters, weights file, and optimizer file.
 The shared trunk and the goal critic keep their parameters.
 
 ## Goal critic
@@ -158,14 +158,14 @@ The goal critic, which ExampleBot's stage turns on, shares the encoder and the f
 `ExampleTrainingStage` trains one main critic.
 
 ExampleBot differs from the tested setup in ways these runs don't cover:
-it reads the stock entity observation in 1v1, 2v2 and 3v3, it trains its policy, and HL-Gauss is off.
+it reads the stock entity observation in 1v1, 2v2, and 3v3, it trains its policy, and HL-Gauss is off.
 Its encoders also gained a big-pad token, which each one's first block reads,
 and `EntityObs` gained features measured from the controlled car, neither of which the tested critics had.
 The tests measured how well critics fit returns, not playing strength.
 
 Before this change ExampleBot's critic read the field once at width 192, then four 256-wide dense layers, and PPO trained two main critics.
 `training-benchmark` compared the two in the ball-chase stage with a fresh policy:
-128 arenas, 50,000 steps per iteration, a 50,000-row microbatch limit, FP16 PPO with training graphs, seed 1234 and performance cores.
+128 arenas, 50,000 steps per iteration, a 50,000-row microbatch limit, FP16 PPO with training graphs, seed 1234, and performance cores.
 Each figure is the mean of three runs, interleaved, with three warmup and eight measured iterations.
 The lean row used one main critic without the goal critic.
 Use `--lean` to select that setup.
@@ -178,6 +178,6 @@ The all-features row adds `--all-features`, which keeps each arm's own critic co
 
 Collection speed didn't change; the cost is in the update.
 With phase timers, the training graph's forward and backward pass grew from 193 to 313 ms with every feature on.
-The previous single-read critic was not among the tested layouts.
+The previous single-read critic wasn't among the tested layouts.
 The attention pool was the nearest light encoder there, and it scored 0.0894 against the two-block encoder's 0.0948 at equal training time.
 Whether that gain is worth a slower update for ExampleBot's policy hasn't been measured.

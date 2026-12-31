@@ -13,7 +13,7 @@ Its kernels run in collection and in the update, with a backward pass of their o
 An encoder is a `torch::nn::Module` that also derives from `RocketForge::Encoder`
 (`RocketForgeInference/Networks/Encoders/Encoder.h`).
 Put it with the agent, in `<Name>Agent/src/`, so it builds into the trainer and into the RLBot runner alike.
-RocketForge's git repository ignores `Bots/*/`, so your encoder stays private unless you publish the bot.
+RocketForge's Git repository ignores `Bots/*/`, so your encoder stays private unless you publish the bot.
 
 ```cpp
 #include <RocketForgeInference/Networks/Encoders/EncoderRegistry.h>
@@ -51,7 +51,7 @@ The pieces RocketForge needs:
 
 - **`Describe(settings)`** returns the encoder's shape for a set of settings, without building it.
   `outputWidth` is the width of the features.
-  `normalizedPrefix` is how many leading observation features the stage's `obsStandardization` setting standardizes;
+  `normalizedPrefix`, from 1 to the observation width, is how many leading observation features the stage's `obsStandardization` setting standardizes;
   the rest of the row reaches the encoder as the observation builder wrote it.
   Both must be positive.
   Throw `std::invalid_argument` for settings the encoder can't build.
@@ -62,16 +62,16 @@ The pieces RocketForge needs:
   It must work on every device, because CPU inference and builds without CUDA kernels run it.
 - **`ForwardWithActivations(rows, hidden)`** is `forward` for callers that differentiate the gradient they get back, such as the Fisher penalty.
   Every step on this path needs a second derivative, which [a kernel's backward pass](#a-kernel-that-runs-in-the-update) has to provide itself.
-  It may append activations to `hidden` for the learner's channel statistics, or append none.
+  It can append activations to `hidden` for the learner's channel statistics, or append none.
 - **`REGISTER_ENCODER(name, holder)`** registers the `TORCH_MODULE` holder under the name saved with trained models.
   Write it once, in the encoder's own `.cpp` file, with the name as a string literal:
-  the [source export](#playing-in-rocket-league) finds the encoder's file by that call.
+  the [source export](#play-in-rocket-league) finds the encoder's file by that call.
 
 Two rules follow from how RocketForge copies and checks networks:
 
 - Keep everything the encoder learns in registered parameters (`register_parameter`, or `register_module` for layers that hold them).
   A copy of a network, such as a version snapshot or an opponent, is rebuilt from the settings and then given the parameters.
-  A registered buffer is not copied.
+  A registered buffer isn't copied.
 - When a network builds the encoder, it runs `forward` once on a single all-zero row to check the width of the features.
 
 ## Select it in the agent
@@ -102,12 +102,12 @@ The encoder's name and settings are part of the agent's setup.
 - They are written to each segment's saved setup and feed its setup hash.
   Changing either on an existing build means starting a new build, like any other network change.
 - Every checkpoint records them too, and a network refuses weights saved with other settings, even when every tensor has the same shape.
-- RLBot, Model Benchmark and exported bots restore the encoder from the saved setup.
+- RLBot, Model Benchmark, and exported bots restore the encoder from the saved setup.
   A program that doesn't hold the encoder's code refuses the model and names the encoder it lacks.
 
 Treat the name and the meaning of each setting as permanent once a model is trained.
 Put everything that changes the computation into the settings, so two different networks never share an identity.
-A setting with a default should be written out by the agent rather than left for the encoder to fill in:
+Write out a setting that has a default in the agent, rather than leaving it for the encoder to fill in:
 the saved settings are compared as written.
 
 ## Reduced-precision inference
@@ -117,7 +117,7 @@ An encoder that does nothing more runs its `forward` there, and LibTorch convert
 
 To read converted weights from a cache instead, override two functions:
 
-- `ReducibleWeights()` names the weights, and whether each copy should hold the transpose.
+- `ReducibleWeights()` names the weights, and whether each copy must hold the transpose.
 - `ForwardReduced(rows, weights)` runs the pass with that pass's copies, which are already in the autocast type.
 
 RocketForge copies the current weights again before each of those passes.
@@ -135,7 +135,7 @@ endif()
 ```
 
 The library exists only in a build that has the model kernels.
-A CPU-only libtorch, `ROCKETFORGE_CUDA_MODEL_KERNELS=OFF` and the `rlbot` preset all build without them,
+A CPU-only libtorch, `ROCKETFORGE_CUDA_MODEL_KERNELS=OFF`, and the `rlbot` preset all build without them,
 so guard the code that launches a kernel:
 
 ```cpp
@@ -152,13 +152,13 @@ A kernel is a faster path to the values `forward` already computes, never the on
 
 - Keep the LibTorch operators as the fallback for CPU, for inputs the kernel doesn't handle, and for a driver that can't load it.
   `CudaModelKernelAvailable<&Status>(device, "name")` checks the kernel once per device and logs the outcome.
-- A kernel without a backward pass may only run on a tensor that records no gradient: check `requires_grad()`.
+- A kernel without a backward pass can only run on a tensor that records no gradient: check `requires_grad()`.
   That covers collection and play, and leaves the update to the LibTorch operators.
 - Launch on `c10::cuda::getCurrentCUDAStream()` under a `c10::cuda::CUDAGuard`, and follow the launch with `C10_CUDA_KERNEL_LAUNCH_CHECK()`.
 - Don't copy tensor values to the host in the forward pass (`item()`, `cpu()`, a count of a mask).
   [Collection](../Concepts/Collection.md) captures the policy's forward pass in a CUDA graph and replays it, and a pass that synchronizes can't be captured.
 
-### The building blocks RocketForge offers
+### Building blocks that RocketForge provides
 
 These headers are public so a bot's encoder and kernels can reuse them.
 
@@ -212,7 +212,7 @@ struct GateFunction : torch::autograd::Function<GateFunction> {
 
 `GatedRowEncoder.cpp` and `RowGateKernel.cu` in `ForgeTrainingTests/CustomEncoder/` are this example in full.
 
-## Playing in Rocket League
+## Play in Rocket League
 
 The RLBot runner builds every agent's sources, so a registered encoder is available to it.
 It builds without the model kernels and runs the encoder's `forward`.

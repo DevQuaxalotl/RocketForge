@@ -1,13 +1,13 @@
 # Console trainer
 
 `ForgeConsoleTrainer` is the terminal front end to RocketForge.
-It trains, inspects and manages models, renders and benchmarks them, and exports them, with no GUI.
+It trains, inspects, and manages models, renders and benchmarks them, and exports them, with no GUI.
 It reads the same JSON settings files as ForgeGUI (see [Settings files](SettingsFiles.md)), so the two stay interchangeable.
 
 This page is the command guide.
 Each command's section repeats its `--help` text exactly, so `ForgeConsoleTrainer <command> --help` and this page always agree.
 
-## Running it
+## Run the console trainer
 
 | Platform | Executable |
 |---|---|
@@ -15,7 +15,7 @@ Each command's section repeats its `--help` text exactly, so `ForgeConsoleTraine
 | Linux / Docker | `ForgeConsoleTrainer` (on `PATH` inside the training image) |
 
 Building `ForgeGUI` by any route also builds `ForgeConsoleTrainer`, so the tools and the GUI's Remote Sync panel never run an older exe.
-The examples below write `ForgeConsoleTrainer` for either one.
+The examples on this page write `ForgeConsoleTrainer` for either one.
 Run them from the repository root.
 
 ## Grammar
@@ -28,7 +28,7 @@ ForgeConsoleTrainer <command> [options]
 - With no command, or when the first argument is an option, the command is `train`.
   So `ForgeConsoleTrainer` and `ForgeConsoleTrainer --no-metrics` both run the saved queue.
 - `ForgeConsoleTrainer --help` lists the commands, and `ForgeConsoleTrainer help <command>` or `<command> --help` prints one command's options.
-- The old shapes (`<agent>`, `<agent> <stage>`, `new-stage`, `--debug`, `--list-agents`, `--list-stages`) no longer exist.
+- Older forms of the command (`<agent>`, `<agent> <stage>`, `new-stage`, `--debug`, `--list-agents`, `--list-stages`) no longer exist.
   Use `train --agent ...`, `train --stage ...`, `train --stage ... --from-stage ...`, `debug` and `list agents|stages` instead.
 
 ### Shared options
@@ -39,7 +39,7 @@ These names mean the same thing in every command that takes them.
 |---|---|
 | `--agent <name>` | Agent to work on. |
 | `--build <name>` | Build within the agent. |
-| `--segment <id>` | Segment id within the build, for example `v1.3`. |
+| `--segment <id>` | Segment ID within the build, for example `v1.3`. |
 | `--imported <folder>` | Imported-model folder name (an alternative to a build and segment). |
 | `--stage <name>` | Training stage. |
 | `--checkpoint <ts>` | Checkpoint timesteps within the resolved segment. |
@@ -75,11 +75,11 @@ Before a command acts, it prints the values it resolved, for example:
 agent: example-agent  build: PreReleaseTesting  segment: v1.07
 ```
 
-Commands that read a preset's settings file (`train`, `reset-progress`, `param-test`, `tune-machine`, `build-info` and `merge-segment-ids`)
+Commands that read a preset's settings file (`train`, `reset-progress`, `param-test`, `tune-machine`, `build-info`, and `merge-segment-ids`)
 also print `preset: <name>`, or `preset: (file)` when `--file` chose it.
-`sync-manifest` always prints `preset: <name>`, since the preset names the file it lists even when `--file` is read.
+`sync-manifest` always prints `preset: <name>`, because the preset names the file it lists even when `--file` is read.
 
-Commands whose stdout is read by a program (`list --json`, `export-rlbot`, `export-submittal` and the five plumbing commands) print this line on stderr instead,
+Commands whose stdout is read by a program (`list --json`, `export-rlbot`, `export-submittal`, and the five plumbing commands) print this line on stderr instead,
 and leave stdout untouched.
 
 ### Errors and exit codes
@@ -106,11 +106,11 @@ They never write to any JSON file, so a `--no-metrics` or `--stage` run leaves y
 
 A normal queue or param-test run is different: it records its own progress in the preset's own settings file
 (`forge_settings.json` for `main`).
-A queue records the segment id each stage created, targets that a skip rewrote, and the reset on completion.
-A param test records each arm's segment ids and whether the arm was abandoned, and keeps them when it finishes;
+A queue records the segment ID each stage created, targets that a skip rewrote, and the reset on completion.
+A param test records each arm's segment IDs and whether the arm was abandoned, and keeps them when it finishes;
 it also writes its Model Benchmark setup to `forge_model_benchmark_settings.json`.
-Remote training depends on that record (see `merge-segment-ids` below).
-`train --stage`, `--new` and `--from-stage` never touch the settings file.
+Remote training depends on that record (see [`merge-segment-ids`](#merge-segment-ids)).
+`train --stage`, `--new`, and `--from-stage` never touch the settings file.
 
 ## Commands
 
@@ -120,7 +120,7 @@ Remote training depends on that record (see `merge-segment-ids` below).
 | Training | `train` | Runs a preset's stage queue or param test, or one stage forever. |
 | Training | `reset-progress` | Clears a preset's recorded progress so the next run starts it over. |
 | Training | `param-test` | Writes a finished param test's arms into the Model Benchmarking setup (`benchmark-setup`). |
-| Inspect | `list` | Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents, imported models or engines. |
+| Inspect | `list` | Lists agents, stages, presets, builds, segments, checkpoints, stage options, static opponents, imported models, or engines. |
 | Models | `delete-segment`, `prune` | Deletes a segment, or all but the newest checkpoint of a segment or build. |
 | Models | `export-rlbot` | Exports a segment (or multi-mode routes) into an RLBot folder, or removes the export. |
 | Models | `export-submittal` | Packages a segment (or multi-mode routes) for Bob the Bot Builder. |
@@ -144,7 +144,7 @@ While `train` runs:
 
 | Input | Effect |
 |---|---|
-| First Ctrl+C | Saves a checkpoint and stops the whole queue. On Linux this is SIGINT or SIGTERM. On Windows, Ctrl+C, Ctrl+Break and closing the console window all count. |
+| First Ctrl+C | Saves a checkpoint and stops the whole queue. On Linux this is SIGINT or SIGTERM. On Windows, Ctrl+C, Ctrl+Break, and closing the console window all count. |
 | Closing the terminal, or losing its SSH connection | Linux only: the same as the first Ctrl+C. A trainer started with `nohup`, or inside `tmux`, keeps training. |
 | Second Ctrl+C | Terminates immediately, without waiting for the save. |
 | `Q` | Saves and stops the queue (interactive terminal only). |
@@ -152,7 +152,7 @@ While `train` runs:
 | `kill -USR1 <pid>` | Does the same as `S`, for runs with no keyboard. Linux only. In Docker, use `docker kill -s USR1 CONTAINER`; the entrypoint forwards it to the trainer. |
 
 The same first-signal stop works in Docker: `docker stop -t 60 CONTAINER` sends SIGTERM, which the entrypoint forwards.
-On Windows, closing the console window, logging off or shutting down requests the same stop and then waits up to about 4.5 seconds for the save,
+On Windows, closing the console window, logging off, or shutting down requests the same stop and then waits up to about 4.5 seconds for the save,
 because the operating system kills the process at about five.
 That save is best-effort: one that takes longer is cut off, so prefer Ctrl+C there.
 
@@ -162,13 +162,13 @@ That save is best-effort: one that takes longer is cut off, so prefer Ctrl+C the
 
 ## Command reference
 
-Each usage block below is the command's `--help` output.
+Each usage block in the following sections is the command's `--help` output.
 
 ### Bots
 
 #### `create-bot`
 
-Copies ExampleBot into `Bots/<Name>`, renamed throughout, so a new bot starts from a working agent, stages and RLBot folder.
+Copies ExampleBot into `Bots/<Name>`, renamed throughout, so a new bot starts from a working agent, stages, and RLBot folder.
 It refuses a name that matches an existing bot folder or registered agent, and writes nothing in that case.
 
 ```text
@@ -231,12 +231,12 @@ Run `ForgeConsoleTrainer list stages` for the stage names.
 ```
 
 `--preview` resolves everything and prints one line per queue entry, then exits without creating or changing anything in storage.
-For a param test it prints one block per arm, as [Param testing](../Features/ParamTesting.md#run-one-from-the-command-line) shows.
+For a param test it prints one block per arm, as [Param testing](../Features/ParamTesting.md#run-a-param-test-from-the-command-line) shows.
 Preview and training validate each stage after applying its saved setup and overrides.
 A parameter test also checks its arms against the build.
 An incompatible setting, such as BF16 training on a CPU stage or a reachability override with the head disabled, returns exit code 2.
 A param test with every arm finished or skipped prints `Nothing to run: every arm is finished or skipped.` and exits 0.
-When a param test completes, `train` prints each arm's final segment id (or `skipped` / `not finished`)
+When a param test completes, `train` prints each arm's final segment ID (or `skipped` / `not finished`)
 and where it wrote the Model Benchmark setup, or `Model Benchmark setup not written: <reason>` when the write failed.
 A queue run starts from the saved setup, so edit the file (or the GUI queue) to change what it trains.
 `--stage S` is the quick-test path: it never reads the queue or param test and never writes the settings file.
@@ -249,8 +249,8 @@ Its segment rules:
 | `--stage S --from-stage T` | Starts a new S segment from T's newest segment in the build. |
 
 `--keep-run-id` is valid only with `--from-stage`.
-`--delete-newer` removes the files that [going back to an older checkpoint](../Concepts/ModelVersioning.md#going-back-to-an-older-checkpoint) leaves unused.
-Stopping and skipping are covered under [Stop and skip](#stop-and-skip).
+`--delete-newer` removes the files that [going back to an older checkpoint](../Concepts/ModelVersioning.md#return-to-an-older-checkpoint) leaves unused.
+Stopping and skipping are covered in [Stop and skip](#stop-and-skip).
 
 Every run applies this machine's [execution settings](../Concepts/ModelVersioning.md#execution-settings) from
 [`forge_machine_settings.json`](SettingsFiles.md#forge_machine_settingsjson) over each stage's own values and its queue entry's overrides,
@@ -258,7 +258,7 @@ except that a queue entry's own `Games` wins.
 `--exec` layers more on top for this run only:
 either items such as `--exec "Training/Micro Batch Size=50000;Training/Training CUDA Graphs=false"`,
 or a file in the machine file's format, named by a path that ends in `.json` or names an existing file.
-Only execution settings are accepted; any other setting, a reward weight, a bad value or a missing file returns exit code 2.
+Only execution settings are accepted; any other setting, a reward weight, a bad value, or a missing file returns exit code 2.
 Execution settings never change which segment a run continues, and `train` never writes them to the settings file.
 The resolved values printed at startup include one `execution` entry per setting with where it came from,
 such as `execution: Training/Micro Batch Size=50000 (--exec)`.
@@ -290,7 +290,7 @@ Options:
 For a queue it lists each entry with a recorded segment (`<n>. <stage>  <segment id>`), clears every `createdSegmentId`,
 and puts back each entry's `requestedSetup` ([Settings files](SettingsFiles.md#stages)).
 An entry recorded before entries kept a `requestedSetup` goes back to branch `main`, and each chain start to starting from scratch.
-For a param test it lists each affected arm with its recorded ids and whether it was skipped, and clears them.
+For a param test it lists each affected arm with its recorded IDs and whether it was skipped, and clears them.
 `--arm` on a queue, or an unknown arm name, exits with code 2.
 When nothing is recorded it prints `Nothing to reset.` and exits 0 without asking.
 Without a terminal on stdin and without `--yes`, it refuses and exits with code 2; declining exits 1.
@@ -370,7 +370,7 @@ v1.04  example-basic-score  main      10006528   1            20260830-183635
   `kind` is `queue` or `param test`, `build` is the build the file names (the default build when it names none),
   and `arms` is a param test's arm count.
   A queue's `progress` is `<recorded>/<entries> entries`, counting the entries that have recorded a segment.
-  A param test's `progress` is `<done> done, <skipped> skipped, <n> arms`, where an arm is done once its last chain stage has recorded a segment.
+  A param test's `progress` is `<done> done, <skipped> skipped, <n> arms`, where an arm is done when its last chain stage has recorded a segment.
   A file that fails to load shows `invalid` as its kind and the first error as its progress; `--json` rows add the file's `path`.
 - `list segments` marks the build's `active` segment and the ones that have an RLBot export on disk (`exported`).
 - `list stage-options --stage S` is the source of the values `debug --state-setter` and `--team-size` take.
@@ -378,7 +378,7 @@ v1.04  example-basic-score  main      10006528   1            20260830-183635
   The team-size index is the position in the stage's weighted list and is what `teamSizeOverrideIndex` stores; `-1` means no override.
 - `list static-opponents` prints the keys `debug --opponent` takes.
 - `list imported-models` prints the folder names `--imported` takes.
-  Models are imported in the GUI; see [Importing models](../Features/ImportingModels.md).
+  Models are imported in the GUI; see [Import models](../Features/ImportingModels.md).
 - `list engines` prints every simulation engine in this program: RocketSim v2 and v3, then the ones you added.
   The `available` column is `*` for an engine this build can run, and otherwise gives the reason.
   See [Custom simulators](../Features/CustomSimulators.md).
@@ -414,7 +414,7 @@ It also refuses while a trainer holds the build.
 #### `prune`
 
 Frees disk space by keeping only each segment's newest checkpoint.
-Segment metadata, benchmarks and exports are kept.
+Segment metadata, benchmarks, and exports are kept.
 
 ```text
 Usage: ForgeConsoleTrainer prune (--segment <id> | --all) [options]
@@ -434,11 +434,11 @@ Refuses while a trainer holds the build.
 ```
 
 `prune --segment <id>` handles one segment and `prune --all` handles the whole build.
-The confirmation, `--yes` and build-lock rules are the same as for `delete-segment`.
+The confirmation, `--yes`, and build-lock rules are the same as for `delete-segment`.
 
 #### `export-rlbot`
 
-Exports a segment into a self-contained RLBot folder, or bundles multiple segments into one multi-mode RLBot bot.
+Exports a segment into an RLBot folder, or bundles multiple segments into one multi-mode RLBot bot.
 `list segments` marks single-segment exports in its `exported` column.
 
 ```text
@@ -490,12 +490,12 @@ Options:
 #### `upgrade-saves`
 
 Converts an agent's saves from an older RocketForge to this build's save format.
-Training, the benchmark and RLBot refuse saves in an older format, and their error names this command with the folder to pass.
+Training, the benchmark, and RLBot refuse saves in an older format, and their error names this command with the folder to pass.
 The conversion marks the folder with `save_format.json`; running it again on a converted folder changes nothing.
 A folder that an earlier build converted takes only the steps added since its recorded format.
 It prints each file it changed, and the backup folder beside the converted one that holds their originals.
 A recent policy version or skill benchmark without a compatibility record can't be checked against a current build, so it moves into the backup instead.
-[Upgrading to the new learner](../UpgradingToTheNewLearner.md) lists what the conversion changes.
+[Upgrade to the new learner](../UpgradingToTheNewLearner.md) lists what the conversion changes.
 
 ```text
 Usage: ForgeConsoleTrainer upgrade-saves [<folder>] [options]
@@ -555,7 +555,7 @@ Press 'q' to quit (it works while the viewer has focus).
 
 #### `reward-table`
 
-Shows each reward's weight, range and effective maximum, and how they compare.
+Shows each reward's weight, range, and effective maximum, and how they compare.
 It builds the stage without starting training.
 
 ```text
@@ -667,12 +667,12 @@ The table gives, for each network, how far the run with graphs ended from the ru
 and how far a second run without graphs did, both as a share of how far training moved the network.
 RocketForge's own losses give 0% in both.
 A network passes when both are at most 0.1%.
-Metrics that differ by more than that are listed below the table and don't fail the check,
+Metrics that differ by more than that are listed after the table and don't fail the check,
 because a metric near zero can differ by rounding alone.
 
 A stage can fail the second column when its loss draws random numbers,
-or when an add-on keeps state that it doesn't pass to `addState`, since each run then differs on its own.
-Opponents, skill tests and metrics are off for the check.
+or when an add-on keeps state that it doesn't pass to `addState`, because each run then differs on its own.
+Opponents, skill tests, and metrics are off for the check.
 
 ### Benchmarking
 
@@ -742,8 +742,8 @@ Each iteration is one optimizer batch unless an override sets Training/Batch Siz
 
 The summary ends with one line per timed phase of the training step (the `Timing/Phase` metrics), as milliseconds per iteration and a share of consumption time.
 Without `--phase-timers`, GPU work overlaps the phases, so a phase's time is mostly the CPU's launch work.
-Items in `--override` are separated by `;` because a value may contain commas as digit separators.
-`--stage-workload` measures what `train` would run: the stage's own arenas, steps, batch, microbatch, graphs and TF32, with the overrides from a preset or `--override`.
+Items in `--override` are separated by `;` because a value can contain commas as digit separators.
+`--stage-workload` measures what `train` would run: the stage's own arenas, steps, batch, microbatch, graphs, and TF32, with the overrides from a preset or `--override`.
 Options that set one of those values can't be combined with it, and too few arenas for the stage's entropy groups fail as they would in training.
 `--exec` then applies [execution settings](../Concepts/ModelVersioning.md#execution-settings) to the run.
 The command never reads `forge_machine_settings.json` by itself; pass the file to `--exec` to measure this machine's settings.
@@ -753,7 +753,7 @@ The command never reads `forge_machine_settings.json` by itself; pass the file t
 
 Benchmarks this machine and writes the fastest values of its [machine settings](SettingsFiles.md#forge_machine_settingsjson).
 Each trial is a `training-benchmark --stage-workload` run in its own process, with the stage's overrides and a trained checkpoint.
-How it searches, and which settings it leaves alone and why, is in [Performance testing](../PerformanceTesting.md#choosing-a-machines-settings).
+How it searches, and which settings it leaves alone and why, is in [Performance testing](../PerformanceTesting.md#choose-a-machines-settings).
 
 ```text
 Usage: ForgeConsoleTrainer tune-machine [options]
@@ -793,7 +793,7 @@ Trials load the newest checkpoint of the segment that entry continues, else of t
 With none, the command stops with exit code 2; speeds from an untrained policy mislead, so `--fresh-policy` is always an explicit choice.
 
 Before the first trial it measures the machine's load for three seconds,
-and warns when the CPU, the GPU or either memory is busy.
+and warns when the CPU, the GPU, or either memory is busy.
 In an interactive terminal it then asks whether to go on; `--yes`, or a script, goes on after the warning.
 
 It changes the file only when the tuned settings beat the starting ones in a final check,
@@ -803,7 +803,7 @@ It also prints every value as a `train --exec` argument, for a container.
 Every trial's settings and results go to `Logs/machine-tuning/<timestamp>.json`, with or without `--dry-run`.
 
 The first Ctrl+C ends the running trial, writes nothing, and exits with 1.
-Exit codes: 0 when tuning finishes, also when nothing beat the current settings; 1 for a failed baseline, a stop or a refused prompt; 2 for a usage error.
+Exit codes: 0 when tuning finishes, also when nothing beat the current settings; 1 for a failed baseline, a stop, or a refused prompt; 2 for a usage error.
 
 #### `model-benchmark`
 
@@ -838,7 +838,7 @@ The override flags change this run only; they are never written to the settings 
 #### `start-library`
 
 Builds the start library that `evaluate-snapshots` games start from.
-It reads the same settings format as `model-benchmark`, but uses only its roster, game mode, arena count and engine.
+It reads the same settings format as `model-benchmark`, but uses only its roster, game mode, arena count, and engine.
 The library records the engine and the seed the games ran with, a random seed as the value it picked.
 Why games start mid-game, and how to choose the models, is in [Model benchmarking](../Features/ModelBenchmarking.md#evaluate-training-snapshots).
 
@@ -898,15 +898,15 @@ Options:
 ```
 
 The CSV has one row per subject and anchor, plus a `pooled` row per subject,
-with the columns `agent`, `subject`, `timesteps`, `anchor`, `wins`, `losses`, `noResults`, `winShare` and `standardError`.
+with the columns `agent`, `subject`, `timesteps`, `anchor`, `wins`, `losses`, `noResults`, `winShare`, and `standardError`.
 With kickoff starts, the same four scores follow for games decided by a kickoff goal
 (`kickoffWins`, `kickoffLosses`, `kickoffWinShare`, `kickoffStandardError`)
 and for games decided in open play (`openPlayWins`, `openPlayLosses`, `openPlayWinShare`, `openPlayStandardError`);
 a goal counts as a kickoff goal within the kickoff goal window, 10 seconds of game time.
 The `pooled` row leaves their win and loss counts empty, and library starts leave all eight empty,
-since a goal soon after a mid-game start didn't come off a kickoff.
+because a goal soon after a mid-game start didn't come off a kickoff.
 Anchors are named by their display name, `agent / build / version`.
-Subjects are named by their agent and version id, since snapshot folders from different agents can share segment names.
+Subjects are named by their agent and version ID, because snapshot folders from different agents can share segment names.
 `standardError` is empty where the table shows n/a.
 
 With `matchedEntropy` set, a table before the scores lists every model's entropy at temperature 1 and the temperature it played at.
@@ -970,7 +970,7 @@ Options:
 
 #### `sync-manifest`
 
-Prints the rclone filter list that push, pull and pod seeding copy.
+Prints the rclone filter list that push, pull, and pod seeding copy.
 It lists the preset's own settings file in place of a fixed `forge_settings.json`, or none with `--no-settings`.
 After a queue finishes, the list still holds the segments it trained, until the next run starts.
 For a param test it lists every arm's segments, recorded and predicted,
@@ -980,7 +980,7 @@ A queue's autosaves under `temp_checkpoints/` are left out of the default list a
 
 `sync-manifest` is the one command that accepts `--file` together with `--preset`:
 `--file` is the copy to read, such as a pulled remote copy, and `--preset` names the file the list includes.
-That preset file is never opened, and may so far exist only on the remote, so `--preset` is then checked as a name only.
+That preset file is never opened, and might exist only on the remote, so `--preset` is then checked as a name only.
 
 ```text
 Usage: ForgeConsoleTrainer sync-manifest [options]
@@ -1005,14 +1005,14 @@ Options:
 
 #### `merge-segment-ids`
 
-Adopts the segment ids that a remote run recorded in its copy of a preset's settings file into the local preset file named by `--preset`.
+Adopts the segment IDs that a remote run recorded in its copy of a preset's settings file into the local preset file named by `--preset`.
 Every other local edit to the queue or param test stays.
-A param test matches arms by name, never by position, so an arm added, removed or renamed locally while the pod ran is left alone,
+A param test matches arms by name, never by position, so an arm added, removed, or renamed locally while the pod ran is left alone,
 and a local skip is never cleared.
 After each merge, the `--from` copy is kept beside the local file as `.<file name>.synced`,
 and the next merge compares against it to tell what the remote run recorded since.
-It prints `Adopted <n> recorded progress change(s) into <path>`, counting adopted entries, slots, skip flags and targets.
-It also lists adopted segments that aren't on this machine yet, and recorded segments that it couldn't place.
+It prints `Adopted <n> recorded progress change(s) into <path>`, counting adopted entries, slots, skip flags, and targets.
+It also lists adopted segments that aren't on this machine, and recorded segments that it couldn't place.
 
 ```text
 Usage: ForgeConsoleTrainer merge-segment-ids --from <path> [options]
@@ -1146,7 +1146,7 @@ ForgeConsoleTrainer train --agent MyBot --stage mybot-advanced --from-stage mybo
 
 - `--new` starts a fresh segment.
 - `--from-stage T` starts a new segment of the stage from stage T's newest segment in the build.
-  `--keep-run-id` (only with `--from-stage`) keeps the source's W&B run id instead of clearing it.
+  `--keep-run-id` (only with `--from-stage`) keeps the source's W&B run ID instead of clearing it.
 - Add `--preview` to any of these to see the plan first.
 
 ### Debug a segment in another stage
@@ -1168,11 +1168,11 @@ team-size     0      1v1                 1
 
 `--state-setter` takes the index from this listing, counted over the state setters that are active (non-zero weight).
 `--team-size` takes the label (`1v1`).
-Other flags pick a camera player, a static opponent (`--opponent <key>`, `random` or `none`; keys come from `list static-opponents`),
-an episode length and a game speed.
+Other flags pick a camera player, a static opponent (`--opponent <key>`, `random`, or `none`; keys come from `list static-opponents`),
+an episode length, and a game speed.
 The command starts from `forge_debug_settings.json` (the GUI Debug tab's settings) when it exists,
 applies your flags on top for this run only, and never writes the file back.
-Reward and critic visualisation are GUI-only.
+Reward and critic visualization are GUI-only.
 
 To render an imported model, name its folder and a stage:
 
@@ -1185,7 +1185,7 @@ ForgeConsoleTrainer debug --agent example-agent --imported <folder> --stage exam
 
 `model-benchmark` reads `forge_model_benchmark_settings.json` at the repository root,
 plays the selected models against each other, and writes the same workbook the GUI exports.
-A roster entry needs only an agent, a build and a segment id.
+A roster entry needs only an agent, a build, and a segment ID.
 Write the file by hand, or let the GUI's Model Benchmark tab write it:
 
 ```json
@@ -1218,7 +1218,7 @@ Rank  Model                                      MMR  Range        Record (W-L-N
 
 The workbook is an Excel XML file.
 It lands in `Model Benchmarks/model-benchmark-<yyyyMMdd-HHmmss>.xml` at the repository root, or at `--out`.
-Open it in Excel, or import it into the GUI's benchmark library with **Library > Import Excel results…** in the **Model Benchmarking** tab.
+Open it in Excel, or import it into the GUI's benchmark library with **Library > Import Excel results** in the **Model Benchmarking** tab.
 Benchmarking on a rented pod isn't supported.
 The roster rules, and the settings the console ignores, are in [Settings files](SettingsFiles.md#forge_model_benchmark_settingsjson).
 
@@ -1232,7 +1232,7 @@ ForgeConsoleTrainer export-submittal --agent example-agent --build PreReleaseTes
 ```
 
 - `list segments` marks the segment the build continues from (`active`) and the ones that already have an RLBot export (`exported`).
-- `export-rlbot` writes a self-contained folder for the RLBot runtime; `--remove` deletes it again.
+- `export-rlbot` writes a folder that RLBot can run; `--remove` deletes it again.
   Both take the build lock, so they refuse while a trainer is running on the build.
 - `export-submittal` creates the Bob the Bot Builder package inside the `--out` folder
   and prints the package path on stdout, so a script can pick it up.
@@ -1249,8 +1249,8 @@ ForgeConsoleTrainer train --agent MyBot --preview
 ```
 
 1. `create-bot` copies ExampleBot to `Bots/MyBot` and names the agent `MyBot`.
-1. Re-configure so the build picks up the new bot's folder, then rebuild.
-1. `list agents` shows the new agent once the rebuilt executable runs.
+1. Reconfigure so the build picks up the new bot's folder, then rebuild.
+1. `list agents` shows the new agent when you run the rebuilt executable.
 
 ### Prune a build
 
@@ -1271,7 +1271,7 @@ Both print what they will remove and ask `Continue? [y/N]`.
 
 ### Draft and run a param test
 
-The walkthrough is in [Param testing](../Features/ParamTesting.md#run-one-from-the-command-line).
+The walkthrough is in [Param testing](../Features/ParamTesting.md#run-a-param-test-from-the-command-line).
 
 ### Remote training
 
@@ -1280,11 +1280,11 @@ The pod's start command is the trainer's arguments,
 so `train --agent example-agent --stage example-basic-score --no-metrics` is a valid start command,
 and a start command that names no `--preset` trains the `main` preset.
 Skip a stage with `docker kill -s USR1 CONTAINER`, and stop with `docker stop -t 60 CONTAINER`.
-The sync scripts use `models-path`, `settings-path`, `build-info`, `sync-manifest` and `merge-segment-ids` to decide what to copy.
+The sync scripts use `models-path`, `settings-path`, `build-info`, `sync-manifest`, and `merge-segment-ids` to decide what to copy.
 See [Remote training](../RemoteTraining/RemoteTraining.md) for the full workflow.
 
 ## Related pages
 
 - [Settings files](SettingsFiles.md): every JSON file the console reads, field by field.
-- [Remote training](../RemoteTraining/RemoteTraining.md): Docker, R2 sync and the pod stop and skip controls.
+- [Remote training](../RemoteTraining/RemoteTraining.md): Docker, R2 sync, and the pod stop and skip controls.
 - [Performance testing](../PerformanceTesting.md): measuring training speed with `training-benchmark`.

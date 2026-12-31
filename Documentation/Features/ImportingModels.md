@@ -1,139 +1,173 @@
-# Importing models
+# Import models
 
-An *imported model* is a trained policy copied into an agent from outside its own builds:
-an old checkpoint from another run or machine, or the policy of a bot released somewhere else.
-Once imported, it can be used in three places:
+An *imported model* is a trained policy that you copy into an agent from outside its own builds.
+It can be an old checkpoint from another run or machine, or the policy of a bot that someone else released.
 
-- as a frozen **static opponent** in training (Training tab, **Static Opponents...**);
-- in **Model Benchmark**, alongside the agent's own segments;
-- in **Debug render**, by choosing the agent with no build selected.
+You can use an imported model in three places:
 
-Imported models are frozen: they can't be trained further yet.
+- In training, as a frozen opponent: click **Static Opponents...** on the **Training** tab.
+- On the **Model Benchmarking** tab, alongside the agent's own segments.
+- On the **Debug** tab, by choosing the agent with no build selected.
 
-## What an import needs
+Imported models are frozen: you can't train them further.
 
-An import can carry its own architecture.
-RocketForge uses `agent_setup.json` beside the weights,
-and importing a numbered RocketForge checkpoint brings over the agent setup from its training segment.
-The selected agent must provide the observation builder and action parser named in that setup.
+How much work an import takes depends on where the model comes from:
 
-For weights without setup metadata, the compiled agent must match the model:
-
-- the same observation builder, so the shared head gets the same number of inputs;
-- the same action parser, so the policy has the same number of outputs;
-- the same shared head and policy layer sizes, and the same hidden activations and layer norm settings;
-- the same tick skip and action delay, or the model plays at the wrong rate.
-
-If the agent doesn't match, the import still works,
-but the model fails to load until you change the agent to match:
-training with it selected as a static opponent stops at startup with a load error,
-and Model Benchmark and Debug render can't load it.
-The import window checks this for you before you import.
-
-A static opponent always plays through the agent it was imported into,
-so a model imported into one agent can be an opponent while you train a different agent.
+- **A RocketForge checkpoint** brings its agent setup with it, so you can usually [import it](#import-a-model) directly.
+- **An older checkpoint, or a bot from somewhere else**, needs an agent that matches it.
+  See [Match the agent to the model](#match-the-agent-to-the-model),
+  and for another bot, [Import a bot from somewhere else](#import-a-bot-from-somewhere-else).
 
 ## Import a model
 
-In the GUI, open **File Management** and press **Import Model...** under **Storage**.
+1. In ForgeGUI, open **File Management** and click **Import Model...** under **Storage**.
+1. In **Agent**, choose the agent that will use the model.
+1. In **Model folder**, click **Browse...**, or paste a path and press Enter.
+   Choose one of these folders:
 
-1. **Agent:** the agent that will use the model.
-2. **Model folder:** press **Browse...**, or paste a path and press Enter, for one of these:
-   - a folder that holds the model files, `POLICY.lt` and `SHARED_HEAD.lt`,
-     or `INFERENCE_POLICY.json` for a scripted policy;
-   - a folder of numbered checkpoints, such as an old GigaLearn run folder;
-     the newest checkpoint is used;
-   - a RocketForge segment folder, `Models/<build>/segments/<id>_<stage>/`, or one checkpoint inside it;
-     the newest checkpoint is used.
-3. **Name:** shown in model lists. The folder name is made from it.
-   It starts as the build and segment for a RocketForge checkpoint, or the folder's name otherwise,
-   skipping generic folder names such as `rlbot` (so a bot's `FuryBotpack/rlbot` becomes `FuryBotpack`).
-   **Saves to** shows exactly where the model is copied:
-   `<agent's Models folder>/Imported Models/<name>/`.
-4. Read the summary box:
-   - **Files to copy** and their total size.
-   - **Usable as:** whether the folder has a policy that can play.
-   - Whether the critic, optimizers and running stats are included.
-   - Whether the model loads into the agent's current networks.
-     When it doesn't, the reason names the file and layer,
-     for example `POLICY.lt layer 0.weight is 1024 x 1024 in the file, but 512 x 295 in example-agent's network.`
-5. Optionally, open **Where it came from** to record the model's **Build**, **Made from** and **Stage**, and notes.
-   These are labels for your reference: they show in the matching columns of File Management and in Model Benchmark,
-   and they don't change how the model is used.
-   For a RocketForge segment they're filled in from the segment's `segment.json`.
-   For any other folder they start empty, with **Made from** set to `1.0`.
-6. Press **Import**.
-   If a model with that name already exists, tick **Replace the existing model with this name** or choose another name.
+   - A folder that holds the model files: `POLICY.lt` and `SHARED_HEAD.lt`, or `INFERENCE_POLICY.json` for a scripted policy.
+   - A folder of numbered checkpoints, such as an old GigaLearn run folder.
+   - A RocketForge segment folder, `Models/<build>/segments/<id>_<stage>/`, or one checkpoint inside it.
 
-Only model files are copied, flat into the new folder:
-`POLICY.lt`, `SHARED_HEAD.lt`, `CRITIC.lt`, `CRITIC2.lt`, `CRITIC3.lt` and so on for extra PPO critic networks, `AUX_CRITIC.lt` for PPG, their `*_OPTIM.lt` optimizer files,
-the auxiliary heads' files (`GOAL_CRITIC.lt`, `CRITIC_TRUNK.lt`, `HLG*`, `REACH_*`, `SIL_*` and `TRANSFER_ADAM.lt`),
-`PPG_AUX_BUFFER.lt` when the checkpoint was saved partway through a PPG auxiliary cycle (it holds that cycle's rows, so it can be large),
-`RUNNING_STATS.json`, `INFERENCE_POLICY.json`, `agent_setup.json`,
-and the weight files that `INFERENCE_POLICY.json` names, when they sit beside it.
-Anything else in the folder, such as `bot.toml`, a logo, `policy_versions/` or older checkpoints, is left behind.
-A full HL-Gauss checkpoint has `HLG.lt`, `HLG_OPTIM.lt` and `HLG_STATE.json`,
-which records the bin layout, whether the head is still warming up, and the number of trained passes.
-With reachability enabled, the checkpoint also has the reachability state, head weights and their optimizers.
-A transfer checkpoint has its transfer optimizer, `TRANSFER_ADAM.lt`.
-A model with only its policy files can still play; the value files matter only for training it further.
+   If the folder holds several checkpoints, the import uses the newest one.
+1. In **Name**, check the name that model lists will show, and change it if you want.
 
-The import also writes `imported_model.json`, which records the source and what the model can be used for.
-It records the number of PPO critic networks, and how many of them, counting from the first, have their weight and optimizer files.
-A manifest written before critic counts existed, with `critic` and `critic2` flags, is converted to these counts when read.
+   For a RocketForge checkpoint, the name starts as the build and segment.
+   For any other folder, it starts as the folder's name.
+   Generic names such as `rlbot` are skipped, so `ExampleBotpack/rlbot` becomes `ExampleBotpack`.
+   **Saves to** shows where the model will be copied: `<agent's Models folder>/Imported Models/<name>/`.
+1. Read the summary, which tells you the following:
 
-`imported_model.json` may also carry `default_reference_mmr`, an MMR for each team size such as `{ "1v1": 827, "2v2": 1331, "3v3": 1187 }`.
-The import doesn't write it; add it by hand for a model whose strength you know.
-The [skill reference picker](TrainingDashboard.md#skill) fills these values in when you tick the model.
-When `default_reference_mmr` is absent or empty, it uses the ratings that skill tests measured, if `RUNNING_STATS.json` has any.
+   - Which files will be copied, and their total size.
+   - Whether the folder has a policy that can play.
+   - Whether the critic, optimizers, and running stats are included.
+   - Whether the model loads into the agent's networks.
+     If it doesn't, see [Match the agent to the model](#match-the-agent-to-the-model).
+1. Optional: open **Where it came from (optional)** and fill in **Build**, **Made from**, **Stage**, and **Notes**.
 
-You can also copy a model folder into `Imported Models/` by hand.
-It's picked up without `imported_model.json`, but then has no name, source or notes.
+   These labels are for your reference and don't change how the model is used.
+   **File Management** and **Model Benchmarking** show them.
+   For a RocketForge segment, they're filled in for you.
+   For any other folder, they start empty, with **Made from** set to `1.0`.
+1. Click **Import**.
 
-## Import an old checkpoint
+   If a model with that name already exists, select **Replace the existing model with this name**, or choose another name.
 
-When the checkpoint was trained with an agent that still exists, or one you've recreated:
+A static opponent always plays through the agent it was imported into.
+You can therefore import a model into one agent and use it as an opponent while you train a different agent.
 
-1. Make sure the agent's observation builder, action parser, network sizes and tick settings match the checkpoint.
-2. Import the checkpoint's folder, or the run folder that holds it, into that agent.
+## Match the agent to the model
 
-The import copies the critic and optimizer files too when the checkpoint has them.
+A model's weights only work in networks of the right shape, with the observations and actions it was trained on.
+RocketForge gets those from the agent you import into, together with the *agent setup*:
+a saved record of the observation builder, action parser, network sizes, and timing.
+
+**If the model has an agent setup,** RocketForge uses it.
+It's either `agent_setup.json` beside the weights, or, for a RocketForge checkpoint, the setup saved with its segment.
+The agent only has to provide the observation builder and action parser that the setup names.
+
+**If the model has no agent setup,** the agent's own code must match the model in all of these:
+
+- The observation builder, so the network gets the same number of inputs.
+- The action parser, so the policy has the same number of outputs.
+- The shared head and policy layer sizes, the hidden activations, and the layer norm settings.
+- The tick skip and action delay.
+
+The import window tests whether the model loads.
+If it doesn't, the message names the file and layer that don't fit, for example:
+
+`POLICY.lt layer 0.weight is 1024 x 1024 in the file, but 512 x 295 in example-agent's network.`
+
+That test can't find every mismatch.
+A model with the wrong tick skip or action delay loads, but plays at the wrong rate.
+
+You can import a model that doesn't fit yet, but it won't load until you change the agent to match.
+Until then, training against it stops at startup with a load error, and the **Model Benchmarking** and **Debug** tabs can't load it.
 
 ## Import a bot from somewhere else
 
 A bot released elsewhere, such as an RLBot bot built on GigaLearn,
 usually ships its policy as `POLICY.lt` and `SHARED_HEAD.lt` next to its RLBot files.
-RocketForge needs an agent that sees and acts exactly like that bot:
+RocketForge needs an agent that observes and acts exactly like that bot.
 
-1. Create a bot for it (see [Adding a bot](../AddingABot.md)), for example `ForgeConsoleTrainer create-bot Fury`.
-2. Port the bot's observation builder and action parser into the new bot,
+Before you use or share someone else's model, check the bot's license.
+
+1. Create a bot for it, for example with `ForgeConsoleTrainer create-bot <Name>`.
+   For more information, see [Add a bot](../AddingABot.md).
+1. Port the bot's observation builder and action parser into the new bot,
    and register them with `REGISTER_OBS_BUILDER` and `REGISTER_ACTION_PARSER`.
-   Give each a name that nothing else registers; a second registration of a name stops the program at startup with an error that names it.
-   Port any kickoff or other per-tick controller the bot uses as well.
-3. In the agent's constructor (`Bots/<Name>/<Name>Agent/src/<Name>Agent.cpp`),
-   copy the bot's settings: `obsBuilderName`, `actionParserName`, `tickSkip`, `actionDelay`, `maxTeamSize`,
-   `sharedHead.layerSizes`, `policy.layerSizes`, and the hidden activations and layer norm settings.
-   The bot's own source usually sets these where it creates its inference model.
-   An agent's `actionDelay` is 0 unless you set it, and many bots trained with `tickSkip - 1`.
-4. Re-configure and rebuild, so the new agent exists.
-5. Import the bot's model folder into the new agent.
-   The import window should report that the model loads into the agent's networks.
-   If it doesn't, the reason names the mismatch, such as the number of inputs or the layer sizes.
 
-Check the bot's license before you use or share its model.
+   Give each one a name that nothing else registers.
+   If two register the same name, the program stops at startup with an error that names it.
+1. Port any kickoff controller, or other controller that runs every tick, that the bot uses.
+1. In the agent's constructor, in `Bots/<Name>/<Name>Agent/src/<Name>Agent.cpp`, copy the bot's settings:
+
+   - `obsBuilderName` and `actionParserName`
+   - `tickSkip`, `actionDelay`, and `maxTeamSize`
+   - `sharedHead.layerSizes` and `policy.layerSizes`
+   - the hidden activations and layer norm settings
+
+   The bot's own source usually sets these where it creates its inference model.
+   Check `actionDelay` in particular: it's 0 unless you set it, and many bots trained with `tickSkip - 1`.
+1. Reconfigure and rebuild, so that the new agent exists.
+1. [Import the bot's model folder](#import-a-model) into the new agent,
+   and check that the summary says the model loads into the agent's networks.
 
 ### Policies that aren't GigaLearn checkpoints
 
-The packaged RLBotPack bots, **Necto**, **Nexto** and **Element**, show how to bring in a policy from another framework.
+The packaged RLBotPack bots, **Necto**, **Nexto**, and **Element**, show how to bring in a policy from another framework.
 Each is its own agent with ported observations and actions,
 and its model is converted to TorchScript and described by an `INFERENCE_POLICY.json`.
-See `Bots/PublicBots/README.md` and the conversion scripts in `Bots/PublicBots/tools/`.
+For more information, see [Public inference agents](../../Bots/PublicBots/README.md) and the conversion scripts in `Bots/PublicBots/tools/`.
 
-## From the console
+## Use imported models from the console
 
-The console can list and use imported models, but not import them yet:
+The console trainer can list and render imported models, but it can't import them:
 
 - `ForgeConsoleTrainer list imported-models --agent <agent>` prints each model's folder name.
 - `ForgeConsoleTrainer debug --agent <agent> --imported <folder> --stage <stage>` renders one.
 
 For more information, see [Console trainer](../CLI/ConsoleTrainer.md).
+
+## Set a model's rating
+
+If you know how strong a model is, you can record its MMR.
+The [skill reference picker](TrainingDashboard.md#skill) then fills it in when you select the model.
+
+The import doesn't write a rating, so add `default_reference_mmr` to the model's `imported_model.json` by hand, with a value for each team size:
+
+```json
+"default_reference_mmr": { "1v1": 827, "2v2": 1331, "3v3": 1187 }
+```
+
+Without it, the picker uses the ratings that skill tests measured, if the model's `RUNNING_STATS.json` has any.
+
+## Files in an imported model
+
+The import copies only model files, and puts them all directly in the new folder.
+Anything else, such as `bot.toml`, a logo, `policy_versions/`, or older checkpoints, is left behind.
+
+| Files | What they hold |
+|---|---|
+| `POLICY.lt`, `SHARED_HEAD.lt` | The policy. A model with only its policy files can play. |
+| `INFERENCE_POLICY.json`, and the weight files it names when they sit beside it | A scripted policy. |
+| `agent_setup.json` | The agent setup. |
+| `RUNNING_STATS.json` | Running statistics and training counters. |
+| `CRITIC.lt`, `CRITIC2.lt`, `CRITIC3.lt`, and further numbered files | PPO's critic networks. |
+| `AUX_CRITIC.lt` | PPG's auxiliary critic. |
+| `*_OPTIM.lt` | The optimizer state of each network. |
+| `GOAL_CRITIC.lt`, `CRITIC_TRUNK.lt`, `HLG*`, `REACH_*`, `SIL_*` | The extra critic, reachability, and self-imitation heads. |
+| `TRANSFER_ADAM.lt` | The optimizer state of a [transfer](TransferLearning.md). |
+| `PPG_AUX_BUFFER.lt` | The rows of an unfinished PPG auxiliary cycle, which can make this file large. |
+
+The critic and optimizer files don't affect how an imported model plays.
+
+A full HL-Gauss checkpoint has `HLG.lt`, `HLG_OPTIM.lt`, and `HLG_STATE.json`.
+The last one records the bin layout, whether the head is still warming up, and the number of trained passes.
+A checkpoint trained with reachability also has the reachability state, head weights, and their optimizers.
+
+The import also writes `imported_model.json`, which records the model's name, source, and notes, and what the model can be used for.
+It includes the number of PPO critic networks, and how many of them, counting from the first, have their weight and optimizer files.
+
+You can also copy a model folder into `Imported Models/` by hand.
+RocketForge lists it without an `imported_model.json`, but it then has no name, source, or notes.

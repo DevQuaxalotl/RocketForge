@@ -32,9 +32,10 @@ only training, **Refresh Files**, and the model-management actions do.
 
 ## Files that can't be read
 
-A damaged `segment.json`, saved setup or other metadata file doesn't stop the rest of the agent's models from being listed.
+A damaged `segment.json`, saved setup, or other metadata file doesn't stop the rest of the agent's models from being listed.
 What the file describes is left out, or listed without the part that couldn't be read,
-and **File Management** and **Add Models…** in **Model Benchmarking** say how many files are affected; hover over the message for their names.
+and **File Management** and **Add Models** in **Model Benchmarking** say how many files are affected.
+To see their names, hold the pointer over the message.
 **Param Testing** shows the same message on its start segment.
 
 What to do depends on the reason in the message:
@@ -58,7 +59,8 @@ A training segment has two kinds of saves:
 
 A numbered folder without a checkpoint's files in it is ignored.
 
-To keep every autosave as a permanent checkpoint, turn on `persistSegmentSnapshotsDuringTraining` in [`forge_settings.json`](../CLI/SettingsFiles.md#globals).
+To keep every autosave as a permanent checkpoint, turn on **Permanent Snapshots** under **Global Settings** on the **Training** tab,
+or set `persistSegmentSnapshotsDuringTraining` in [`forge_settings.json`](../CLI/SettingsFiles.md#globals).
 For the full folder layout, see [Model versioning](../Concepts/ModelVersioning.md#storage-layout).
 
 ## Keep model metadata safe
@@ -67,7 +69,7 @@ RocketForge protects the metadata files in the following ways:
 
 - It replaces `builds.json`, `build.json`, and each `segment.json` atomically,
   so a crash never leaves a half-written file.
-- One process at a time updates a build's metadata.
+- One process at a time updates an agent's metadata.
   The others wait for it.
 - If a process stops between updating a segment and updating its build,
   the next training run rebuilds the build's totals before it continues.
