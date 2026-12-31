@@ -50,5 +50,5 @@ See [Custom simulators](../../Documentation/Features/CustomSimulators.md#train-o
 RocketGPU 1.4.1, commit `506bb8ab0290`, on Windows with MSVC.
 RocketForge's engine tests (`AddedEngines/SimConformance.*/Engine100`) and a short training run (`Engines/AddedEngineTraining.*/Engine100`)
 run on it whenever the engine is in the build.
-A newer RocketGPU may change the API the adapter calls; if the build breaks, check out the commit above.
+A newer RocketGPU might change the API the adapter calls; if the build breaks, check out the commit named at the start of this section.
 The Linux build hasn't been tried.

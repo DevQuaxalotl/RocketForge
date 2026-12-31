@@ -12,9 +12,37 @@ so renaming a reward on a trained model starts all of those over.
 
 ## Write a reward
 
-Override `GetReward(player, state, isFinal)`.
-A reward must return a finite value:
-a NaN or infinity stops the run with the reward's name, the player and the arena, before it reaches the returns.
+Derive a class from `RLGC::Reward`, and override `GetReward`.
+It runs once for each player on every step, and returns what that player earns.
+For example, this reward pays more the higher the ball is, from close to 0 on the ground to about 1 at the ceiling:
+
+```cpp
+class BallHeightReward : public RLGC::Reward {
+public:
+	float GetReward(const RLGC::Player& player, const RLGC::GameState& state, bool isFinal) override {
+		return state.ball.pos.z / RLGC::CommonValues::CEILING_Z;
+	}
+};
+
+// In GetRewardSpecs()
+{ new BallHeightReward(), rw_ballHeight },
+```
+
+Keep the value roughly within `[-1, 1]`, and let the weight set the scale.
+That way, you can compare weights across rewards.
+
+The value must be finite.
+A NaN or infinity stops the run, with an error that names the reward, the player, and the arena.
+
+### Punishments
+
+You can write a punishment in two ways:
+
+- A reward that returns negative values, such as `BumpedPenalty` or `DemoedPenalty`, takes a positive weight.
+- A reward that returns positive values becomes a punishment when you give it a negative weight.
+
+### Other methods to override
+
 You can also override the following methods:
 
 - `Reset` and `PreStep`, for per-episode or per-step state.
@@ -27,28 +55,29 @@ You can also override the following methods:
   RocketForge records it with each segment and uses it to notice that a setting changed; without it, such a change goes unnoticed.
   `RLGC::SettingsText({{"min speed", minSpeed}, {"max speed", maxSpeed}})` writes the text.
 
-Keep the raw output roughly within `[-1, 1]`, and let the weight set the scale.
-That way, you can compare weights across rewards.
-
-Rewards that emit negative values, such as `BumpedPenalty` and `DemoedPenalty`, are punishments with a positive weight.
-To turn a reward that emits positive values into a punishment, give it a negative weight.
-
 For the batch evaluation API and the buffer contract that custom rewards must follow,
 see [Reward evaluation and buffer reuse](../Internals/RewardEvaluation.md).
 
 ## Zero-sum rewards
 
-`ZeroSumReward` wraps another reward and redistributes it between teammates and opponents:
+`ZeroSumReward` wraps another reward, shares it with the player's team, and charges it to the opponents.
+A player then gains when its own team earns the reward, and loses when the other team does:
 
+```text
+reward = own * (1 - teamSpirit) + agg(team) * teamSpirit - agg(opponents) * opponentScale
 ```
-reward = own * (1 - teamSpirit) + agg(teammates) * teamSpirit - agg(opponents) * opponentScale
-```
+
+- `own` is what the player earned from the wrapped reward.
+- `agg(team)` combines what everyone on the player's team earned, the player included.
+- `agg(opponents)` combines what everyone on the other team earned.
+
+In words: a player keeps part of its own reward, gets the rest as a share of its team's, and pays for what the opponents earned.
 
 | Setting | Effect |
 |---|---|
-| `teamSpirit` | 0 is selfish; 1 shares the reward fully with teammates. Has no effect in 1v1. |
-| `opponentScale` | How much an opponent earning the reward costs you. 0 turns off the zero-sum part. |
-| `agg` | `Mean` or `Max` over a team's players. `Max` suits rewards that only one teammate earns at a time. |
+| `teamSpirit` | From 0, where a player keeps its own reward, to 1, where everyone on the team gets the same. Has no effect in 1v1. |
+| `opponentScale` | How much an opponent earning the reward costs. 0 turns off this part. |
+| `agg` | `Mean` (the default) or `Max` over a team's players. `Max` suits rewards that only one teammate earns at a time. |
 
 ```cpp
 touchBallZeroSum.teamSpirit = 0.8f;
@@ -56,6 +85,15 @@ touchBallZeroSum.opponentScale = 1.f;
 
 { new ZeroSumReward(new TouchBallReward(), touchBallZeroSum), rw_touchBall },
 ```
+
+For example, suppose that one car touches the ball in 2v2, which pays it 1.
+With these settings, each team's mean is 0.5 for the team that touched and 0 for the other:
+
+| Player | Calculation | Reward |
+|---|---|---|
+| The car that touched | 1 × 0.2 + 0.5 × 0.8 - 0 × 1 | 0.6 |
+| Its teammate | 0 × 0.2 + 0.5 × 0.8 - 0 × 1 | 0.4 |
+| Each opponent | 0 × 0.2 + 0 × 0.8 - 0.5 × 1 | -0.5 |
 
 Don't wrap rewards that are already zero-sum by construction, or they count twice.
 For example, `GoalReward` pays the conceding team `concedeScale`,
@@ -66,7 +104,7 @@ A `RewardWrapper` around one stops with an error, unless it overrides `GetAllRew
 
 ## Demolished cars
 
-`TouchBallReward` and `VelocityPlayerToBallReward` pay a demolished car 0, since it can't touch the ball or drive toward it.
+`TouchBallReward` and `VelocityPlayerToBallReward` pay a demolished car 0, because it can't touch the ball or drive toward it.
 Inside a `ZeroSumReward`, a demolished car still gets its share of its teammates' touches and pays its share of the opponents'.
 Team outcomes, such as goals, reach a demolished car too.
 
@@ -132,35 +170,48 @@ so code that uses the cache must handle a missing cache by computing only the re
 
 ## Reachability gating
 
-Reachability gating scales down marked shaping rewards, using the reachability heads' predictions of control and scoring.
-A PPO stage opts in by turning on the heads, which are off by default, and then their gate:
+*Shaping rewards* pay for steps toward a goal, such as collecting boost, rather than for the goal itself.
+Reachability gating pays less for the ones you mark when they don't seem to lead anywhere:
+when the player's team isn't in control of the ball or getting closer to scoring.
+It judges that with the [reachability heads](../Concepts/GoalCriticAndReachability.md), which learn to predict both.
+
+Gating works with PPO only.
+To use it, turn on the heads, which are off by default, and then their gate:
 
 ```cpp
 learnerConfig.PPO().useReachability = true;
 learnerConfig.PPO().useReachability->gateEnabled = true;
 ```
 
-Mark each eligible shaping component on the stage's reward spec, for example in `GetRewardSpecs()`:
+Then mark each reward that the gate can reduce, in `GetRewardSpecs()`:
 
 ```cpp
 RewardSpec boost(new RLGC::PickupBoostReward(), 4.f);
 boost.reachGated = true;
 ```
 
-The multiplier starts at one.
-It can fall as low as 0.2 once both head retrieval accuracy and next-touch agreement have accumulated enough evidence.
-Only a positive weighted contribution from a marked component can be reduced.
-Penalties and unmarked components keep their full value.
-Marking a wrapped or multi-part component selects its resolved output.
-Leave zero-sum or potential-based terms unmarked when their symmetry or telescoping sum matters.
+The gate multiplies a marked reward by a number from 0.2 to 1.
+The number stays at 1 until the heads' predictions have proved accurate enough,
+measured by how often they match the right outcome and how often they predict which team touches the ball next.
 
-Scalar PPO uses the weight applied during collection.
-Decomposed PPO uses the head's effective weight after the adaptive update,
-and passes the gated raw head values to returns and self-imitation.
-Reward analysis and adaptive-weight sampling still see the raw values.
-Inspect `Reach/Beta`, `Reach/Touch Labels`, `Reach/Touch Pred Agreement`, `Reach/Gate Mult Mean`
-and `Reach/Gated Avg Step Reward` alongside `Rewards/Average Step Reward`.
-A positive `Reach/Mean Reward Removed` measures attenuation in weighted reward units per training row.
+The gate follows these rules:
+
+- It reduces only positive contributions, after the weight. Punishments and unmarked rewards keep their full value.
+- For a wrapped reward, it applies to the wrapper's output. For a multi-part reward, it applies to the part you mark.
+- Reward analysis and adaptive weights still measure the full, unreduced values.
+
+Don't mark a zero-sum reward if its two sides have to cancel out.
+Don't mark a potential-based reward either, which pays for the change in some value, if its payments have to add up over an episode.
+
+To follow the gate during training, use these metrics:
+
+| Metric | Meaning |
+|---|---|
+| `Reach/Beta` | How much effect the gate has, from 0, where every reward is paid in full, to 1. |
+| `Reach/Touch Labels`, `Reach/Touch Pred Agreement` | The steps where the next touch was known, and the share of them that the heads predicted correctly. |
+| `Reach/Gate Mult Mean` | The average multiplier. |
+| `Reach/Mean Reward Removed` | The average weighted reward that the gate took away per training step. |
+| `Reach/Gated Avg Step Reward` | The average reward after gating. Compare it with `Rewards/Average Step Reward`, which is before gating. |
 
 ## Adaptive weights
 

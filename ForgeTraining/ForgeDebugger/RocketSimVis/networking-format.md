@@ -1,11 +1,11 @@
 # Networking format
 
-The gamestate should be sent as JSON to the renderer over its UDP socket.
+Send the game state to the renderer as JSON, over its UDP socket.
 The default port of RocketSimVis is `9273`.
 
-Some JSON fields are optional, and more will be added in the future as I add features to the visualizer.
+Some JSON fields are optional.
 
-The format for the gamestate, in pseudo-JSON, is:
+The format of the game state, in pseudo-JSON, is as follows:
 
 ```
 # Physics state
@@ -57,21 +57,21 @@ The format for the gamestate, in pseudo-JSON, is:
 
 ## RocketForge extensions
 
-Optional fields on the render packet (trainer → viewer, port 9273):
+The render packet, which the trainer sends to the viewer on port 9273, has the following optional fields:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `spectate_car_id` | int | Player **index** into `cars` the camera follows (not a car id). |
-| `context_label` | string | Extra overlay line (e.g. the static opponent). |
+| `spectate_car_id` | int | Index into `cars` of the player that the camera follows. It isn't a car ID. |
+| `context_label` | string | Extra overlay line, for example the static opponent. |
 | `debug` | object | Reward debug snapshot. |
 | `game_speed` | float | Current render speed multiplier. |
 | `paused` | bool | Whether the render loop is paused. |
 
-Control commands (viewer → trainer, UDP JSON to `127.0.0.1:9274`):
+The viewer sends the following control commands to the trainer, as UDP JSON to `127.0.0.1:9274`:
 
 | Command | Payload | Effect |
 |---|---|---|
-| `{"cmd":"focus_set","index":N}` | player index | Focus camera + reward sampling on player N (clamped). |
-| `{"cmd":"speed_step","dir":1}` | +1 / -1 | Next speed preset up / down. |
-| `{"cmd":"speed_reset"}` | — | Speed = 1x. |
-| `{"cmd":"pause_toggle"}` | — | Pause / resume. |
+| `{"cmd":"focus_set","index":N}` | player index | Focuses the camera and reward sampling on player N (clamped). |
+| `{"cmd":"speed_step","dir":1}` | `1` or `-1` | Moves to the next speed preset up or down. |
+| `{"cmd":"speed_reset"}` | None | Resets the speed to 1x. |
+| `{"cmd":"pause_toggle"}` | None | Pauses or resumes. |

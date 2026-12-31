@@ -146,7 +146,7 @@ These are invariants that aren't obvious from any one file.
 `Bots/*/` is ignored except `ExampleBot` and `PublicBots`, so other bots in a checkout are someone's private work.
 Never commit model files (`.lt`), and don't name bots that aren't in the repository in committed code, docs, or commit messages.
 Use `ExampleBot` for examples.
-A new bot starts from `ForgeConsoleTrainer create-bot <Name>`; see [Adding a bot](Documentation/AddingABot.md).
+A new bot starts from `ForgeConsoleTrainer create-bot <Name>`; see [Add a bot](Documentation/AddingABot.md).
 
 ## Documentation
 

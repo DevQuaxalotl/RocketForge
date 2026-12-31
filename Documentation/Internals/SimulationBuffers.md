@@ -26,7 +26,7 @@ For reward buffers, see [Reward evaluation and buffer reuse](RewardEvaluation.md
 
 ## Observation builders
 
-The stock `DefaultObs`, `AdvancedObs`, `AdvancedObsPadded` and `EntityObs` classes implement `BuildObsInto` with caller-owned storage.
+The stock `DefaultObs`, `AdvancedObs`, `AdvancedObsPadded`, and `EntityObs` classes implement `BuildObsInto` with caller-owned storage.
 They write the self, teammate, and opponent rows in the same order, with the same arithmetic, as `BuildObs`.
 Their stateless player encoders append teammates and opponents directly, without temporary team vectors.
 

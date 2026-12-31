@@ -5,7 +5,7 @@ So a change that must not move training results is checked against recordings in
 the code replays a recorded update or rollout and compares its tensors and metrics.
 CPU comparisons are exact by default.
 CUDA checks and the [historical CPU replays](#historical-recordings) have specific rounding allowances.
-These checks are opt-in, because the recordings hold model files and aren't in git.
+These checks are opt-in, because the recordings hold model files and aren't in Git.
 Without their variables the tests report as skipped.
 
 ## The checks
@@ -13,7 +13,7 @@ Without their variables the tests report as skipped.
 | Check | Test file | What it replays | Variable |
 |---|---|---|---|
 | Golden update | `ForgeTrainingTests/GoldenUpdate_tests.cpp` | One recorded policy and critic update per learner configuration, on CPU and CUDA | `FORGE_GOLDEN_UPDATE_DIR` |
-| Rollout golden | `ForgeTrainingTests/RolloutGolden_tests.cpp` | One recorded rollout's values, bootstrap values, advantages and critic targets per configuration | `FORGE_ROLLOUT_GOLDEN_DIR` |
+| Rollout golden | `ForgeTrainingTests/RolloutGolden_tests.cpp` | One recorded rollout's values, bootstrap values, advantages, and critic targets per configuration | `FORGE_ROLLOUT_GOLDEN_DIR` |
 | Grid parity | `ForgeTrainingTests/FixedStepCollection_tests.cpp` | Whole collection runs on the rollout grid, iteration by iteration | `FORGE_GRID_PARITY_DIR` |
 | Old checkpoint | `ForgeTrainingTests/NetworkSetCheckpoint_tests.cpp` | Converts a copy of a checkpoint saved by an older RocketForge, then loads it through the learner and the inference source | `FORGE_BASELINE_CHECKPOINT` |
 
@@ -24,7 +24,7 @@ For the old-checkpoint check, `FORGE_BASELINE_SETUP` names the checkpoint's `tra
 ## Record on a new machine
 
 Use a new folder for each LibTorch version.
-First copy the historical cases listed below into it, keeping their names and directory structure.
+First copy the cases listed in [Historical recordings](#historical-recordings) into it, keeping their names and directory structure.
 Record the remaining goldens at an unchanged commit before changing anything.
 A recording made at that commit is the reference for the next change.
 Keep the folders outside the repository's tracked files.
@@ -60,11 +60,11 @@ Keep the originals unchanged.
   The `fixed-t/` cases are separate recordings.
 
 The update check translates the eleven historical `LossAndEntropy/` names in the expected `report.json` in memory.
-It still requires each corresponding `Policy/`, `Critic/` or `Debug/` value.
+It still requires each corresponding `Policy/`, `Critic/`, or `Debug/` value.
 New recordings store `libtorch_version` in each `meta.json`.
 The version identifies the producer and is excluded from rollout metadata equality.
 
-Only the replay-only cases above default to LibTorch 2.9.1 when the version is absent.
+Only the preceding replay-only cases default to LibTorch 2.9.1 when the version is absent.
 Replaying them on 2.13.0 permits the following absolute differences on CPU.
 The limits come from replaying the same saved inputs with both libraries.
 
@@ -72,11 +72,11 @@ The limits come from replaying the same saved inputs with both libraries.
 |---|---:|
 | PPG policy and critic weights and biases | `2e-8` |
 | Adam first and second moments | `1e-8` |
-| Policy and critic update magnitudes, relative entropy loss and auxiliary policy clone KL | `2e-8` |
-| Revalued critic predictions, bootstraps, advantages and targets | `2e-6` |
+| Policy and critic update magnitudes, relative entropy loss, and auxiliary policy clone KL | `2e-8` |
+| Revalued critic predictions, bootstraps, advantages, and targets | `2e-6` |
 | Collected action log probabilities compared with the first legacy iteration | `5e-7` |
 
-States, actions, masks, rewards, terminal flags and shuffle order still match exactly.
+States, actions, masks, rewards, terminal flags, and shuffle order still match exactly.
 The existing comparison of critic outputs across different batch sizes keeps its separate rounding allowance.
 Other version pairs receive no extra tolerance.
 For a new library version, verify the same inputs on both runtimes before adding any rounding allowance.
@@ -91,7 +91,7 @@ A recording is re-made only when a change is meant to move the numbers, such as 
 Name the case and the reason in the change's description.
 A grid-parity recording can't be re-made meaningfully:
 it was checked against the vector collector, which no longer exists,
-so `FORGE_GRID_PARITY_RECORD=1` would only check that the grid repeats itself.
+so `FORGE_GRID_PARITY_RECORD=1` only checks that the grid repeats itself.
 
-The learner refactor's notes, in the commit named in [Upgrading to the new learner](../UpgradingToTheNewLearner.md#the-refactor-notes),
+The learner refactor's notes, in the commit named in [Upgrade to the new learner](../UpgradingToTheNewLearner.md#the-refactor-notes),
 record every case, every re-recording and its reason, and the machine each recording came from.

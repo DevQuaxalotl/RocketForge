@@ -371,7 +371,7 @@ The run goes through the pod's lifecycle:
    The seed must succeed for a `continueExisting` queue.
    A saved stage queue usually continues an existing version,
    so the trainer needs that stage's checkpoints after the seed.
-   If they aren't in R2 yet, the trainer stops immediately because the segment was not found.
+   If they aren't in R2, the trainer stops immediately because the segment wasn't found.
    That stops the container, so a RunPod pod then self-terminates,
    and the web UI shows a confusing **No such container** message.
    Only a queue whose first stage is a new stage (`StartNewStage`) starts from scratch on an empty seed.
@@ -643,7 +643,7 @@ A segment's durable `checkpoints/` folder gains an entry when a stage stops,
 through `Save(true)` on a stop or when the target is reached.
 The `tsPerSave` autosaves go to the segment's `temp_checkpoints/` folder,
 which the sync manifest excludes.
-Without a separate copy, a crashed or pre-empted pod would lose every autosave since its last durable save.
+Without a separate copy, a crashed or preempted pod would lose every autosave since its last durable save.
 
 So every export, periodic or final, also pushes the queue segments' `temp_checkpoints/` folders in a second, separate copy
 (`sync-manifest --temp-checkpoints`), and logs `[entrypoint] Exporting temp checkpoints to r2:...`.
@@ -663,7 +663,7 @@ The remote copies follow these rules:
 - **A new pod resumes from the newest one.**
   Right after seeding, the entrypoint pulls the newest remote autosave of each queue segment
   and logs `[entrypoint] Seeding newest autosave ...`.
-  That covers a pod that died without a final export, such as a pre-empted or killed one:
+  That covers a pod that died without a final export, such as a preempted or killed one:
   the next launch resumes from its last pushed autosave and promotes it.
 - **The older ones are deleted after the first good backup.**
   Once the new run has backed up successfully, the entrypoint deletes the autosaves that were older than the one it seeded,
@@ -683,7 +683,7 @@ The remote copies follow these rules:
 - **They're non-critical.**
   A failed push or deletion logs a warning and doesn't block the durable export or self-termination.
   The exception is the final export after the trainer crashed, or when a restarted instance stops before it trains,
-  because an autosave may then hold the last progress:
+  because an autosave might then hold the last progress:
   if it can't be uploaded, the instance stays up so that you can recover it.
 
 ### Recover from a crash
@@ -806,7 +806,7 @@ The startup log prints each one as an `execution` entry.
 | No W&B run appears. | The `WANDB_API_KEY` secret is missing or mistyped in the template's environment variables. |
 | `[entrypoint] R2_BUCKET not set` | The `R2_BUCKET` and `RCLONE_CONFIG_R2_*` environment variables aren't passed to the pod. For more information, see your host's guide. |
 | `rclone lsf r2:rocketforge-checkpoints` fails with an authentication error locally. | Check the key and endpoint in `~/.rocketforge_env`, and make sure that the file is ASCII, with no byte order mark. If the keys are correct, the token might be scoped to a different bucket. |
-| An rclone upload fails with `CreateBucket ... 403 AccessDenied`. | The bucket-scoped R2 token can't create buckets, and rclone tries to before uploading. Set `RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true`, which is in the environment file template and baked into the container. Rebuild and redeploy the image. For a quick local check, prefix the command: `RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true rclone copyto ...`. |
+| An rclone upload fails with `CreateBucket ... 403 AccessDenied`. | The bucket-scoped R2 token can't create buckets, and rclone calls `CreateBucket` before it uploads. Set `RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true`, which is in the environment file template and baked into the container. Rebuild and redeploy the image. For a quick local check, prefix the command: `RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true rclone copyto ...`. |
 | The log shows an export `WARNING` or `Export FAILED — idling`. | An `rclone copy` call failed, and the checkpoints are still on the pod's disk. Fix the credentials, run the export again, and only then terminate the pod. Never terminate first. |
 | The host has a deployment or self-termination problem. | See your host's guide: [Vast.ai](VastAI.md) or [RunPod](RunPod.md). |
 | Steps per second are lower than locally. | Collection is usually CPU-bound, not GPU-bound, and slower server cores make this expected. For more information, see [Performance expectations](#performance-expectations). The pool caps itself to the cgroup CPU quota and pins to one NUMA node; check the `[RLGC] Collection thread pool: ...` startup log line. |

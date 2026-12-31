@@ -3,7 +3,7 @@
 Scripts that bring changed C++ code up to the layout rules in [CodeStandards.md](../../../Documentation/CodeStandards.md)
 without touching old code, and prove that a layout pass changed nothing else.
 They need Python 3.9 or later and no packages.
-Files that git doesn't track yet count as changed from their first line to their last.
+Files that Git doesn't track count as changed from their first line to their last.
 Run them from anywhere in the repository.
 
 | Script | What it does |
