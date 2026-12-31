@@ -3,6 +3,7 @@
 
 #include <RocketForgeLearner/GoalReplay/GoalReplay.h>
 #include <RocketForgeLearner/Learner.h>
+#include <RocketForgeLearner/Opponents/RecentRowPacking.h>
 #include <RocketForgeLearner/Algorithms/PPO/PPOLearner.h>
 #include <RocketForgeLearner/Util/Timer.h>
 #include <RocketForgeLearner/Metrics/AvgTracker.h>
@@ -851,8 +852,9 @@ RocketForge::StepJob::GroupOpponentBuffers& RocketForge::StepJob::OpponentBuffer
 	GroupOpponentBuffers& buffers = _groupOpponentBuffers[index];
 
 	if (!buffers.rows.defined()) {
-		const std::vector<int64_t> rows = _opponents.OpponentArenaRows(group);
-		buffers.rows = torch::tensor(rows, torch::TensorOptions().dtype(torch::kLong)).to(_ppo.device);
+		buffers.hostRows = _opponents.OpponentArenaRows(group);
+		buffers.recentOwners.resize(buffers.hostRows.size());
+		buffers.rows = torch::tensor(buffers.hostRows, torch::TensorOptions().dtype(torch::kLong)).to(_ppo.device);
 	}
 
 	return buffers;
@@ -891,30 +893,37 @@ RocketForge::GroupOpponentInputs* RocketForge::StepJob::GroupOpponents(size_t in
 		});
 	}
 
-	const OpponentSlots::RecentPackedStep packed = _opponents.WriteRecentPacked(
-		group,
-		buffers.maxControlledRows,
-		buffers.lastRecentSlots,
-		buffers.lastRowsPerSlot,
-		buffers.hostPackedRowsStorage.data_ptr<int64_t>(),
-		buffers.hostPackedPos.data_ptr<int64_t>()
-	);
-	buffers.controlledRows = packed.controlledRows;
+	// Find which recent version controls each row; slots has one bit per version in use.
+	const uint32_t slots = _opponents.WriteRecentOwners(group, buffers.recentOwners.data(), buffers.controlledRows);
 
-	if (!packed.slots) {
-		buffers.lastRecentSlots = 0;
-		buffers.lastRowsPerSlot = 0;
+	// Another set of slots needs a new capture anyway, so its capacity starts afresh.
+	const int64_t previousCapacity = slots == buffers.lastRecentSlots ? buffers.lastRowsPerSlot : 0;
+	buffers.lastRecentSlots = slots;
+	if (!slots)
 		return nullptr;
-	}
 
-	const int64_t activeSlots = std::popcount(packed.slots);
-	const int64_t activeEntries = activeSlots * packed.rowsPerSlot;
-	buffers.lastRecentSlots = packed.slots;
-	buffers.lastRowsPerSlot = packed.rowsPerSlot;
-	buffers.inputs->hostPackedRows = buffers.hostPackedRowsStorage.narrow(0, 0, activeEntries).view({activeSlots, packed.rowsPerSlot});
-	buffers.inputs->packedRows = buffers.packedRowsStorage.narrow(0, 0, activeEntries).view({activeSlots, packed.rowsPerSlot});
-	buffers.inputs->slots = packed.slots;
-	buffers.inputs->rowsPerSlot = packed.rowsPerSlot;
+	// Pack straight into the pinned tensors' memory.
+	const auto entries = [](torch::Tensor& tensor) {
+		return std::span<int64_t>(tensor.data_ptr<int64_t>(), static_cast<size_t>(tensor.numel()));
+	};
+	const int64_t rowsPerSlot = PackRecentRows(
+		{buffers.hostRows, buffers.recentOwners, slots},
+		buffers.maxControlledRows,
+		previousCapacity,
+		entries(buffers.hostPackedRowsStorage),
+		entries(buffers.hostPackedPos)
+	);
+	buffers.lastRowsPerSlot = rowsPerSlot;
+
+	// The storage fits the largest possible table, so each step uses a view of the front of it.
+	const int64_t activeSlots = std::popcount(slots);
+	const auto table = [&](const torch::Tensor& storage) {
+		return storage.narrow(0, 0, activeSlots * rowsPerSlot).view({activeSlots, rowsPerSlot});
+	};
+	buffers.inputs->hostPackedRows = table(buffers.hostPackedRowsStorage);
+	buffers.inputs->packedRows = table(buffers.packedRowsStorage);
+	buffers.inputs->slots = slots;
+	buffers.inputs->rowsPerSlot = rowsPerSlot;
 	return buffers.inputs.get();
 }
 
@@ -1022,6 +1031,8 @@ void RocketForge::StepJob::CountGroupOpponentRows(size_t index) {
 		return;
 
 	const uint32_t slots = buffers.inputs->slots;
+
+	// Per-slot inference runs only the used slots; batched inference runs every slot up to the highest used one.
 	const int forwards = buffers.inputs->ensemble.UsesPerSlotInference() ? std::popcount(slots) : std::bit_width(slots);
 	_actualRows -= buffers.controlledRows;
 	_opponents.CountRecentInferenceRows(buffers.controlledRows, buffers.inputs->rowsPerSlot * forwards);

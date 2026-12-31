@@ -259,7 +259,7 @@ struct RocketForge::RecentPolicyEnsemble::Impl {
 	bool hasSharedHead = false;
 	RecentPolicyEnsembleStats stats = {};
 #ifdef RG_CUDA_SUPPORT
-	// SlotLogits' side streams, kept so each capture reuses them.
+	// PackedSlotLogits' side streams, kept so each capture reuses them.
 	// Declared before the graphs so the graphs are destroyed first.
 	std::vector<std::unique_ptr<ExclusiveCudaStream>> logitStreams;
 
@@ -556,77 +556,6 @@ void RocketForge::RecentPolicyEnsemble::InferActions(
 		*outActions = std::move(actions);
 }
 
-torch::Tensor RocketForge::RecentPolicyEnsemble::SlotLogits(const torch::Tensor& obs, uint32_t slots) {
-	if (!impl->IsInitialized())
-		throw std::runtime_error("RecentPolicyEnsemble has no populated slots");
-
-	const int bits = std::numeric_limits<uint32_t>::digits;
-	if (obs.dim() != 2 || slots == 0 || (impl->slotCount < bits && (slots >> impl->slotCount) != 0))
-		throw std::invalid_argument("RecentPolicyEnsemble slot logits need [row, feature] inputs and existing slots");
-
-	std::vector<int> used;
-
-	for (int slot = 0; slot < impl->slotCount && slot < bits; ++slot) {
-		if (((slots >> slot) & 1) == 0)
-			continue;
-
-		if (!impl->populatedSlots[slot])
-			throw std::invalid_argument("RecentPolicyEnsemble slot logits reference an empty slot");
-		used.push_back(slot);
-	}
-
-	const auto slotInputs = [&](int slot) {
-		return impl->inputAffines.empty() ? obs : Model::ApplyInputAffine(obs, impl->inputAffines[slot]);
-	};
-
-	impl->stats.actualRows += obs.size(0) * used.size();
-
-	// Stacked dense slots run as one batched forward, so they evaluate every slot up to the last one used.
-	if (!impl->perSlot) {
-		const int activeSlots = used.back() + 1;
-		std::vector<torch::Tensor> inputs;
-		for (int slot = 0; slot < activeSlots; ++slot)
-			inputs.push_back(impl->populatedSlots[slot] ? slotInputs(slot) : obs);
-
-		torch::Tensor value = torch::stack(inputs);
-		if (impl->hasSharedHead)
-			value = impl->sharedHead.Forward(value);
-
-		impl->stats.evaluatedRows += obs.size(0) * activeSlots;
-		const auto dense = impl->policy.Forward(value);
-		if (used.size() == impl->slotCount)
-			return dense;
-
-		std::vector<torch::Tensor> logits(impl->slotCount, dense[used.front()]);
-		for (int slot : used)
-			logits[slot] = dense[slot];
-		return torch::stack(logits);
-	}
-
-	impl->stats.evaluatedRows += obs.size(0) * used.size();
-	std::vector<torch::Tensor> logits(impl->slotCount);
-	const auto forward = [&](size_t i) {
-		const int slot = used[i];
-		torch::Tensor value = slotInputs(slot);
-		if (impl->hasSharedHead)
-			value = impl->sharedHead.slotModels[slot]->Forward(value);
-		logits[slot] = impl->policy.slotModels[slot]->Forward(value);
-	};
-
-#ifdef RG_CUDA_SUPPORT
-	if (used.size() > 1 && CapturingOn(obs))
-		RunSideBySide(impl->logitStreams, obs.device().index(), used.size(), forward);
-	else
-#endif
-		for (size_t i = 0; i < used.size(); ++i)
-			forward(i);
-
-	for (torch::Tensor& slotLogits : logits)
-		if (!slotLogits.defined())
-			slotLogits = logits[used.front()];
-	return torch::stack(logits);
-}
-
 torch::Tensor RocketForge::RecentPolicyEnsemble::PackedSlotLogits(const torch::Tensor& obs, uint32_t slots) {
 	if (!impl->IsInitialized())
 		throw std::runtime_error("RecentPolicyEnsemble has no populated slots");
@@ -635,6 +564,7 @@ torch::Tensor RocketForge::RecentPolicyEnsemble::PackedSlotLogits(const torch::T
 	if (obs.dim() != 3 || slots == 0 || (impl->slotCount < bits && (slots >> impl->slotCount) != 0))
 		throw std::invalid_argument("RecentPolicyEnsemble packed slot logits need [activeSlot, row, feature] inputs and existing slots");
 
+	// Turn the mask into a list of slot numbers.
 	std::vector<int> used;
 
 	for (int slot = 0; slot < impl->slotCount && slot < bits; ++slot) {
@@ -649,6 +579,7 @@ torch::Tensor RocketForge::RecentPolicyEnsemble::PackedSlotLogits(const torch::T
 	if (obs.size(0) != static_cast<int64_t>(used.size()))
 		throw std::invalid_argument("RecentPolicyEnsemble packed slot logits input count must match set slots");
 
+	// Each policy has its own input normalization.
 	const auto slotInputs = [&](int slot, const torch::Tensor& rows) {
 		return impl->inputAffines.empty() ? rows : Model::ApplyInputAffine(rows, impl->inputAffines[slot]);
 	};
@@ -664,6 +595,7 @@ torch::Tensor RocketForge::RecentPolicyEnsemble::PackedSlotLogits(const torch::T
 		size_t usedIdx = 0;
 
 		for (int slot = 0; slot < activeSlots; ++slot) {
+			// obs only has slices for the used slots, so an unused slot in between borrows the first slice.
 			if (usedIdx < used.size() && used[usedIdx] == slot) {
 				inputs.push_back(slotInputs(slot, obs[static_cast<int64_t>(usedIdx)]));
 				++usedIdx;
@@ -682,6 +614,7 @@ torch::Tensor RocketForge::RecentPolicyEnsemble::PackedSlotLogits(const torch::T
 		if (static_cast<int>(used.size()) == activeSlots)
 			return dense;
 
+		// Drop the unused slots' outputs.
 		std::vector<torch::Tensor> activeLogits;
 		activeLogits.reserve(used.size());
 
@@ -693,6 +626,7 @@ torch::Tensor RocketForge::RecentPolicyEnsemble::PackedSlotLogits(const torch::T
 
 	impl->stats.evaluatedRows += rowsPerSlot * used.size();
 	std::vector<torch::Tensor> logits(used.size());
+
 	const auto forward = [&](size_t i) {
 		const int slot = used[i];
 		torch::Tensor value = slotInputs(slot, obs[static_cast<int64_t>(i)]);
@@ -701,6 +635,7 @@ torch::Tensor RocketForge::RecentPolicyEnsemble::PackedSlotLogits(const torch::T
 		logits[i] = impl->policy.slotModels[slot]->Forward(value);
 	};
 
+	// In a captured graph the slots run at the same time on separate streams; otherwise they run one by one.
 #ifdef RG_CUDA_SUPPORT
 	if (used.size() > 1 && CapturingOn(obs))
 		RunSideBySide(impl->logitStreams, obs.device().index(), used.size(), forward);

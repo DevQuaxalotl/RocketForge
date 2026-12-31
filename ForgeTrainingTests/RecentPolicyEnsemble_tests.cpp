@@ -37,6 +37,9 @@ namespace {
 		return models;
 	}
 
+	torch::Tensor IndependentLogits(RocketForge::NetworkSet& models, const torch::Tensor& obs) {
+		return models.Policy().Forward(models.SharedHead() ? models.SharedHead()->Forward(obs) : obs);
+	}
 }
 
 TEST(RecentPolicyEnsemble, MatchesIndependentPoliciesOnCpu)
@@ -295,23 +298,7 @@ TEST(RecentPolicyEnsemble, CudaGraphEvictsColdVariantsAfterActiveSlotChange)
 #endif
 }
 
-TEST(RecentPolicyEnsemble, SparseDenseLogitsFillUnusedSlotsFromTheFirstSelectedPolicy) {
-	torch::NoGradGuard noGrad;
-	const torch::Device cpu(torch::kCPU);
-	constexpr int features = 5, actions = 8, slots = 4;
-	RocketForge::RecentPolicyEnsemble ensemble(slots, false);
-	for (int slot = 0; slot < slots; ++slot)
-		ensemble.SetSlot(slot, MakePolicy(cpu, features, actions, slot * 0.1f, true));
-
-	const auto rows = torch::randn({7, features});
-	constexpr uint32_t secondAndFourth = 0b1010;
-	const auto logits = ensemble.SlotLogits(rows, secondAndFourth);
-	EXPECT_TRUE(logits[0].equal(logits[1]));
-	EXPECT_TRUE(logits[2].equal(logits[1]));
-	EXPECT_FALSE(logits[3].equal(logits[1]));
-}
-
-TEST(RecentPolicyEnsemble, SlotLogitsRunOnlyTheSetSlotsAndMatchUnderCapture) {
+TEST(RecentPolicyEnsemble, PackedSlotLogitsMatchUnderCapture) {
 #ifndef RG_CUDA_SUPPORT
 	GTEST_SKIP() << "Built without CUDA support";
 #else
@@ -334,16 +321,11 @@ TEST(RecentPolicyEnsemble, SlotLogitsRunOnlyTheSetSlotsAndMatchUnderCapture) {
 		ensemble.SetSlot(slot, models.back());
 	}
 
-	const torch::Tensor obs = torch::randn({rows, obsSize}, device);
 	const uint32_t firstAndLast = 0b101;
-	const torch::Tensor eager = ensemble.SlotLogits(obs, firstAndLast);
-	ASSERT_EQ(eager.sizes(), torch::IntArrayRef({slots, rows, numActions}));
-
-	// The unset middle slot shares the first set slot's logits; each set slot has its own policy's.
-	EXPECT_TRUE(torch::equal(eager[1], eager[0]));
-	EXPECT_FALSE(torch::equal(eager[2], eager[0]));
-	const uint32_t lastOnly = 0b100;
-	EXPECT_TRUE(torch::equal(eager[2], ensemble.SlotLogits(obs, lastOnly)[2]));
+	const int setSlots = 2;
+	const torch::Tensor obs = torch::randn({setSlots, rows, obsSize}, device);
+	const torch::Tensor eager = ensemble.PackedSlotLogits(obs, firstAndLast);
+	ASSERT_EQ(eager.sizes(), torch::IntArrayRef({setSlots, rows, numActions}));
 
 	// Captured, the set slots run on separate streams and must give the same logits.
 	const c10::cuda::CUDAStream stream = c10::cuda::getStreamFromPool();
@@ -351,20 +333,15 @@ TEST(RecentPolicyEnsemble, SlotLogitsRunOnlyTheSetSlotsAndMatchUnderCapture) {
 	at::cuda::CUDAGraph graph;
 	{
 		const c10::cuda::CUDAStreamGuard guard(stream);
-		ensemble.SlotLogits(obs, firstAndLast);
+		ensemble.PackedSlotLogits(obs, firstAndLast);
 		graph.capture_begin();
-		captured = ensemble.SlotLogits(obs, firstAndLast);
+		captured = ensemble.PackedSlotLogits(obs, firstAndLast);
 		graph.capture_end();
 		graph.replay();
 	}
 
 	torch::cuda::synchronize();
 	EXPECT_TRUE(torch::equal(eager.cpu(), captured.cpu()));
-
-	const uint32_t none = 0;
-	const uint32_t pastLastSlot = 0b1000;
-	EXPECT_THROW(ensemble.SlotLogits(obs, none), std::invalid_argument);
-	EXPECT_THROW(ensemble.SlotLogits(obs, pastLastSlot), std::invalid_argument);
 #endif
 }
 
@@ -392,10 +369,9 @@ TEST(RecentPolicyEnsemble, PackedSlotLogitsMatchesIndependentPoliciesForDenseAnd
 		const torch::Tensor packed = ensemble.PackedSlotLogits(packedObs, secondAndFourth);
 		ASSERT_EQ(packed.sizes(), torch::IntArrayRef({2, rows, actions}));
 
-		const torch::Tensor expected1 = ensemble.SlotLogits(packedObs[0], 0b0010)[1];
-		const torch::Tensor expected3 = ensemble.SlotLogits(packedObs[1], 0b1000)[3];
-		EXPECT_TRUE(torch::allclose(packed[0], expected1, 2e-5, 2e-5));
-		EXPECT_TRUE(torch::allclose(packed[1], expected3, 2e-5, 2e-5));
+		const int second = 1, fourth = 3;
+		EXPECT_TRUE(torch::allclose(packed[0], IndependentLogits(models[second], packedObs[0]), 2e-5, 2e-5));
+		EXPECT_TRUE(torch::allclose(packed[1], IndependentLogits(models[fourth], packedObs[1]), 2e-5, 2e-5));
 
 		// Input count mismatch or invalid masks throw.
 		EXPECT_THROW(ensemble.PackedSlotLogits(packedObs, 0b0010), std::invalid_argument);

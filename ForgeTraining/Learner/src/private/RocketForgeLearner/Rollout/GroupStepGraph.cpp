@@ -98,15 +98,20 @@ torch::Tensor RocketForge::SampleRecentOpponentActions(
 	const float noActionFloor = 0;
 	torch::Tensor chosen;
 
+	// Gather the observations as [slot, row, feature], so each policy runs only on the rows it controls.
 	const int64_t activeSlots = opponents.packedRows.size(0);
 	const int64_t rowsPerSlot = opponents.packedRows.size(1);
 	const torch::Tensor flatRows = opponents.packedRows.reshape({-1});
 	const torch::Tensor packedObs = states.index_select(0, flatRows).view({activeSlots, rowsPerSlot, -1});
+
+	// Flatten the slots and rows, so packedPos can index the logits directly.
 	const torch::Tensor packedLogits = opponents.ensemble.PackedSlotLogits(packedObs, opponents.slots);
 	const torch::Tensor flatLogits = packedLogits.reshape({-1, packedLogits.size(-1)});
 
 	// Clamping keeps a cancelled prelaunch in bounds if a subsequent step grew the packed capacity or active slots.
 	const torch::Tensor safePos = opponents.packedPos.clamp(0, flatLogits.size(0) - 1);
+
+	// Put the logits back in row order. Learner rows get an action too, which MergeRecentOpponents ignores.
 	const torch::Tensor ownLogits = flatLogits.index_select(0, safePos);
 	ModelManager::SampleLogitsInto(ownLogits, rowMasks, deterministic, temperature, noActionFloor, chosen, sampleRng);
 	return chosen;
@@ -643,9 +648,8 @@ void RocketForge::GroupStepGraph::RecordStep(const GroupStepInputs& inputs, bool
 	if (opponents) {
 		TORCH_CHECK(
 			opponents->packedRows.is_contiguous() && opponents->hostPackedRows.is_contiguous() &&
-				opponents->packedRows.nbytes() == opponents->hostPackedRows.nbytes() &&
-				opponents->packedPos.is_contiguous() && opponents->hostPackedPos.is_contiguous() &&
-				opponents->packedPos.nbytes() == opponents->hostPackedPos.nbytes(),
+				opponents->packedRows.nbytes() == opponents->hostPackedRows.nbytes() && opponents->packedPos.is_contiguous() &&
+				opponents->hostPackedPos.is_contiguous() && opponents->packedPos.nbytes() == opponents->hostPackedPos.nbytes(),
 			"Mismatched packed opponent buffers"
 		);
 		CopyStepRows(opponents->packedRows, opponents->hostPackedRows, cudaMemcpyHostToDevice, hasCopyKernel);

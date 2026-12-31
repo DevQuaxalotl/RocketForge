@@ -45,7 +45,10 @@ namespace RocketForge {
 		const torch::Tensor& hostPackedPos;
 		const torch::Tensor& packedPos;
 
-		/** One bit per ensemble slot that controls any row this step; per-slot mode runs only these slots, dense mode runs up to the highest set slot. */
+		/**
+		 * One bit per ensemble slot that controls any row this step.
+		 * Per-slot inference runs only these slots; batched inference runs every slot up to the highest.
+		 */
 		uint32_t slots = 0;
 
 		/** Per-slot row capacity baked into the packed tensors and captured graph. */

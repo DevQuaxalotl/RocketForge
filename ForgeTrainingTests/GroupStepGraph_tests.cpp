@@ -350,16 +350,8 @@ TEST(GroupStepGraph, RecapturesWhenAnOpponentGainsOrLosesNormalization) {
 	constexpr int slotCount = 1;
 	constexpr bool perSlot = true;
 	RocketForge::RecentPolicyEnsemble ensemble(slotCount, perSlot);
-	const RocketForge::GroupOpponentInputs opponents{
-		ensemble,
-		rows,
-		hostPackedRows,
-		packedRows,
-		hostPackedPos,
-		packedPos,
-		1,
-		GroupRollout::ROWS
-	};
+	const RocketForge::GroupOpponentInputs
+		opponents{ensemble, rows, hostPackedRows, packedRows, hostPackedPos, packedPos, 1, GroupRollout::ROWS};
 	RocketForge::GroupStepGraph graph;
 	graph.BeginRollout();
 	torch::Tensor previous;
@@ -445,6 +437,7 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 	const torch::Tensor hostPackedPos = torch::full({oppRows}, -1, hostLong);
 	const torch::Tensor packedPos = torch::full({oppRows}, -1, deviceLong);
 
+	// Builds one step's packed table and positions from {row, slot} pairs.
 	auto stageStep = [&](uint32_t slots, int64_t rowsPerSlot, const std::vector<std::pair<int64_t, int>>& assignments) {
 		const int64_t activeSlots = std::popcount(slots);
 		int64_t* packedPtr = hostPackedRowsStorage.data_ptr<int64_t>();
@@ -454,6 +447,7 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 		std::array<int64_t, slotCount> cursors = {};
 
 		for (const auto& [row, slot] : assignments) {
+			// The slot's slice number is how many set slots are below it.
 			const int compact = std::popcount(slots & ((uint32_t{1} << slot) - 1));
 			const int64_t flat = static_cast<int64_t>(compact) * rowsPerSlot + cursors[compact]++;
 			packedPtr[flat] = row;
@@ -476,9 +470,7 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 	graph.BeginRollout();
 
 	// Step 0: sparse slots 0b101, rowsPerSlot=8.
-	const std::vector<std::pair<int64_t, int>> step0Assign = {
-		{0, 0}, {1, 0}, {4, 0}, {5, 0}, {8, 2}, {9, 2}, {12, 2}, {13, 2}
-	};
+	const std::vector<std::pair<int64_t, int>> step0Assign = {{0, 0}, {1, 0}, {4, 0}, {5, 0}, {8, 2}, {9, 2}, {12, 2}, {13, 2}};
 	rollout.Stage(0);
 	const RocketForge::GroupOpponentInputs opp0 = stageStep(0b101, 8, step0Assign);
 	auto inputs0 = rollout.Inputs(0, 1.f);
@@ -501,10 +493,9 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 		EXPECT_EQ(logProbs0[row].item<float>(), 0.f) << "controlled row " << row;
 
 	// Step 1: grow rowsPerSlot (8 -> 12) while keeping the exact same slot mask (0b101) to verify rowsPerSlot is part of the graph key.
-	const bool prelaunchedSameMask = graph.Prelaunch();
-	const std::vector<std::pair<int64_t, int>> step1Assign = {
-		{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}, {9, 2}, {10, 2}
-	};
+	const bool gateAvailable = graph.Prelaunch();
+	const std::vector<std::pair<int64_t, int>> step1Assign =
+		{{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}, {9, 2}, {10, 2}};
 	rollout.Stage(1);
 	const RocketForge::GroupOpponentInputs opp1 = stageStep(0b101, 12, step1Assign);
 	auto inputs1 = rollout.Inputs(1, 1.f);
@@ -513,7 +504,6 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 	ASSERT_TRUE(graph.Prepare(inputs1));
 	graph.Replay();
 	torch::cuda::synchronize();
-	(void)prelaunchedSameMask;
 
 	const torch::Tensor learnerActions1 = rollout.models.Policy().Forward(rollout.states).argmax(-1).cpu();
 	const torch::Tensor slot0Actions1 = slotModels[0].Policy().Forward(rollout.states).argmax(-1).cpu();
@@ -523,11 +513,10 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 		expected1[row] = (slot == 0 ? slot0Actions1 : slot2Actions1)[row];
 	EXPECT_TRUE(rollout.hostActions.equal(expected1));
 
-	// Step 2: prelaunch the 0b101/rowsPerSlot=12 graph if the step gate is available, then expand both activeSlots (0b111) and rowsPerSlot (16).
-	const bool prelaunched = graph.Prelaunch();
-	const std::vector<std::pair<int64_t, int>> step2Assign = {
-		{0, 0}, {1, 0}, {2, 1}, {3, 1}, {4, 1}, {5, 1}, {6, 1}, {7, 1}, {8, 1}, {9, 1}, {10, 1}, {11, 2}, {12, 2}
-	};
+	// Step 2: prelaunch the 0b101/rowsPerSlot=12 graph, then expand both activeSlots (0b111) and rowsPerSlot (16).
+	EXPECT_EQ(graph.Prelaunch(), gateAvailable);
+	const std::vector<std::pair<int64_t, int>> step2Assign =
+		{{0, 0}, {1, 0}, {2, 1}, {3, 1}, {4, 1}, {5, 1}, {6, 1}, {7, 1}, {8, 1}, {9, 1}, {10, 1}, {11, 2}, {12, 2}};
 	rollout.Stage(2);
 	const RocketForge::GroupOpponentInputs opp2 = stageStep(0b111, 16, step2Assign);
 	auto inputs2 = rollout.Inputs(2, 1.f);
@@ -536,7 +525,6 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 	ASSERT_TRUE(graph.Prepare(inputs2));
 	graph.Replay();
 	torch::cuda::synchronize();
-	(void)prelaunched;
 
 	const torch::Tensor learnerActions2 = rollout.models.Policy().Forward(rollout.states).argmax(-1).cpu();
 	const torch::Tensor slot0Actions2 = slotModels[0].Policy().Forward(rollout.states).argmax(-1).cpu();
@@ -546,5 +534,8 @@ TEST(GroupStepGraph, PackedRecentOpponentsMatchSlotPoliciesAndSurviveCapacityGro
 	for (const auto& [row, slot] : step2Assign)
 		expected2[row] = (slot == 0 ? slot0Actions2 : (slot == 1 ? slot1Actions2 : slot2Actions2))[row];
 	EXPECT_TRUE(rollout.hostActions.equal(expected2));
+
+	if (!gateAvailable)
+		GTEST_SKIP() << "The collection step gate is unavailable, so no step was prelaunched";
 }
 #endif
