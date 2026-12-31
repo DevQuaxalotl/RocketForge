@@ -180,8 +180,9 @@ which fails if anything but layout changed.
 ## Reviews
 
 Every code review checks the comments in the changed code against the Comments section of `CodeStandards.md`:
-each comment should explain a non-obvious why, an invariant, or outside context,
+each comment should explain a non-obvious why, an invariant, or outside context, or summarize logic that takes time to parse,
 and be written for the code as it will be read later, not for the change that added it.
+Also look for complicated logic that has no comment (CMT-7).
 When a review is handed to subagents, make this check part of their instructions.
 
 A change to `ForgeGUI` (widgets, layouts, dialogs, `theme.qss`) also needs a visual check.

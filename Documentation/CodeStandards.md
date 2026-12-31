@@ -65,6 +65,7 @@ Reviews cite rules by key, so "SPACE-2" points the author at the exact rule.
 | CMT-4 | Write for the code as it will be read later, not for the change that added it. |
 | CMT-5 | Break multi-line text at sentence or clause boundaries, not at a fixed width. |
 | CMT-6 | In a long function that drives a core loop, a short comment marks each core step, even where the call explains itself. |
+| CMT-7 | Give each group of logic that takes time to parse a short comment saying what it does or why. |
 | HDR-1 | Headers use `/** */` above what they describe, never inline after it. |
 | HDR-2 | One-line `/** */` when it fits; otherwise the multi-line `/** * ... */` form; close with `*/`, never `**/`. |
 | HDR-3 | Give each public function a contract comment unless its name and types say everything a caller needs. |
@@ -579,6 +580,13 @@ Aim for fewer, sharper comments: not none, and not one per line.
   even where the call already says what it does.
   The comments let a reader see the loop's steps at a glance, apart from the preparation and bookkeeping around them.
   Where side logic buries the steps, move it into a named helper first.
+- **CMT-7. Summarize logic that takes time to parse.**
+  Put a short comment, usually one line, above a group of lines that a beginner or intermediate C++ programmer would have to work through,
+  even if a careful reader could get the meaning from the code.
+  Typical cases are bit operations, index and rounding arithmetic, tensor reshaping, and conditions that combine several checks.
+  Say what the group achieves or why it's there, not how the C++ features in it work.
+  For code that fills a table or computes indices, a small worked example often says more than a description.
+  Lines that already read plainly still get no comment (CMT-1).
 
 ```cpp
 // Avoid — narrates the obvious; the loop already reads this way
@@ -617,6 +625,19 @@ value = std::clamp(value, -maxReward, maxReward);
 
 // Good — describes what this code does at its own altitude; no comment needed if the name says it.
 value = std::clamp(value, -maxReward, maxReward);
+```
+
+```cpp
+// Avoid — CMT-7: no comment, so the reader has to decode the bit operations
+const int64_t slice = std::popcount(usedSlots & ((uint32_t{1} << slot) - 1));
+
+// Avoid — teaches the C++ instead of saying what the line is for
+// (1 << slot) - 1 has a 1 in every bit below slot, so the & keeps only the lower used slots, and popcount counts them.
+const int64_t slice = std::popcount(usedSlots & ((uint32_t{1} << slot) - 1));
+
+// Good — one line says what the result means
+// The slot's slice number is how many used slots are below it.
+const int64_t slice = std::popcount(usedSlots & ((uint32_t{1} << slot) - 1));
 ```
 
 ### Line breaks in multi-line text
