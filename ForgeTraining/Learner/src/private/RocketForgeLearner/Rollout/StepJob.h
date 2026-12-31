@@ -265,6 +265,10 @@ namespace RocketForge {
 		/** Each group's opponent rows and packed staging buffers, made on first use; their addresses are captured. */
 		struct GroupOpponentBuffers {
 			torch::Tensor rows, hostPackedRowsStorage, packedRowsStorage, hostPackedPos, packedPos;
+
+			/** The same rows on the host, and the recent slot that controls each this step. */
+			std::vector<int64_t> hostRows, recentOwners;
+
 			int64_t maxControlledRows = 0;
 			int64_t controlledRows = 0;
 			uint32_t lastRecentSlots = 0;

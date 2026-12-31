@@ -80,14 +80,6 @@ namespace RocketForge {
 			bool useCudaGraph = false);
 
 		/**
-		 * Returns the [slot, row, action] policy logits of obs, which is [row, feature], for each slot whose bit is set in slots.
-		 * Every other slot shares the first set slot's logits, so a caller reads only rows that a set slot controls.
-		 * Under CUDA graph capture the set slots of a per-slot ensemble run side by side on separate streams.
-		 * Throws when slots names no slot, a slot past the last, or an empty slot.
-		 */
-		torch::Tensor SlotLogits(const torch::Tensor& obs, uint32_t slots);
-
-		/**
 		 * Returns the [activeSlot, row, action] policy logits of obs, which is [activeSlot, row, feature],
 		 * running each slot whose bit is set in slots only on its own slice of obs in ascending slot bit order.
 		 * Under CUDA graph capture the set slots of a per-slot ensemble run side by side on separate streams.

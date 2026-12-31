@@ -77,6 +77,7 @@ add_executable(ForgeTrainingTests
     LearnerRunningStats_tests.cpp
     RecentOpponentScheduler_tests.cpp
     RecentOpponentPfsp_tests.cpp
+    RecentRowPacking_tests.cpp
     FocusArenas_tests.cpp
     OpponentArenaRoles_tests.cpp
     FixedStepCollection_tests.cpp
