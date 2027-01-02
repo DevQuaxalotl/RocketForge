@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -42,4 +43,3 @@ namespace RocketForge {
 		virtual bool Send(const Report& report) = 0;
 	};
 }
- 
