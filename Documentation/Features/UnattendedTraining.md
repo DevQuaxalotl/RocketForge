@@ -42,7 +42,7 @@ The GUI stays open when its training ends, so that shows up as a `stalled` event
 
 ## Rules
 
-A rule names a metric as the console prints it, a comparison (`<`, `<=`, `>` or `>=`), a limit,
+A rule names a metric as the console prints it, a comparison (`<`, `<=`, `>`, or `>=`), a limit,
 and for how many iterations in a row it must hold, 10 if you leave it out:
 
 ```text
@@ -65,7 +65,7 @@ The save interval is part of a segment's [setup snapshot](../Concepts/ModelVersi
 so decide on it before a long run rather than partway through.
 
 The first restart comes after 30 seconds, and each further one within 6 hours waits twice as long, up to 10 minutes.
-Once the run has saved, a restart leaves out `--new`, `--from-stage` and `--keep-run-id`, which would start another segment.
+After the run has saved, a restart leaves out `--new`, `--from-stage`, and `--keep-run-id`, which start another segment.
 
 The supervisor gives up when a restart can't help:
 
@@ -73,7 +73,7 @@ The supervisor gives up when a restart can't help:
 - it crashes three times in a row without a save;
 - it has restarted `--max-restarts` times, 5 by default, within 6 hours.
 
-A run that hangs isn't restarted unless you pass `--restart-on-stall`, because ending it loses what it hasn't saved.
+A run that stops responding isn't restarted unless you pass `--restart-on-stall`, because ending it loses what it hasn't saved.
 
 ## Events
 

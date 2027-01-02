@@ -72,8 +72,8 @@ The auxiliary phase relies on two ideas:
 
 - An auxiliary critic trains on the policy network's hidden features,
   so the policy's representation learns value-relevant information.
-- A *policy clone loss* keeps the current policy distribution close to the distribution from just before the auxiliary phase.
-  The representation can improve, while the actual action policy is less likely to drift.
+- A *policy clone loss* keeps the current policy distribution close to the distribution from immediately before the auxiliary phase.
+  The representation can improve, although the actual action policy is less likely to drift.
 
 ## Training process
 
@@ -153,7 +153,7 @@ The auxiliary phase relies on two ideas:
 ## Hyperparameters
 
 To train with PPG, set the `Training / Algorithm` override to `PPG`, or call `learnerConfig.UsePPG()` in the stage.
-The settings below are fields of `learnerConfig.PPG()`.
+The following settings are fields of `learnerConfig.PPG()`.
 
 | Setting | Effect |
 |---|---|

@@ -6,7 +6,7 @@ The parity probe checks whether two independently built policy runtimes make the
 game state -> observation -> action mask -> network logits -> action ID -> parser action plan
 ```
 
-The result also echoes applied-action context supplied by the fixture or previous state. The probe does not advance physics or claim that this contextual action was scheduled by its parser.
+The result also echoes applied-action context supplied by the fixture or previous state. The probe doesn't advance physics or claim that this contextual action was scheduled by its parser.
 
 This directory is intentionally generic. The tracked files contain the interchange protocol, RocketForge runner, comparator, schemas, synthetic examples, and privacy check. Machine-local adapters, source mappings, checkpoints, captures, results, and build products belong in ignored directories and must not be committed.
 
@@ -40,17 +40,17 @@ Pass `--device cuda` to run the same fixture through a CUDA-loaded policy. This 
 useful for checking that a converted or portable model preserves action choices
 and acceptable logit tolerances across CPU and GPU inference.
 
-The synthetic fixture demonstrates the protocol; it is not expected to match every agent's observation or action dimensions. Real fixtures and their results should stay under ignored local or result directories.
+The synthetic fixture demonstrates the protocol; it isn't expected to match every agent's observation or action dimensions. Real fixtures and their results must stay under ignored local or result directories.
 
 `--setup` applies a saved public `agent_setup` before runtime construction. `--adapter` selects an optionally compiled frame adapter. Use `--list-adapters` to show the adapters in the current executable.
 
 ## Build an independent reference
 
-An independent reference executable should consume `rocketforge.parity.fixture.v1` and emit one `rocketforge.parity.result.v1` JSON object per frame. Build old and current runtime implementations as separate processes when their dependencies or symbols conflict. They only need to agree on the JSON protocol.
+An independent reference executable must consume `rocketforge.parity.fixture.v1` and emit one `rocketforge.parity.result.v1` JSON object per frame. Build old and current runtime implementations as separate processes when their dependencies or symbols conflict. They only need to agree on the JSON protocol.
 
-The public [AdapterRegistry.h](include/RocketForge/ParityProbe/AdapterRegistry.h) provides hooks for state that a current RocketForge `GameState` cannot represent directly. Put machine-local adapter translation units directly in `local/`; the parity target discovers `local/*.cpp` at configure time. Reference projects and their dependency-specific build files can live below `local/` as well, but are deliberately not part of the public CMake graph.
+The public [AdapterRegistry.h](include/RocketForge/ParityProbe/AdapterRegistry.h) provides hooks for state that a current RocketForge `GameState` can't represent directly. Put machine-local adapter translation units directly in `local/`; the parity target discovers `local/*.cpp` at configure time. Reference projects and their dependency-specific build files can go in `local/` as well, but they're deliberately not part of the public CMake graph.
 
-Do not edit a canonical state to compensate for a suspected compatibility bug. For example, fixtures store boost pads and timers in normal, non-inverted physical order. Any legacy inversion belongs in the runtime being tested so a mismatch remains observable.
+Don't edit a canonical state to compensate for a suspected compatibility bug. For example, fixtures store boost pads and timers in normal, non-inverted physical order. Any legacy inversion belongs in the runtime being tested so a mismatch remains observable.
 
 ## Fixture protocol
 
@@ -113,7 +113,7 @@ For normal CPU FP32 comparisons, the defaults are:
 
 Before comparing the streams, the tool requires at least one record per input, verifies required fields and internal action/timing invariants, checks every declared vector size, and recomputes every float32 and action-mask hash from its accompanying values. An empty stream, stale hash, forged hash, or fixture-completeness failure is an input-integrity error, even if both streams contain the same bad evidence or the numeric values would pass tolerance. Input-integrity and parse errors exit with status `2`; they are never reported as policy mismatches.
 
-After both streams pass integrity validation, a hash difference between them is a warning unless `--strict-hashes` is supplied. `--strict-hashes` therefore asks whether two valid vectors are bitwise identical; it does not make invalid evidence acceptable. Missing measurements fail by default, while `--allow-missing` downgrades them to warnings for an intentionally partial reference implementation.
+After both streams pass integrity validation, a hash difference between them is a warning unless `--strict-hashes` is supplied. `--strict-hashes` therefore asks whether two valid vectors are bitwise identical; it doesn't make invalid evidence acceptable. Missing measurements fail by default, while `--allow-missing` downgrades them to warnings for an intentionally partial reference implementation.
 
 Write a machine-readable report into the ignored results directory with:
 
@@ -135,7 +135,7 @@ Before staging or pushing parity-tool changes, run:
 python tools/rlbot/parity_probe/check_public_surface.py
 ```
 
-The check uses `git ls-files` to reject tracked local directories, local manifests, model or binary artifacts, oversized files, non-UTF-8 data, and machine-specific absolute paths. Local-directory matching is case-insensitive. It also scans unstaged files in the public portion of this directory, while intentionally skipping ignored local work. This matters because an ignore rule does not protect a file that was force-added or tracked previously.
+The check uses `git ls-files` to reject tracked local directories, local manifests, model or binary artifacts, oversized files, non-UTF-8 data, and machine-specific absolute paths. Local-directory matching is case-insensitive. It also scans unstaged files in the public portion of this directory, while intentionally skipping ignored local work. This matters because an ignore rule doesn't protect a file that was force-added or tracked previously.
 
 The following directories are ignored by this tool's own `.gitignore`:
 
@@ -145,7 +145,7 @@ results/  probe output and comparison reports
 work/     generated fixtures and temporary build inputs
 ```
 
-If the privacy check reports a local file as tracked, remove it from the Git index before continuing. Do not weaken the check to accommodate machine-specific data in the public tree.
+If the privacy check reports a local file as tracked, remove it from the Git index before continuing. Don't weaken the check to accommodate machine-specific data in the public tree.
 
 ## Tests
 
@@ -161,4 +161,4 @@ The tests cover exact and tolerant comparisons, non-finite JSON rejection, size 
 
 Exact observations, masks, action IDs, and parsed controls provide strong evidence that the policy runtime was reproduced correctly for the tested state corpus. Matching raw logits adds evidence that model architecture, parameters, activations, and preprocessing agree.
 
-It does not prove that two full games remain frame-identical. Different physics engines, packet timing, tick scheduling, or floating-point execution can cause trajectories to diverge even when individual decisions match. Use asymmetric states, multiple teams and team sizes, aerial and grounded frames, unique boost timers, repeated sequence frames, and multiple observation RNG seeds to make the corpus representative.
+It doesn't prove that two full games remain frame-identical. Different physics engines, packet timing, tick scheduling, or floating-point execution can cause trajectories to diverge even when individual decisions match. Use asymmetric states, multiple teams and team sizes, aerial and grounded frames, unique boost timers, repeated sequence frames, and multiple observation RNG seeds to make the corpus representative.

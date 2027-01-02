@@ -25,17 +25,18 @@ The code is divided as follows:
 
 `Arena` reaches an engine only through the registry and `ArenaBackend`.
 v2 and v3 are added to the registry in `Engine.cpp` itself,
-because a registration that nothing refers to would be dropped when the `RocketForgeSim` static library is linked.
+because a registration that nothing refers to is dropped when the `RocketForgeSim` static library is linked.
 An added engine's objects are linked into each executable directly, through the `SimEngines` target that `Agents` links,
 so its registration runs.
 See [Custom simulators](../Features/CustomSimulators.md).
 
-Engine ids are the saved engine versions.
-2 and 3 have names in `EngineId`; an added engine's id is 100 or more and has none.
-An id in that range that no engine in the program has fails as an unavailable engine, with the fix in its message.
+Engine IDs are the saved engine versions.
+2 and 3 have names in `EngineId`; an added engine's ID is 100 or more and has none.
+An ID in that range that no engine in the program has fails as an unavailable engine, with the fix in its message.
 
-For an exact in-memory copy of v3's physics and RNG state, use the bindings' `rsf_arena_clone` function;
-setting a state is a teleport and doesn't restore solver caches.
+For an exact in-memory copy of a v3 arena, including its physics and RNG state, call `Arena::Clone`,
+which uses the bindings' `rsf_arena_clone` function.
+Setting a state is a teleport, and doesn't restore solver caches.
 
 Minimal RLBot source exports bundle the simulator sources,
 so exported prediction uses the same engine as the exported agent.
@@ -84,7 +85,7 @@ so an unrelated setting can't replay an old focus or speed command.
 
 The validation assets contain Soccar and Dropshot geometry.
 Rust tests also exercise Heatseeker and Snowday state on the Soccar geometry, and Dropshot tiles on their own.
-`DropshotConformance` checks Dropshot's tiles, scoring and kickoff launch on both engines; Hoops gameplay isn't validated.
+`DropshotConformance` checks Dropshot's tiles, scoring, and kickoff launch on both engines; Hoops gameplay isn't validated.
 `GameModeMatches` checks Heatseeker's and Snowday's kickoffs and goals on both engines.
 Tests compare the bindings with native public v3 behavior,
 and check RocketForge's episode and reset behavior separately.

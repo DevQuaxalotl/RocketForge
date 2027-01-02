@@ -40,13 +40,13 @@ See [Custom simulators](../../Documentation/Features/CustomSimulators.md#train-o
 ## What the adapter does
 
 - **Soccar at 120 ticks a second, with the standard boost pads.**
-  That is what catSim simulates; other modes, tick rates and custom pads are refused with the reason.
+  That is what catSim simulates; other modes, tick rates, and custom pads are refused with the reason.
 - **Stock car bodies only.**
-  catSim reads each body from the game data, so a car must be the Octane, Dominus, Plank, Breakout, Hybrid, Merc or Psyclops preset.
+  catSim reads each body from the game data, so a car must be the Octane, Dominus, Plank, Breakout, Hybrid, Merc, or Psyclops preset.
 - **At most five cars a team**, the number of kickoff spots.
   The engine tests add up to three cars and the training test is 1v1; 3v3 was stepped by hand with random controls.
 - **Add every car before setting a state.**
-  catSim builds its world once its cars are known, so adding a car rebuilds the arena at a kickoff.
+  catSim builds its world when its cars are known, so adding a car rebuilds the arena at a kickoff.
 - **Kickoffs** use catSim's own kickoff spots, picked from the seed.
 - **After a goal** catSim takes the ball away.
   The adapter reports the ball where it crossed the line until the ball is set or a kickoff starts; the cars keep driving.
@@ -60,12 +60,12 @@ See [Custom simulators](../../Documentation/Features/CustomSimulators.md#train-o
   `supersonicTime` reads 0, and `airTime` is counted by the adapter.
   `hasJumped` also reads true after a dodge made without a first jump.
 - **Goal replay** is refused, because the adapter doesn't declare that setting a car's state restores it exactly.
-- **A fault inside catSim** during a step ends the program with catSim's message, since a Rust panic can't cross into C++.
+- **A fault inside catSim** during a step ends the program with catSim's message, because a Rust panic can't cross into C++.
 
-## Building beside RocketSim v3
+## Build beside RocketSim v3
 
 RocketSim v3's bindings and this adapter's are two Rust static libraries linked into the same programs.
-They link together only while both are built by the same Rust toolchain and this one is built without link-time optimisation,
+They link together only while both are built by the same Rust toolchain and this one is built without link-time optimization,
 which `bindings/Cargo.toml.in` and `bindings/rust-toolchain.toml` set.
 Change either and the link fails with duplicate symbols from Rust's standard library.
 `bindings/rust-toolchain.toml` carries the same pin as `ForgeTraining/RLGym/RocketSimV3/bindings/rust-toolchain.toml`, so change the two together.
@@ -84,6 +84,6 @@ Mount your data into the container and set `CATSIM_DATA` to the mounted folder.
 catSim 0.1.3, commit `e28fcd03fece`, on Windows with MSVC and Rust 1.99.0.
 RocketForge's engine tests (`AddedEngines/SimConformance.*/Engine101`) and a short training run (`Engines/AddedEngineTraining.*/Engine101`)
 run on it whenever the engine and its game data are in the build; without the data they report as skipped.
-The adapter reaches into catSim's internals more than its Python API does, so a newer catSim may not compile against it;
-if the build breaks, check out the commit above.
+The adapter reaches into catSim's internals more than its Python API does, so a newer catSim might not compile against it;
+if the build breaks, check out the commit named at the start of this section.
 The Linux build hasn't been tried.

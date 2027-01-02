@@ -15,9 +15,9 @@ Reviews cite rules by key, so "SPACE-2" points the author at the exact rule.
 | **Design** | [Design](#design) |
 | DESIGN-1 | One job, one place: extend the code that already does a job instead of adding a second path. |
 | DESIGN-2 | A feature hides inside its own object; the rest of the code knows it through an interface, not branches on its flag. |
-| DESIGN-3 | Owners do their own work: a component updates, saves and computes losses for its own state; callers ask, they don't reach in. |
+| DESIGN-3 | Owners do their own work: a component updates, saves, and computes losses for its own state; callers ask, they don't reach in. |
 | DESIGN-4 | Separate owning state from deciding when work runs; write the concrete class first and extract an interface at the second implementation. |
-| DESIGN-5 | Choose behaviour by settings and declared needs, not type checks; validate settings early and fail with the reason. |
+| DESIGN-5 | Choose behavior by settings and declared needs, not type checks; validate settings early and fail with the reason. |
 | DESIGN-6 | Settings belong to their owner; an optional feature's settings are an optional member, unset until the owner resolves them. |
 | DESIGN-7 | Saving and loading go through the storage services; anything stored by type name uses `RLGC::StableTypeName`. |
 | DESIGN-8 | Old save formats are handled at the edge: a format change adds a save-converter step and raises the dev revision, and readers read only the current format. |
@@ -26,18 +26,18 @@ Reviews cite rules by key, so "SPACE-2" points the author at the exact rule.
 | DESIGN-11 | Leave room for a likely extension; don't build for a feature that hasn't arrived. |
 | DESIGN-12 | Remove an option that adds logic in many places and is rarely used, unless keeping it is cheap or users experiment with it. |
 | DESIGN-13 | Adopt clear speed-ups without proof; measure first only a large speed-only change whose gain is unclear. |
-| DESIGN-14 | Nothing changes training behaviour silently: a change to defaults or results is on purpose and documented. |
-| DESIGN-15 | A change that breaks bots keeps the old behaviour as a `V1` class where it can, and tells only the bots that use what changed. |
+| DESIGN-14 | Nothing changes training behavior silently: a change to defaults or results is on purpose and documented. |
+| DESIGN-15 | A change that breaks bots keeps the old behavior as a `V1` class where it can, and tells only the bots that use what changed. |
 | **Naming** | [Naming conventions](#naming-conventions) |
-| NAME-1 | Classes, structs, methods and free functions use PascalCase. |
+| NAME-1 | Classes, structs, methods, and free functions use PascalCase. |
 | NAME-2 | Variables use camelCase, with descriptive names; short math names only with notation commented at first use. |
-| NAME-3 | Private and cached members start with `_`; Qt classes may use `m_`, one prefix per class. |
+| NAME-3 | Private and cached members start with `_`; Qt classes can use `m_`, one prefix per class. |
 | NAME-4 | Constants inside namespaces use UPPER_SNAKE_CASE. |
 | NAME-5 | Registered agent and stage names are kebab-case string literals. |
 | **Namespaces** | [Namespaces](#namespaces) |
 | NS-1 | No `using namespace` in headers. |
 | NS-2 | In `.cpp` files, use `using namespace` for common namespaces; keep a prefix only where it tells the reader something. |
-| NS-3 | Keep `std::` on generic names such as `move`, `min`, `max`, `abs`, `sqrt` and `swap`. |
+| NS-3 | Keep `std::` on generic names such as `move`, `min`, `max`, `abs`, `sqrt`, and `swap`. |
 | NS-4 | Qualify a definition of a symbol declared in another namespace. |
 | **Files** | [File and folder organization](#file-and-folder-organization) |
 | FILE-1 | Name a header after its primary class; group files by responsibility. |
@@ -56,7 +56,7 @@ Reviews cite rules by key, so "SPACE-2" points the author at the exact rule.
 | **Types** | [Type declarations with `auto`](#type-declarations-with-auto) |
 | AUTO-1 | Spell out short, obvious types; use `auto` only for long or hard-to-read types. |
 | **Errors** | [Error handling and logging](#error-handling-and-logging) |
-| ERR-1 | Use `RG_LOG`, `RG_ERR_CLOSE`, `RG_ASSERT` and `RG_REWARD_LOG`, not custom error paths. |
+| ERR-1 | Use `RG_LOG`, `RG_ERR_CLOSE`, `RG_ASSERT`, and `RG_REWARD_LOG`, not custom error paths. |
 | ERR-2 | `RG_ERR_CLOSE` only for unrecoverable states; `RG_ASSERT` for internal checks. |
 | **Comments** | [Comments and documentation](#comments-and-documentation) |
 | CMT-1 | Comment only the non-obvious: a why, an invariant, or outside context. |
@@ -68,23 +68,23 @@ Reviews cite rules by key, so "SPACE-2" points the author at the exact rule.
 | HDR-1 | Headers use `/** */` above what they describe, never inline after it. |
 | HDR-2 | One-line `/** */` when it fits; otherwise the multi-line `/** * ... */` form; close with `*/`, never `**/`. |
 | HDR-3 | Give each public function a contract comment unless its name and types say everything a caller needs. |
-| HDR-4 | Section separators may group members in a large header; `// NOTE:` marks invariants and warnings. |
+| HDR-4 | Section separators can group members in a large header; `// NOTE:` marks invariants and warnings. |
 | SRC-1 | `.cpp` files use `//` comments; section headers are fine in long functions. |
 | SRC-2 | A port of Python code links to the original. |
 | **Layout** | [Logic](#logic) |
 | SPACE-1 | Blank lines separate different steps of logic; lines doing the same job stay together, however many there are. |
 | SPACE-2 | A blank line above a comment that introduces a block; a comment never touches the statement above it. |
 | SPACE-3 | A blank line between a setup group and the logic that uses it. |
-| SPACE-4 | A blank line before and after a multi-line `if`, `for`, `while`, `switch` or `try` block among other statements. |
+| SPACE-4 | A blank line before and after a multi-line `if`, `for`, `while`, `switch`, or `try` block among other statements. |
 | SPACE-5 | A blank line before a `return` that concludes a computation. |
 | SPACE-6 | A blank line between function definitions. |
-| SPACE-7 | In a class body, a declaration over several lines has a blank line above and below it; single-line declarations without comments may sit together. |
+| SPACE-7 | In a class body, a declaration over several lines has a blank line above and below it; single-line declarations without comments can sit together. |
 | SPACE-8 | A blank line between class members that each carry a comment. |
 | SPACE-9 | One blank line is the unit; never two in a row. |
-| SPACE-10 | GUI setup separates construction, configuration, layout and signal wiring. |
-| STMT-1 | One statement per line; the statement under an `if`, `for` or `while` goes on the next line. |
+| SPACE-10 | GUI setup separates construction, configuration, layout, and signal wiring. |
+| STMT-1 | One statement per line; the statement under an `if`, `for`, or `while` goes on the next line. |
 | STMT-2 | One-line function bodies only for single-statement members defined in their class. |
-| LEN-1 | Lines may be up to 140 columns; a statement that fits stays on one line. |
+| LEN-1 | Lines can be up to 140 columns; a statement that fits stays on one line. |
 | **Tests** | [Tests](#tests) |
 | TEST-1 | Name tests `TEST(<Unit>, <Behavior>)`. |
 | TEST-2 | Skip only for a missing environment or an opt-in run, with the `ROCKETFORGE_REQUIRE_*` macros. |
@@ -117,7 +117,7 @@ A base interface stays unaware of the features built on it; the feature lives in
 Example: the decomposed critic is one `Critic` implementation; the advantage stage and the update ask the critic for its streams and loss instead of checking for it.
 
 **DESIGN-3. Owners do their own work; callers delegate.**
-When a component's state needs updating, saving or turning into a loss, the component does it.
+When a component's state needs updating, saving, or turning into a loss, the component does it.
 A model applies its own input statistics, a critic builds its own targets and loss, and a model declares the role of each of its parameters for optimizer selection.
 
 **DESIGN-4. Separate owning from driving.**
@@ -126,8 +126,8 @@ The network set owns the networks, the critic owns targets and loss, and the alg
 An add-on that rides on an algorithm's update is a component the algorithm asks for a loss term or a hook, not an algorithm of its own.
 Write the concrete class first; extract a virtual interface when a second implementation arrives.
 
-**DESIGN-5. Choose behaviour by settings and declared needs, not type checks.**
-A code path is picked by a setting, which a component may set automatically, not by testing what kind of component it is.
+**DESIGN-5. Choose behavior by settings and declared needs, not type checks.**
+A code path is picked by a setting, which a component can set automatically, not by testing what kind of component it is.
 Components state what they require and fail clearly when it's missing.
 Validate the effective settings before work starts, with the same checks the code that builds the objects uses,
 and keep hardware capability checks with device selection.
@@ -139,13 +139,13 @@ A setting whose default depends on another choice stays unset until its owner re
 Settings serialize through `RocketForge::JsonArchive`, one `Serialize` per type.
 
 **DESIGN-7. Storage is a core service.**
-Saving, loading and compatibility records go through the shared storage code; a library builds its small stores on it.
+Saving, loading, and compatibility records go through the shared storage code; a library builds its small stores on it.
 Anything stored or compared by type name uses `RLGC::StableTypeName`, never a raw `typeid` name, so it matches on Windows and Linux.
 
 **DESIGN-8. Old save formats are handled at the edge.**
 A change to a saved format adds a step to the save converter (`ForgeTraining/src/SaveConverter/`, run by ForgeGUI and `ForgeConsoleTrainer upgrade-saves`) and raises the format's dev revision in `SaveFormat.h`;
 readers then read only the current format, with no fallback branches for old ones.
-Raise it only when a build would misread an older save, since every development folder then needs converting again.
+Raise it only when a build would misread an older save, because every development folder then needs converting again.
 
 The format number counts public releases.
 The first release's saves are format 1, and the second's are format 2.
@@ -153,7 +153,7 @@ While the next format is in development, its saves are marked `3-dev.N`.
 To release a format, drop its `devRevision`, convert the tracked public bots, and run `python tools/build/check_release.py`, which fails while the format is still a dev one.
 Development folders then need `upgrade-saves` once more, which only marks them as released.
 The first change after a release starts the next format at `.devRevision = 1`.
-Steps that only development saves needed can be deleted once no such folder is left.
+Steps that only development saves needed can be deleted after no such folder is left.
 
 Settings files are the exception: they travel outside any Models folder, so they migrate as they are read.
 
@@ -171,7 +171,7 @@ Don't strain to make something graph-safe where that is hard; a feature that can
 CPU and GPU use the same data layout, and the device split sits at one boundary rather than in branches through every function.
 
 **DESIGN-11. Leave room; don't build ahead.**
-Shape code so a likely extension is easy later, without implementing it now.
+Shape code so a likely extension is straightforward later, without implementing it now.
 A planned feature gets its place in the code when it arrives.
 
 **DESIGN-12. Simpler beats rarely used, but keep what people experiment with.**
@@ -183,19 +183,19 @@ Clear speed-ups go in without a benchmark.
 A large restructure made only for speed, whose gain isn't clear, is measured first:
 one change at a time, on the same machine, against a trained policy rather than a fresh one.
 
-**DESIGN-14. No silent changes to training behaviour.**
+**DESIGN-14. No silent changes to training behavior.**
 Moving or cleaning up code must not change how a bot learns.
-When a change alters defaults, results or saved names on purpose, say so in the change,
+When a change alters defaults, results, or saved names on purpose, say so in the change,
 update the docs that describe it, and check it with an exact comparison (the golden tests) where one exists.
-Reward, stage and agent names feed each segment's setup hash, so renaming one is such a change.
+Reward, stage, and agent names feed each segment's setup hash, so renaming one is such a change.
 
 **DESIGN-15. A breaking change tells the bots it reaches.**
 Bots live in their own repositories, so their authors don't see RocketForge's changes.
 From the second public release on, a change to something released that bots use comes with a message on the thing that changed, so a bot that doesn't use it hears nothing:
 
-- **Changed behaviour:** the new version keeps the name, and the old one stays as a class of its own that ends in its version, such as `DefaultActionV1`.
-  A bot that would move to the new behaviour gets a message, in the build or in the training log, that names the old class.
-  [Behaviour versions](Concepts/BehaviorVersions.md) keep existing models on what they trained with.
+- **Changed behavior:** the new version keeps the name, and the old one stays as a class of its own that ends in its version, such as `DefaultActionV1`.
+  A bot that would move to the new behavior gets a message, in the build or in the training log, that names the old class.
+  [Behavior versions](Concepts/BehaviorVersions.md) keep existing models on what they trained with.
 - **Renamed code:** the old name stays for one release as a `[[deprecated("...")]]` alias that names the new one.
 - **Removed code:** where the language allows it, using it stops the build with a message that says what to use instead.
 
@@ -690,7 +690,7 @@ Close every block comment with `*/`, never `**/`.
 ```
 
 **HDR-3.** Give each public function a contract comment unless its name and types already say everything a caller needs:
-what it requires, what it returns in edge cases, what it throws, and when it may be called.
+what it requires, what it returns in edge cases, what it throws, and when it can be called.
 Skip plain accessors, constructors that only store their arguments, and overrides of a documented base method.
 A comment that restates the name ("Returns the device.") is noise.
 
@@ -781,7 +781,7 @@ Never let a comment touch the previous statement.
 **SPACE-3.** Put a blank line between a setup group and the logic that consumes it,
 for example after a run of variable declarations, before the loop or branch that uses them.
 
-**SPACE-4.** Put one blank line before and one after a multi-line `if`, `for`, `while`, `switch` or `try` block that sits among other statements.
+**SPACE-4.** Put one blank line before and one after a multi-line `if`, `for`, `while`, `switch`, or `try` block that sits among other statements.
 No blank line is needed right after an opening `{`, right before a closing `}`, or between `}` and `else`.
 
 **SPACE-5.** Put a blank line before a `return` that caps off a computation.
@@ -790,7 +790,7 @@ No blank line is needed right after an opening `{`, right before a closing `}`, 
 Stacked definitions with no space between them read as one long block.
 
 **SPACE-7.** In a class body, a declaration that spans several lines has a blank line above it and below it.
-Single-line declarations without comments may sit next to each other.
+Single-line declarations without comments can sit next to each other.
 
 ```cpp
 // Avoid — the wrapped declarations run into their neighbours
@@ -815,7 +815,7 @@ RocketForge::ValueHeadsLoadResult LoadStats(const nlohmann::json& stats);
 ```
 
 **SPACE-8.** In a class body, leave a blank line between members that each carry their own comment,
-and between a member function with a multi-line body and its neighbours.
+and between a member function with a multi-line body and its neighbors.
 
 **SPACE-9.** One blank line is the unit of separation; never use two in a row.
 
@@ -879,7 +879,7 @@ entry.createdSegmentId = RocketForge::MakeSegmentVersionId(assigned.major, assig
 ### Statements
 
 **STMT-1.** Keep one statement per line.
-The statement controlled by an `if`, `for` or `while` goes on the next line, even when it's short.
+The statement controlled by an `if`, `for`, or `while` goes on the next line, even when it's short.
 Never put two statements on one line.
 
 **STMT-2.** A function body goes on its own lines.
@@ -960,7 +960,7 @@ lists the spacing problems clang-format leaves, and checks that a layout pass ch
 It requires clang-format 16 or later; the copy bundled with Visual Studio 2022 qualifies.
 
 **FMT-1.** Format only code that you're writing or changing.
-Use "format selection", `git clang-format` or `format_changed.py`, never "format document" on an existing file.
+Use "format selection", `git clang-format`, or `format_changed.py`, never "format document" on an existing file.
 Much of the existing code predates the config,
 so formatting a whole file produces a large unrelated diff
 and strips hand-written alignment that the standards allow.
@@ -1038,5 +1038,5 @@ Use `GLOB_RECURSE` to pick up all sources under `src/`.
 | `forge-console-linux` | Console trainer only (Linux and Docker). |
 | `forge-gui-linux` | Console trainer, tests, and ForgeGUI (Linux, with Qt 6). |
 
-Pick targets through the build presets (`build-console`, `build-gui`, `build-tests`, and so on) instead of adding a configure preset:
+Pick targets through the build presets (such as `build-console`, `build-gui`, and `build-tests`) instead of adding a configure preset:
 each configure preset is a separate build tree that compiles ForgeTraining from scratch.

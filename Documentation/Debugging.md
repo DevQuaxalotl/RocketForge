@@ -1,13 +1,13 @@
 # Debug and inspect your bot
 
 Training numbers tell you that a bot is learning, but not *what* it's learning.
-RocketForge has tools for seeing what your bot actually does, and why:
+RocketForge has tools for seeing what your bot does, and why:
 
 | Tool | Where | Use it to |
 |---|---|---|
 | [Debug render](#watch-your-bot-play) | GUI **Debug** tab, or `ForgeConsoleTrainer debug` | Watch a checkpoint play in the RocketSimVis viewer, in any situation your stage can set up. |
 | [Reward Debugger](#check-your-rewards-live) | GUI **Debug** tab, with **Show Rewards** on | See each reward and the critic's value estimate change live while the bot plays. |
-| [Impact Analysis](#find-out-which-rewards-drive-learning) | GUI **Impact Analysis** tab, or `ForgeConsoleTrainer reward-analysis` | Measure how much each reward actually contributes to what the bot learns. |
+| [Impact Analysis](#find-out-which-rewards-drive-learning) | GUI **Impact Analysis** tab, or `ForgeConsoleTrainer reward-analysis` | Measure how much each reward contributes to what the bot learns. |
 | [Reward table](#compare-reward-weights-before-training) | `ForgeConsoleTrainer reward-table` | Compare each reward's weight and range before you start training. |
 | [Action trace](#trace-the-actions-a-policy-picks) | `ForgeConsoleTrainer action-trace` | Record which actions a policy picks, tick by tick, to a CSV. |
 
@@ -30,7 +30,7 @@ The first time the viewer starts, it installs its Python packages, which takes a
    The newest checkpoint of the segment plays.
 1. Select the **Stage** to play on.
    It defaults to the stage the segment trained on.
-   The stage decides the state setters, team sizes, and terminal conditions.
+   The stage sets the state setters, team sizes, and terminal conditions.
 1. Optional: under **Render Options**, set up the situation you want to test:
    - **Game Speed** speeds up or slows down the game.
    - **Max Episode Time** ends each episode after that much game time.
@@ -63,7 +63,8 @@ To watch an older checkpoint, find its timesteps with `list checkpoints`, and pa
 Comparing an older checkpoint with a newer one is a quick way to see whether a habit is new or has been there all along.
 For every flag, see [`debug`](CLI/ConsoleTrainer.md#debug).
 
-Press `q` in the viewer, or Ctrl+C in the terminal, to stop.
+To stop, press Ctrl+C in the terminal.
+On Windows, you can also press `q`, even while the viewer has focus.
 
 ### Move around in the viewer
 
@@ -84,16 +85,21 @@ The Reward Debugger is a ForgeGUI window that opens next to the viewer when **Sh
 It shows, for one player:
 
 - each reward's value on every step, weighted and grouped by category;
-- the running total of continuous and event rewards for the episode;
+- the totals of the continuous and event rewards for the current step;
 - the critic's value estimate, which is how good the bot thinks its current situation is.
   With a decomposed critic, it also shows each reward head's share of that estimate.
 
-Use **Player** to choose whose rewards you see,
-and **Display** and **Norm** to change how the bars are scaled.
-0 is always an empty bar, and a penalty always points left.
-Except in `Raw x Weight`, a full bar is the most the reward, its category or any reward can pay.
+These controls change what the window shows:
+
+- **Player** chooses whose rewards you see.
+- **Display** chooses the values: `Earned` shows what the reward function returned,
+  and `Training` shows what the bot trains on, for example after a zero-sum reward has been shared between the teams.
+- **Norm** chooses how the bars are scaled.
+  Except in `Raw x Weight`, a full bar is the most the reward, its category, or any reward can pay.
+- **Force Debug All** turns on debug output for every reward, not only the rewards that have it enabled.
+
+An empty bar is always 0, and a penalty always points left.
 An event keeps its value on screen until its bar fades.
-**Force Debug All** turns on debug output for every reward, not only the rewards that have it enabled.
 
 Watch for these problems:
 
@@ -101,7 +107,7 @@ Watch for these problems:
 - A reward that fires all the time, which teaches the bot to farm it instead of playing.
 - A reward with the wrong sign, which teaches the bot to avoid what you wanted.
 - A reward that's tiny or huge next to the others, so that it's either ignored or drowns everything else out.
-- A critic estimate that doesn't change when the situation obviously changes, for example just before a goal.
+- A critic estimate that doesn't change when the situation clearly changes, for example immediately before a goal.
 
 With several PPO critic networks, the displayed estimate is the mean of all of them,
 averaged separately for each reward head when the critic is decomposed.
@@ -118,14 +124,14 @@ and falls in bad ones, such as being beaten to the ball or the ball heading towa
 If it rises in situations you didn't mean to reward, the bot has found something in your rewards to farm.
 With a decomposed critic, the per-head contributions show which reward the bot expects that value to come from.
 
-The reward visualisation is a GUI feature; the console's `debug` command has no equivalent.
+The reward visualization is a GUI feature; the console's `debug` command has no equivalent.
 
 ## Find out which rewards drive learning
 
 A reward's weight doesn't tell you how much it matters to the bot.
 A large weight on a rare event, such as a goal, can contribute less than a small weight on something that happens every step.
 Impact Analysis measures this: it plays the model for a number of steps
-and reports how much each reward contributes to the discounted return that the bot actually learns from.
+and reports how much each reward contributes to the discounted return that the bot learns from.
 
 Use it when the bot isn't learning what you expected.
 For example, if raising the goal reward doesn't make the bot score more,
@@ -138,7 +144,7 @@ the analysis shows whether the goal reward is still outweighed by continuous rew
 1. Optional: change **Timesteps per team size**.
    More timesteps give steadier numbers but take longer.
 1. Click **Run Analysis**.
-   The button is off while training, a benchmark, a debug render or a remote sync is running,
+   The button is off while training, a benchmark, a debug render, or a remote sync is running,
    and starting one of them cancels a running analysis.
 
 The results are saved in the segment's folder, so they're still there the next time you open the tab.
@@ -181,7 +187,7 @@ see [Training dashboard](Features/TrainingDashboard.md).
 With metrics on, the same numbers, plus each reward's average, go to Weights & Biases.
 
 The console prints the numbers the dashboard shows on every iteration.
-The groups that change slowly or matter only when you tune, such as `Entropy Controller/`, `Goal Critic/`, `Optimizer/Fisher`, `Reach/`, `SIL/` and `Optimizer/Wiener`,
+The groups that change slowly or matter only when you tune, such as `Entropy Controller/`, `Goal Critic/`, `Optimizer/Fisher`, `Reach/`, `SIL/`, and `Optimizer/Wiener`,
 print on the first iteration and then every 10th.
 The recent opponent and goal replay metrics (`Opponents/`, `Goal Replay/`) and the `Debug/` internals aren't printed.
 Weights & Biases receives the rest on every iteration, and the `Debug/` metrics only with debug metrics on.
@@ -190,7 +196,7 @@ The [run log](#find-a-runs-log) holds what the console printed.
 ## Find a run's log
 
 The GUI, and the console trainer's long-running commands, write everything they print to a log file, so you can read what happened before a crash.
-The commands are `train`, `debug`, `training-benchmark`, `model-benchmark`, `reward-analysis`, `action-trace`, `check-graphs` and `tune-machine`.
+The commands are `train`, `debug`, `training-benchmark`, `model-benchmark`, `reward-analysis`, `action-trace`, `check-graphs`, and `tune-machine`.
 Quick commands such as `list` and `reward-table` don't write one.
 
 Each run writes its own file in the `Logs` folder in the project root:
@@ -200,7 +206,7 @@ Logs/forge-gui-20261215-142530-4812.log
 Logs/forge-console-20261215-142530-5120.log
 ```
 
-The name is the app (`gui` or `console`), the start time, and the process id.
+The name is the app (`gui` or `console`), the start time, and the process ID.
 RocketForge keeps the 10 newest logs of each app and deletes older ones when a run starts.
 To keep a log, copy it somewhere else.
 
@@ -211,7 +217,7 @@ When the program crashes, the log ends with what went wrong, and on Windows a st
 The log doesn't hold:
 
 - Output from programs RocketForge starts, such as the RocketSimVis viewer, pip, or rclone during remote sync.
-- A kill that gives the program no chance to react, such as a power loss, ending the task in Task Manager, or the system running out of memory.
+- The cause, when the program ends with no chance to react, such as in a power loss, when you end the task in Task Manager, or when the system runs out of memory.
 
 To turn the log off, set the environment variable `ROCKETFORGE_DISABLE_RUN_LOG` to `1`.
 The remote training image sets it, because its run log is already saved as `training.log` (see [Remote training](RemoteTraining/RemoteTraining.md)).

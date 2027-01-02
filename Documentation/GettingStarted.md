@@ -6,7 +6,7 @@ watch the result in the RocketSimVis viewer, and then play it in Rocket League t
 
 You can do every step in ForgeGUI or with the console trainer, `ForgeConsoleTrainer`.
 Both read and write the same settings files, so you can switch between them at any point.
-Each step below gives both ways.
+Each step in this guide covers both.
 
 ## Before you begin
 
@@ -14,12 +14,12 @@ You need the following:
 
 - Windows 10 or 11, 64-bit. RocketForge runs natively on Windows.
   The console trainer also runs natively on Linux; it's tested in the training image, described in [Remote training](RemoteTraining/RemoteTraining.md).
-  ForgeGUI builds on Linux too, with the `forge-gui-linux` preset, but it hasn't been run on a real Linux desktop yet; see the [README](../README.md#linux).
+  ForgeGUI builds on Linux too, with the `forge-gui-linux` preset, but it hasn't been tested on a Linux desktop; see the [README](../README.md#linux).
 - Free disk space for the toolchain, libtorch, and the build:
   the CUDA build of libtorch alone takes 7.7 GB, and the CPU build about 1 GB.
 - An NVIDIA GPU is optional.
   Without one, RocketForge trains on the CPU, more slowly.
-- Windows long paths, recommended.
+- Recommended: Windows long paths.
   Exported packages copy deeply nested sources, and under a long folder they pass Windows' 260-character path limit.
   RocketForge's programs accept longer paths when the system allows them:
   set `LongPathsEnabled` to 1 under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, or turn on the "Enable Win32 long paths" group policy.
@@ -53,7 +53,7 @@ git submodule update --init --recursive
 ## Install the prerequisites
 
 These scripts are only helpers for installing what's missing.
-Skip any step for a tool you already have, and see [Use your own installs](#use-your-own-installs) for where the build looks for it.
+Skip any step for a tool that you already have, and see [Use your own installs](#use-your-own-installs) for where the build looks for it.
 Each script checks for an existing install first and asks before it installs anything.
 Run them from the repository root.
 
@@ -97,16 +97,16 @@ Run them from the repository root.
 
 1. To use ForgeGUI, install Qt 6.10.2.
    Without Qt, the build produces only the console trainer.
-   It can train, debug, analyse, and export too;
-   you lose the GUI's live reward visualisation, model import, and point-and-click editing of training queues.
+   It can train, debug, analyze, and export too;
+   you lose the GUI's live reward visualization, model import, and point-and-click editing of training queues.
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tools\setup\install_qt.ps1
    ```
 
-1. Close the terminal and open a new one, so that it sees the new tools.
+1. Close the terminal and open a new one, so that it picks up the new tools.
    A terminal keeps the `PATH` and environment variables it started with,
-   so tools installed after it opened, CUDA included, stay invisible to it.
+   so tools installed after it opened, CUDA included, aren't available in it.
    If your IDE runs the build, restart the IDE too.
    Then go back to the `RocketForge` folder.
 1. For the default Python-enabled build, check the installs:
@@ -116,8 +116,8 @@ Run them from the repository root.
    python -m wandb --version
    ```
 
-   Python should report a version from 3.9 to 3.12.
-   With CUDA installed, `echo $env:CUDA_PATH_V12_6` should print the CUDA 12.6 folder;
+   Python reports a version from 3.9 to 3.12.
+   With CUDA installed, `echo $env:CUDA_PATH_V12_6` prints the CUDA 12.6 folder;
    if it prints nothing, the terminal was opened before the CUDA install.
 
 ### Use your own installs
@@ -150,7 +150,7 @@ Build in one of the following ways:
 The first build takes a while, because it compiles RocketSim and the training framework.
 Both executables land in `out\build\forge`.
 
-To check the build, list the agents, stages and simulators:
+To check the build, list the agents, stages, and simulators:
 
 ```powershell
 out\build\forge\ForgeConsoleTrainer.exe list agents
@@ -169,9 +169,9 @@ run them from the repository root.
 
 ## Train the ExampleBot
 
-The ExampleBot lives in `Bots/ExampleBot`.
+The ExampleBot is in `Bots/ExampleBot`.
 Its training queue runs the `example-basic-score` stage,
-which teaches one policy to score in 1v1, 2v2 and 3v3 from scratch, and which trains to 1 billion total timesteps.
+which teaches one policy to score in 1v1, 2v2, and 3v3 from scratch, and trains to 1 billion total timesteps.
 That takes about an hour on an RTX 4090, and you can stop it earlier whenever you like.
 The first time you open the agent, RocketForge creates `Bots/ExampleBot/ExampleAgent/forge_settings.json`
 from `forge_settings.example.json`.
@@ -181,10 +181,9 @@ To send them to [Weights & Biases](https://wandb.ai/) (W&B):
 
 1. Create a W&B account, and copy your API key from <https://wandb.ai/authorize>.
 1. Run `python -m wandb login`, paste the key, and press Enter.
-   The prompt doesn't show the key as you paste or type it, the way a password prompt doesn't;
-   it's still going in.
+   Like a password prompt, it doesn't show the key as you paste or type it.
    If Ctrl+V doesn't paste, right-click in the terminal.
-1. Turn metrics on, as described below.
+1. Turn metrics on, as described later in this section.
 
 To skip the prompt, you can instead set the key as an environment variable for your account,
 and then open a new terminal:
@@ -241,8 +240,8 @@ For how builds, segments, and checkpoints are stored, see [Model versioning](Con
 
 ## Tune training speed for your machine
 
-The fastest settings for collection threads, arena count, microbatch size and a few others depend on your CPU and GPU.
-Once your bot has trained for a while, let RocketForge find them:
+The fastest settings for collection threads, arena count, microbatch size, and a few others depend on your CPU and GPU.
+After your bot has trained for some time, let RocketForge find them:
 
 ```powershell
 ForgeConsoleTrainer tune-machine --agent example-agent
@@ -253,8 +252,8 @@ and writes the winners to `forge_machine_settings.json`, which every ForgeGUI an
 It needs a trained checkpoint, because an untrained bot's speeds mislead.
 A run can take an hour or more and keeps the CPU and GPU busy, so close Rocket League and other games first.
 Ctrl+C stops it without changing anything, and `--dry-run` prints the result without writing the file.
-It runs from the console trainer only; in ForgeGUI, **Machine Settings…** shows and edits the values it wrote.
-For how it chooses, see [Choosing a machine's settings](PerformanceTesting.md#choosing-a-machines-settings),
+It runs from the console trainer only; in ForgeGUI, **Machine Settings** shows and edits the values it wrote.
+For how it chooses, see [Choose a machine's settings](PerformanceTesting.md#choose-a-machines-settings),
 and for its options, see [tune-machine](CLI/ConsoleTrainer.md#tune-machine).
 
 ## Watch your bot in RocketSimVis

@@ -1,61 +1,128 @@
 # Param testing
 
-Param testing compares settings under equal conditions, such as two optimizers or two weights for one reward.
-It trains the same stages several times, changing only the settings you are comparing,
-and then benchmarks the results against each other.
+A *param test* compares training settings under equal conditions, such as two optimizers or two weights for one reward.
+It trains the same stages several times and changes only the settings that you're comparing.
+When every version has trained, you benchmark the results against each other.
 
-## Terms
+You can set up and run a param test in ForgeGUI or [from the command line](#run-a-param-test-from-the-command-line).
 
-- **Param test:** one shared chain of stages, trained once per arm.
-  A param test is a [preset](../CLI/SettingsFiles.md#presets), so it lives in its own settings file and records its own progress.
-- **Chain:** the stages every arm trains, in order.
-  Each stage continues the segment that the stage before it trained, as entries do in a [stage queue](../CLI/SettingsFiles.md#stages).
-- **Arm:** one run of the whole chain, on its own branch and with its own overrides.
-  Nothing else differs between arms.
-  A setting that this machine's [execution settings](../Concepts/ModelVersioning.md#execution-settings) also set can't differ between arms,
-  so an arm that overrides one stops the run from starting.
-  `Games` can differ, because a stage's own value wins over the machine file's.
-  Arms that change the timesteps, team sizes, gamma or lambda can also get [different numbers of games](../CLI/SettingsFiles.md#forge_machine_settingsjson)
-  from the machine file; set `Games` on the chain to give every arm the same number.
+## How a param test works
 
-The runner expands a param test into an ordinary stage queue, arm after arm, so each arm starts a chain of its own.
-The file format, the order that overrides layer in, and the version numbering are under [`paramTest`](../CLI/SettingsFiles.md#paramtest).
+A param test has two parts:
 
-## The Param Testing tab
+- The **chain** is the list of stages to train, in order, each with a timestep target.
+  Each stage continues from the model that the stage before it trained.
+- An **arm** is one version of the settings to compare.
+  It trains the whole chain with its own changed settings, called *overrides*, on its own branch.
 
-The tab edits the agent's param-test presets; the **Training** tab shows one read-only.
-Every edit is saved to the preset's file.
+For example, this test compares two optimizers over a chain of two stages:
 
-- **Param Test:** the agent, a selector that lists only that agent's param-test presets, and **New Param Test**.
-- **Start:** a fresh model, or a saved segment (pick a stage and a segment) of the test's build.
-- **Chain:** the shared stages, each with a target.
-  **Fill Targets** sets each target to the start segment's timesteps (or 0) plus the **Plus per stage** timesteps times its position.
-- **Arms:** each arm has a name, notes, and its overrides.
-  The arm shows its state (`Not started`, `Stage N of M`, `Finished`, or `Skipped`)
-  and its segments: recorded ids plain, planned ids in parentheses.
-  The override picker lists the same reward weights and hyperparameters as the stage editor, and a hyperparameter with fixed values, such as `Optimizer Type`, is a combo.
-  **Reset** clears one arm's recorded segments; **Reset Progress** clears every arm's. Segments on disk are kept.
-  An arm edited after it finished isn't reused for its old model, and one edited partway isn't trained on under two setups:
-  the run stops and lists the settings that changed, and **Reset** on that arm trains it again.
-- **Benchmarking:** **Set Up Benchmark** writes the finished arms into the Model Benchmark setup,
-  and **Run Model Benchmark After the Test** runs it when the test finishes.
-  **Set Up Benchmark** is unavailable while a benchmark runs.
-- **Run Param Test** goes through the **Training** tab's normal run path. Validation errors are listed in the tab, and any of them disables it.
+| Arm | Overrides | Stage 1 | Stage 2 |
+|---|---|---|---|
+| `baseline` | none | trains to 200M timesteps | continues to 500M |
+| `muon` | `Training / Optimizer Type` = `MUON` | trains to 200M timesteps | continues to 500M |
 
-While a test runs, its preset is read-only and the Training tab's progress names the arm and stage;
-the agent's other param-test presets stay editable.
-**Save & Skip Segment** abandons the current arm.
-Arm progress that a CLI run or a remote merge recorded in the file wins over the tab's own copy, so a stale edit never overwrites it.
+The arms train one after another, so this test trains 1 billion timesteps in total.
+Every arm starts from the same point: either a fresh model or one saved segment.
+
+Include an arm without overrides, such as `baseline`, so you can tell whether a change helps at all.
+
+A param test is a [preset](../CLI/SettingsFiles.md#presets), so it has its own settings file, which also records its progress.
+For the file format, the order that overrides apply in, and the version numbers of the arms, see [`paramTest`](../CLI/SettingsFiles.md#paramtest).
+
+### Keep the arms equal
+
+Nothing but the overrides should differ between arms.
+Two kinds of setting need care, because your machine can also set them:
+
+- **Execution settings.**
+  An arm can't override a setting that this machine's [execution settings](../Concepts/ModelVersioning.md#execution-settings) also set.
+  If one does, the run doesn't start.
+- **The number of games.**
+  The [machine settings file](../CLI/SettingsFiles.md#forge_machine_settingsjson) can choose a number of games to suit an arm's timesteps, team sizes, gamma, or lambda.
+  Arms that change those can then run different numbers of games.
+  To give every arm the same number, override `Games` on the chain's stages, which wins over the machine file.
+
+## Run a param test in ForgeGUI
+
+You need an agent with at least one training stage.
+To create one, see [Add a bot](../AddingABot.md).
+
+1. Open the **Param Testing** tab.
+1. Under **Param Test**, select the agent, and click **New Param Test**.
+   To continue an existing test, choose it under **Preset** instead.
+1. Under **Start**, choose where every arm begins:
+   - **Fresh model** starts from an untrained network.
+   - **From a saved segment** starts from a segment of the test's build.
+     Choose the stage and the segment.
+1. Under **Chain**, click **Add Stage** for each stage to train, and set its target.
+   To set all the targets at once, enter a number under **Plus per stage** and click **Fill Targets**.
+   For example, 100M per stage after a start segment at 300M gives targets of 400M, 500M, and so on.
+1. Under **Arms**, click **Add Arm** for each version to compare.
+   Give it a name, and add its overrides.
+   The picker lists the same reward weights and hyperparameters as the stage editor.
+1. Optional: under **Benchmarking**, turn on **Run Model Benchmark After the Test**.
+1. Click **Run Param Test**.
+   If the tab lists validation errors, fix them first.
+   The button is unavailable until then.
+
+The tab saves every edit to the preset's file.
+While the test runs, its preset is read-only, but you can edit the agent's other param tests.
+The **Training** tab shows which arm and stage are training, but you can't edit a param test there.
+
+### Follow the progress
+
+Each arm shows its state: `Not started`, `Stage N of M`, `Finished`, or `Skipped`.
+It also lists its segments.
+A plain ID is a segment that exists, and an ID in parentheses is one that's planned.
+
+To abandon the arm that's training and move to the next one, click **Save & Skip Segment**.
+
+A run from the console, or a pull from a remote machine, can also record progress in the file.
+That progress replaces what the tab shows, so an edit in the tab never overwrites it.
+
+### Change or repeat an arm
+
+If you edit an arm after it started training, its existing segments no longer match its settings.
+The next run stops and lists the settings that changed, whether the arm had finished or was partway through.
+To train the arm again with the new settings, click its **Reset** button.
+
+**Reset Progress** resets every arm.
+Neither button deletes segments from disk.
+
+### Benchmark the arms
+
+**Set Up Benchmark** puts the finished arms into the [model benchmark](ModelBenchmarking.md) setup, so you can review it before you run it.
+It's unavailable while a benchmark runs.
+With **Run Model Benchmark After the Test**, ForgeGUI sets up and runs the benchmark when the test finishes.
 
 ## Overrides
 
-An override replaces a stage property after the stage has built its defaults.
-It is a reward weight (`kind` `rewardWeight`, named by the reward) or a hyperparameter (`kind` `hyperparameter`, with a `group`, a `name` and a text `value`).
-The chain stages can carry overrides too, and an arm's override replaces a chain override of the same name.
-Every override a change makes goes into the training setup, so each arm trains in its own segments.
-The order of the list doesn't matter.
-`Training / Algorithm` (`PPO` or `PPG`) applies before every other override,
-and a general setting applies before the settings that refine it:
+An *override* replaces one value of a stage, after the stage's code has set its defaults.
+There are two kinds:
+
+- `rewardWeight` changes the weight of the reward that you name, for every team size that uses the reward.
+- `hyperparameter` changes a training setting, which has a group and a name, such as `Training / Learning Rate`.
+
+The chain's stages can have overrides too, and they apply to every arm.
+If an arm overrides the same value, the arm's override wins.
+
+Overrides are part of the training setup that RocketForge records, so each arm trains in segments of its own.
+
+### Order
+
+The order of your list doesn't matter, because RocketForge applies overrides in a fixed order:
+
+1. The game mode and team sizes, and the agent's parts, such as its observation builder and action parser.
+1. `Training / Algorithm`, which is `PPO` or `PPG`.
+1. The switches that turn training add-ons on and off.
+1. General settings.
+1. All other settings.
+1. `Schedules` overrides.
+
+A *general setting* sets a default for more specific ones.
+It also replaces the values that the stage's code gave them.
+If you override both, the specific setting wins:
 
 | General setting | Settings that win over it |
 |---|---|
@@ -63,93 +130,145 @@ and a general setting applies before the settings that refine it:
 | `Learning Rate` | `Policy LR`, `Critic LR` |
 | `Entropy Scale` | `1v1 Entropy Scale`, `2v2 Entropy Scale`, `3v3 Entropy Scale` |
 
-A general setting also replaces the values that the stage's code gives those settings,
-and a `Schedules` override applies last.
-A reward weight applies to every team size that uses the reward.
-An override only the other algorithm has, such as `Training / Epochs` on a PPG stage, is an error.
-A stage that trains with a bot's own [training add-ons](TrainingAddOns.md#settings) also has the settings those list, as `Add-Ons / <add-on>/<setting>`,
-and one with a [custom optimizer](CustomOptimizers.md#settings) has the optimizer's, as `Custom Optimizers / <network group>/<optimizer>/<setting>`.
-Settings for SIL, the entropy controller, the goal critic, HL-Gauss and reachability require their respective add-ons to be enabled.
-The queue validates the combined chain and arm settings before training and identifies the affected arm and stage.
-Goal-critic beta and learning rate must be finite and nonnegative, and the eight-tick discount must be greater than zero and at most one.
+### Settings that need something else
 
-`Training / Optimizer Type` sets the stage's default optimizer, which every network trains with unless it chooses its own.
-Its values are `ADAM`, `ADAMW`, `ADAGRAD`, `RMSPROP`, `MAGSGD` and `MUON`; case doesn't matter.
-`Training / Policy Optimizer` chooses the policy's optimizer on its own, from the same values plus `WIENER_ADAM`, or `default`.
-It also replaces a [custom optimizer](CustomOptimizers.md) the stage chose for the policy.
-With the default `ADAM`, a PPO policy trains with `WIENER_ADAM`; set `Policy Optimizer` to `ADAM` in an arm for plain Adam.
-A bot from the first release trains with plain Adam instead (see [Behaviour versions](../Concepts/BehaviorVersions.md)),
-so set `Policy Optimizer` to `WIENER_ADAM` there for Wiener-filtered Adam.
-`Training / Adam Epsilon` and the `Training / Muon ...` overrides (`Momentum`, `Nesterov`, `Newton-Schulz Steps`, `Weight Decay`) set that optimizer's own parameters.
-The Wiener floor, horizon, lag, warmup and steps per measurement are available in the same override picker.
-Saved arms that set the retired `Training / Wiener Policy Adam` load as the `Policy Optimizer` it meant.
-An arm that changes the optimizer type from a saved segment keeps the saved weights but starts with a fresh optimizer state,
-because the old state doesn't fit the new optimizer.
-An arm that starts from scratch has no saved state to lose.
+Some settings exist only when the stage uses the matching feature:
 
-To compare PPO policy losses, give one arm the `Training / Policy Objective` override `clipped-ppo`.
-The other arm can use `cispo-positive`, PPO's default.
-To compare the losses at the same exploration strength, leave `Training / Entropy Controller` off, its default,
-and use the same entropy coefficient or schedule in both arms.
-With adaptive control enabled, each arm calibrates its coefficient against its own policy gradient.
-The CISPO-positive arm accepts `Training / CISPO Lower Clip` and `Training / CISPO Upper Clip`
-as offsets from one (defaults `0.20` and `0.28`).
-See [CISPO-positive](../Concepts/PolicyUpdates.md#cispo-positive) for the gradient and training metric.
+- **An algorithm's own settings** need that algorithm.
+  For example, `Training / Epochs` on a PPG stage is an error.
+- **Settings of built-in add-ons** need the add-on turned on.
+  These are SIL, the entropy controller, the goal critic, HL-Gauss, and reachability.
+- **Settings of a bot's own [training add-ons](TrainingAddOns.md#settings)** are named `Add-Ons / <add-on>/<setting>`.
+- **Settings of a [custom optimizer](CustomOptimizers.md#settings)** are named `Custom Optimizers / <network group>/<optimizer>/<setting>`.
 
-## Run one from the command line
+Before training starts, RocketForge checks each arm's settings together with the chain's, and names the arm and stage of any problem.
+For example, the goal critic's beta and learning rate must be finite and can't be negative,
+and its eight-tick discount must be greater than 0 and at most 1.
 
-Everything below runs from the terminal, so an agent can follow it end to end.
+### Compare optimizers
 
-1. **Write `presets/<name>.json`** in the agent's folder (`Bots/ExampleBot/ExampleAgent/presets/` for the example agent).
-   The file name is the preset name, and `list presets` shows it once it exists.
-   Start from the example under [`paramTest`](../CLI/SettingsFiles.md#paramtest) and change the names, targets and overrides.
-   `reward-table --stage <stage>` lists the reward weights an arm can override, and [Overrides](#overrides) lists the hyperparameters.
-   Leave out `segmentIds` and `skipped`; the runner fills them in.
+Two overrides choose optimizers:
 
-2. **Preview it.**
-   `--preview` validates the file and prints one block per arm without touching storage:
+- `Training / Optimizer Type` sets the default for every network that doesn't choose its own:
+  `ADAM`, `ADAMW`, `ADAGRAD`, `RMSPROP`, `MAGSGD`, or `MUON`.
+- `Training / Policy Optimizer` sets the policy's optimizer alone.
+  It takes the same values, plus `WIENER_ADAM` and `default`.
+  It also replaces a [custom optimizer](CustomOptimizers.md) that the stage chose for the policy.
 
-   ```text
-   ForgeConsoleTrainer train --agent example-agent --preset optimizer-test --preview
-   ```
+Case doesn't matter in the values.
 
-   ```text
-   agent: example-agent  build: OptimizerTest  preset: optimizer-test  settings: ...\Bots\ExampleBot\ExampleAgent\presets\optimizer-test.json
-   Param test: 3 arms x 1 stages, start: new
-   Arm baseline  (branch baseline)
-     1. example-basic-score  new v1.00
-   Arm muon  (branch muon)  overrides: Training / Optimizer Type = MUON
-     1. example-basic-score  new v2.00
-   Arm bf16  (branch bf16)  overrides: Training / Training Precision = BF16
-     1. example-basic-score  new v3.00
-   ```
+The default isn't plain Adam everywhere.
+When the optimizer type is `ADAM`, a PPO policy trains with `WIENER_ADAM`.
+To test plain Adam, set `Policy Optimizer` to `ADAM` in an arm.
+A bot from the first release does the opposite and trains with plain Adam, so to test Wiener-filtered Adam there, set `Policy Optimizer` to `WIENER_ADAM`.
+For more information, see [Behavior versions](../Concepts/BehaviorVersions.md).
 
-   An arm that starts fresh gets its own major version.
-   A skipped arm shows only its header line, ending in `skipped`.
-   Every problem the validation finds is listed together, with exit code 2:
-   an unknown stage or override name, chain targets that don't increase,
-   two arm names that sanitize to one branch name, or a start segment that is missing or has no checkpoint.
+Each optimizer also has settings of its own in the `Training` group:
 
-3. **Run it**, here or on a pod:
+| Optimizer | Overrides |
+|---|---|
+| Adam | `Adam Epsilon` |
+| Muon | `Muon Momentum`, `Muon Nesterov`, `Muon Newton-Schulz Steps`, `Muon Weight Decay` |
+| Wiener-filtered Adam | The Wiener floor, horizon, lag, warmup, and steps per measurement. |
 
-   ```text
-   ForgeConsoleTrainer train --agent example-agent --preset optimizer-test --no-metrics
-   ```
+If an arm starts from a saved segment and changes the optimizer, it keeps the saved weights, but the optimizer starts fresh.
+The saved optimizer state doesn't fit the new one.
+An arm that starts from a fresh model has no saved state to lose.
 
-   The arms train one after another, and running the same command again resumes where it stopped.
-   `S` in an interactive terminal abandons the current arm and moves to the next; `reset-progress --preset optimizer-test --arm muon` starts an arm over.
-   On a pod, push with `-Preset optimizer-test` and pull the results back with
-   `./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -Preset optimizer-test`;
-   see [Run a preset on a pod](../RemoteTraining/RemoteTraining.md#run-a-preset-on-a-pod).
+Saved arms that set the retired `Training / Wiener Policy Adam` load as the `Policy Optimizer` that it meant.
 
-4. **Benchmark the arms.**
-   `train` writes the Model Benchmark setup itself when every arm has finished or been skipped.
-   After a pull, or to rebuild it, run `param-test benchmark-setup`, then the benchmark:
+### Compare policy losses
 
-   ```text
-   ForgeConsoleTrainer param-test benchmark-setup --agent example-agent --preset optimizer-test
-   ForgeConsoleTrainer model-benchmark
-   ```
+PPO has two built-in policy losses, `cispo-positive`, the default, and `clipped-ppo`.
+To compare them, add the override `Training / Policy Objective` = `clipped-ppo` to one arm, and leave the other arm on the default.
 
-   The setup lists each finished arm's final segment under the arm's name, plus the start segment as `start` when the test began from one.
-   See [Model benchmarking](ModelBenchmarking.md) for reading the results.
+Keep the exploration strength the same in both arms:
+
+- Use the same entropy coefficient or schedule.
+- Leave `Training / Entropy Controller` off, which is its default.
+  When it's on, each arm adjusts its coefficient to its own policy gradient, so the arms no longer match.
+
+The `cispo-positive` arm also accepts `Training / CISPO Lower Clip` and `Training / CISPO Upper Clip`.
+Both are offsets from one, with defaults of `0.20` and `0.28`.
+For the gradient and the training metric, see [CISPO-positive](../Concepts/PolicyUpdates.md#cispo-positive).
+
+## Run a param test from the command line
+
+Every step in this section runs from the terminal, so an agent can follow it from start to finish.
+The examples use the example agent and a preset named `optimizer-test`.
+
+### 1. Write the preset file
+
+Create `presets/<name>.json` in the agent's folder.
+For the example agent, that's `Bots/ExampleBot/ExampleAgent/presets/optimizer-test.json`.
+The file name is the preset's name, and `list presets` shows the preset once the file exists.
+
+Start from the example under [`paramTest`](../CLI/SettingsFiles.md#paramtest), and change the names, targets, and overrides:
+
+- For the reward weights that an arm can override, run `reward-table --stage <stage>`.
+- For hyperparameters, see [Overrides](#overrides).
+- Leave out `segmentIds` and `skipped`, which the runner fills in.
+
+### 2. Preview the test
+
+`--preview` checks the file and prints one block for each arm.
+It doesn't train or write anything:
+
+```text
+ForgeConsoleTrainer train --agent example-agent --preset optimizer-test --preview
+```
+
+```text
+agent: example-agent  build: OptimizerTest  preset: optimizer-test  settings: ...\Bots\ExampleBot\ExampleAgent\presets\optimizer-test.json
+Param test: 3 arms x 1 stages, start: new
+Arm baseline  (branch baseline)
+  1. example-basic-score  new v1.00
+Arm muon  (branch muon)  overrides: Training / Optimizer Type = MUON
+  1. example-basic-score  new v2.00
+Arm bf16  (branch bf16)  overrides: Training / Training Precision = BF16
+  1. example-basic-score  new v3.00
+```
+
+An arm that starts fresh gets its own major version.
+A skipped arm shows only its header line, ending in `skipped`.
+
+If the file has problems, the command lists all of them and exits with code 2.
+Typical problems are:
+
+- A stage or override name that doesn't exist.
+- Chain targets that don't increase.
+- Two arm names that turn into the same branch name.
+- A start segment that's missing or has no checkpoint.
+
+### 3. Train the arms
+
+```text
+ForgeConsoleTrainer train --agent example-agent --preset optimizer-test --no-metrics
+```
+
+The arms train one after another.
+If the run stops, run the same command again to resume where it stopped.
+
+To abandon the current arm and move to the next, press `S` in an interactive terminal.
+To start an arm over, run `reset-progress --agent example-agent --preset optimizer-test --arm muon`.
+The command asks for confirmation; in a script, add `--yes`.
+
+You can also train on a remote pod:
+
+1. Push with `-Preset optimizer-test`.
+   For the full steps, see [Run a preset on a pod](../RemoteTraining/RemoteTraining.md#run-a-preset-on-a-pod).
+1. Pull the results back with `./tools/remote/pull_models.ps1 -Agent example-agent -TrainingOnly -Preset optimizer-test`.
+
+### 4. Benchmark the arms
+
+When every arm has finished or been skipped, `train` writes the model benchmark setup itself.
+You need the first command only after a pull, or to rebuild the setup:
+
+```text
+ForgeConsoleTrainer param-test benchmark-setup --agent example-agent --preset optimizer-test
+ForgeConsoleTrainer model-benchmark
+```
+
+The setup lists each finished arm's last segment under the arm's name.
+If the test began from a saved segment, the setup also includes that segment, as `start`.
+To read the results, see [Model benchmarking](ModelBenchmarking.md#read-the-results).

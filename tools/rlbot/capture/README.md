@@ -161,10 +161,10 @@ Two other trackers are scored alongside:
   such as has-jumped after a dodge without a first jump.
 - **Held:** the previous packet, as the baseline a simulator has to beat.
 
-The report gives the mean, median and 99th percentile error in position, velocity, angular velocity and rotation,
+The report gives the mean, median, and 99th percentile error in position, velocity, angular velocity, and rotation,
 for the bot's cars and the other cars, split between packets one tick apart and packets after a longer gap, and for the ball.
 For cars it also gives how often the simulator and the packet disagree on being on the ground,
-having jumped, having double jumped and having flipped.
+having jumped, having double jumped, and having flipped.
 Packets during a countdown, after a goal, and from a demolished car aren't scored.
 
 | Option | Effect |
@@ -188,13 +188,13 @@ Turn recording off for competitive matches and for performance measurements.
 
 - `RLBotCapture.RoundTripPreservesPolicyControlsAndTiming` records and replays through the production runtime,
   with synthetic checkpoints, action macros, missing players, and callbacks without a ball.
-- `RLBotTrackingScore` scores a match played in the simulator itself, which a simulator should follow almost exactly,
+- `RLBotTrackingScore` scores a match played in the simulator itself, which a simulator is expected to follow almost exactly,
   and checks that packets between episodes aren't scored.
 - `RLBotShadowArena` checks that the shadow arena reports a jumping and flipping car as the simulator does where the packet differs,
   takes a jump or flip latch the packet has set at once, keeps one only the simulator has set, and starts over after a break.
   It also checks that a look-ahead predicts where a car will be a few ticks on, without changing the shadow arena itself.
 - `RLBotSelfTest` checks that `--check` plays every team size, or every route of a multi-mode bot,
-  and stops on a broken observation, model or control, and that `--bench` runs at the game's speed.
+  and stops on a broken observation, model, or control, and that `--bench` runs at the game's speed.
 - `RLBot.CaptureReports` covers corrupt recordings, missing callbacks, interrupted files, row matching, tolerances, and report escaping.
 
 No live match or real checkpoint ships as a test fixture.
